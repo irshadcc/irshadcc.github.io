@@ -1,0 +1,379 @@
+---
+title: "The Tensor Memory Accelerator"
+description: "How Hopper's TMA copies a whole tile from global to shared memory with one instruction: the tensor map, CuTe's TMA tensor and its basis strides, and the mbarrier handshake, followed for one in-bounds tile. Every output is from kernels run on a GPU."
+date: 2026-11-28
+tags: [CUDA]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import TileCopyDiagram from "../../utils/gpu/TileCopyDiagram.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+import { tmaPostParticipants, tmaPostMessages } from "../../utils/cute/tmaPostSequence";
+
+## Background
+
+A GPU kernel that multiplies matrices spends much of its time moving tiles. Each thread block
+(CTA) copies a tile of each input from global memory into shared memory, the tensor cores read
+it from there, and the next tile is fetched while the current one is used. How the copy is done
+decides how many instructions, registers and threads are left for the math.
+
+Prior to Hopper, the tile was copied from global memory to shared memory by the threads
+themselves. Every thread computes the address of the elements it owns and copies them, as in
+the code below.
+
+```cpp
+// Each thread computes the global index j of its element and copies it to index i in shared memory
+sA[i] = gA[j];
+```
+
+To see what this costs, take the smallest kernel that does it. Each block of 256 threads copies
+one 256-element tile of `g` into shared memory, so thread `i` copies element `i` of the tile.
+The kernel then reads the tile back in reverse and writes it out; without a use, the compiler
+would delete the copy.
+
+```cpp
+// copy.cu
+constexpr int TILE = 256;
+
+__global__ void copy_to_shared(const float* g, float* out) {
+    __shared__ float s[TILE];
+    int i = threadIdx.x;
+    s[i] = g[blockIdx.x * TILE + i];               // global -> shared
+    __syncthreads();
+    out[blockIdx.x * TILE + i] = s[TILE - 1 - i];  // use the tile so the copy is kept
+}
+```
+
+Ask `nvcc` for the PTX, and for the SASS (the machine code the GPU actually runs):
+
+```bash
+nvcc -arch=sm_80 -ptx copy.cu -o copy.ptx                  # PTX
+nvcc -arch=sm_80 -cubin copy.cu -o copy.cubin && cuobjdump -sass copy.cubin   # SASS
+```
+
+These are the PTX lines for the single statement `s[i] = g[blockIdx.x * TILE + i]` (nvcc 13.1,
+comments added):
+
+```text
+mov.u32       %r1, %tid.x;           // i = threadIdx.x
+mov.u32       %r2, %ctaid.x;         // blockIdx.x
+shl.b32       %r3, %r2, 8;           // blockIdx.x * 256
+add.s32       %r4, %r3, %r1;         // global index j = blockIdx.x * 256 + i
+mul.wide.u32  %rd5, %r4, 4;          // byte offset j * sizeof(float)
+add.s64       %rd6, %rd4, %rd5;      // address g + 4j
+ld.global.f32 %f1, [%rd6];           // load g[j] into register %f1
+shl.b32       %r5, %r1, 2;           // byte offset i * sizeof(float)
+mov.u32       %r6, s;                // base address of s
+add.s32       %r7, %r6, %r5;         // address s + 4i
+st.shared.f32 [%r7], %f1;            // store register %f1 to s[i]
+```
+
+Out of eleven instructions, two move data. The other nine only compute addresses, and every
+one of the 256 threads runs all of them. In SASS, `ptxas` folds the arithmetic into fewer
+instructions, but the shape is the same: integer math, then a load into a register, then a
+store from it.
+
+```text
+S2R           R9, SR_TID.X                 // i
+S2R           R4, SR_CTAID.X               // blockIdx.x
+LEA           R4, R4, R9, 0x8              // j = (blockIdx.x << 8) + i
+IMAD.WIDE.U32 R2, R4, R5, c[0x0][0x160]    // address g + 4j  (R5 = 4)
+LDG.E         R2, [R2.64]                  // global -> register R2
+STS           [R9.X4], R2                  // register R2 -> shared s[i]
+```
+
+The PTX and SASS show two weaknesses:
+
+1. **CUDA cores compute the offsets and addresses.** Every thread runs integer instructions to
+   turn its thread index into a row, a column and a byte address, plus a bounds check and, if
+   the shared-memory layout is swizzled, an XOR. These instructions take issue slots and
+   registers away from the math the kernel is actually there to do.
+2. **The data passes through registers.** `sA[i] = gA[j]` compiles to a global load into a
+   register (`LDG`) followed by a store from that register to shared memory (`STS`). The
+   register holds the value only to move it, and the load must complete before the store can
+   issue. Ampere's `cp.async` removes the register hop, but it is still one instruction per
+   thread per 16 bytes.
+
+The **Tensor Memory Accelerator (TMA)** is a copy engine that Hopper added to each SM so that
+dedicated hardware does the copy instead. A kernel describes the global tensor once, in a
+128-byte **tensor map**, and then asks for a tile by its coordinates. One thread issues one
+instruction; the TMA unit generates every address, handles the edges of the tensor, writes the
+tile into shared memory (swizzled if asked) and signals a barrier when the bytes have
+landed.<Sidenote>For measurements of when TMA pays off and when `cp.async` is still the better
+choice, see Bose et al., [When and Why to Use TMA](https://arxiv.org/abs/2610.34907) (2026). On
+an H100 they find that TMA has a fixed cost per issue: with only 0.5 KiB in flight per SM, its
+median single-load latency is about 3.1× that of `cp.async`, and the gap closes as transfers
+grow.</Sidenote>
+
+This post follows one concrete copy of one in-bounds tile from start to end. It first shows
+what TMA is asked to do, then the tensor map that describes the global tensor, then CuTe's
+**TMA tensor**, which turns a tile index into the coordinates TMA expects. It ends by issuing
+the copy and waiting for it on an mbarrier. Every printed output and table comes from kernels run on an RTX 5070 Ti
+(sm_120a) with CUDA 13.1 and CUTLASS 4.5.0.<Sidenote>Consumer Blackwell (sm_120) has the same
+TMA instructions as Hopper, and CuTe uses the same `SM90_TMA_LOAD` atom for both. The
+[CuTe DSL API post](/blog/cute-dsl-api/#tma-bulk-tensor-copies) covers the same operations from
+Python, including stores and multicast.</Sidenote>
+
+## What TMA is asked to do
+
+Take the operand of a GEMM: a matrix $A$ of fp16 values with shape and stride
+
+$$
+(M, K) : (d_M, d_K) = (1024, 512) : (512, 1),
+$$
+
+so it is **K-major** (row-major): moving along $k$ moves one element, moving along $m$ moves a
+whole row of 512. Each CTA works on a tile of $(B_M, B_K) = (128, 64)$, so the matrix is cut
+into $8 \times 8$ tiles, and CTA $(b_m, b_k)$ loads rows $128 b_m$ to $128 b_m + 127$ and columns
+$64 b_k$ to $64 b_k + 63$.
+
+The main responsibility of TMA is to copy one such tile from global memory to shared memory.
+The figure draws the whole $(1024, 512)$ matrix to scale with its 64 tiles, and the tile of CTA
+(3,5), which this post follows from here on, enlarged as it lands in shared memory. Click any
+other tile to see which rows and columns it covers.
+
+<TileCopyDiagram M={1024} K={512} BM={128} BK={64} tile={[3, 5]} caption="A (1024,512) in global memory, cut into (128,64) tiles; the tile of CTA (3,5) is copied to shared memory. Click a tile to pick another." />
+
+In global memory the tile is not contiguous: it is 128 pieces of 128 bytes, one per row, each
+$512 \times 2 = 1{,}024$ bytes after the previous one. Its first byte is at offset
+$(384 \cdot 512 + 320) \cdot 2 = 393{,}856$. In shared memory the same 16,384 bytes sit
+together, one 128-byte row after another. Copied by 128 threads with 16-byte vector loads, that
+is 8 loads and 8 stores per thread, each with its own address. With TMA it is one instruction
+from one thread, and that instruction is given only the tile's corner, written column first:
+(320, 384) for CTA (3,5). The next two sections explain where that order comes from.
+
+## The tensor map
+
+CUtensorMap is a 128-byte host-encoded descriptor for asynchronous Tensor Memory Access (TMA) which encodes the following information
+
+- Base Pointer (globalAddress): The starting device memory address of the tensor.
+- Rank & Dimensions (tensorRank, globalDim): The number of axes (1D to 5D) and the total size of the tensor along each axis in elements.
+- Data Type (tensorDataType): The element format (FP16, BF16, FP32, INT8, FP8, etc.), which tells the hardware the byte width of each element.
+- Memory Strides (globalStrides): The byte distance required to step from one row, plane, or volume to the next in global memory.
+- Sub-sampling Strides (elementStrides): Whether to read elements densely (1) or skip elements along an axis while filling the tile.
+
+```cpp
+CUtensorMap map;
+uint64_t gdim[2]    = {512, 1024};      // sizes, contiguous dim first
+uint64_t gstride[1] = {512 * 2};        // bytes; dim 0 is implicit
+uint32_t box[2]     = {64, 128};        // tile size, dim 0 first as it is contigous
+uint32_t estride[2] = {1, 1};           // every element
+cuTensorMapEncodeTiled(
+    &map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, dA,
+    gdim, gstride, box, estride,
+    CU_TENSOR_MAP_INTERLEAVE_NONE,
+    CU_TENSOR_MAP_SWIZZLE_NONE,         // or SWIZZLE_128B
+    CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE); // out of bounds -> 0
+```
+
+The order of the dimensions is the first thing to notice. TMA numbers dimensions from the
+**contiguous** one: dimension 0 is $k$ (stride 1), dimension 1 is $m$. So the global size is
+`{512, 1024}`, the reverse of the $(M, K)$ shape, and the stride of dimension 0 is not passed at
+all: it is always one element.
+
+| Argument | Variable | Value for $A$ | Description |
+| --- | --- | --- | --- |
+| `tensorMap` | `map` | `&map` | Where the 128-byte descriptor is written. The address must be 64-byte aligned. |
+| `tensorDataType` | — | `CU_TENSOR_MAP_DATA_TYPE_FLOAT16` | Element type. It fixes the element size (2 bytes here), which turns element counts into bytes. |
+| `tensorRank` | — | `2` | Number of dimensions, 1 to 5 (at least 3 with interleaving). |
+| `globalAddress` | `dA` | device pointer to `A` | Address of element (0, 0) of the tensor in global memory. Must be 16-byte aligned. |
+| `globalDim` | `gdim` | `{512, 1024}` | Size of each dimension in elements, contiguous dimension first. Each is 1 to $2^{32}$. TMA treats anything outside these sizes as out of bounds. |
+| `globalStrides` | `gstride` | `{1024}` | Byte stride of dimensions 1 to rank − 1 (one entry fewer than the rank). Dimension 0 is always one element and is not passed. Each must be a multiple of 16 and below $2^{40}$. |
+| `boxDim` | `box` | `{64, 128}` | Size of the box (tile) one instruction copies, in elements, contiguous dimension first. Each is 1 to 256, and the inner row, `boxDim[0]` × element size, must be a multiple of 16 bytes (here 128). |
+| `elementStrides` | `estride` | `{1, 1}` | Step between the elements taken along each dimension, 1 to 8. A value of 2 takes every other element and copies ⌈boxDim / 2⌉ of them. Entry 0 is ignored without interleaving. |
+| `interleave` | — | `CU_TENSOR_MAP_INTERLEAVE_NONE` | Interleaved layouts such as NC/8HWC8 for convolutions; `NONE` for an ordinary dense tensor. |
+| `swizzle` | — | `CU_TENSOR_MAP_SWIZZLE_NONE` (or `_128B`) | How 16-byte chunks are permuted as they land in shared memory to avoid bank conflicts (32, 64 or 128-byte spans). The inner box row must fit in the span, so 128 bytes at most with `_128B`. |
+| `l2Promotion` | — | `CU_TENSOR_MAP_L2_PROMOTION_L2_128B` | Granularity (none, 64, 128 or 256 bytes) at which L2 fetches the data from DRAM. |
+| `oobFill` | — | `CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE` | What out-of-bounds elements become: `NONE` writes zeros; `NAN_REQUEST_ZERO_FMA` writes a special NaN (floating-point types only). |
+
+The map is passed to the kernel as a `const __grid_constant__ CUtensorMap` parameter. A kernel
+parameter lives in constant memory, and `__grid_constant__` lets the kernel take its address,
+which the TMA instruction needs.
+
+## The TMA tensor
+
+The tensor map describes the global tensor. The kernel still has to say *which* tile to copy,
+as a coordinate in TMA's dimension order. CuTe builds both from the same tensor:
+
+```cpp
+using T = cutlass::half_t;
+Tensor mA = make_tensor(make_gmem_ptr(dA),
+                        make_layout(make_shape(1024, 512), make_stride(512, _1{})));
+auto sA_layout = make_layout(make_shape(_128{}, _64{}), make_stride(_64{}, _1{}));
+
+// builds the tensor map
+auto tma_load = make_tma_copy(SM90_TMA_LOAD{}, mA, sA_layout);
+auto gmem_tensor_coord = tma_load.get_tma_tensor(shape(mA));
+cute::print(gmem_tensor_coord);
+```
+
+```text
+ArithTuple(_0,_0) o (1024,512):(_1@1,_1@0)
+```
+
+This is the **TMA tensor**. It holds no data and no pointer. It is made of three parts:
+
+1. **An `ArithmeticTuple` as its iterator**, `ArithTuple(_0,_0)`. Where an ordinary tensor
+   starts at a pointer, this one starts at a coordinate, here (0, 0). Offsets are added to it
+   element by element, so "advancing" the tensor moves the coordinate.
+2. **A layout**, `make_layout(shape(mA), basis_stride)` = `(1024,512):(1@1,1@0)`. The shape is
+   the shape of $A$; only the strides are unusual.
+3. **Basis strides.** A stride written `1@i` is a **scaled basis**: the unit vector $E_i$ that
+   adds 1 to entry $i$ of the coordinate and leaves the others alone. They record which TMA
+   dimension each mode of $A$ maps to:
+   - mode 0 ($m$) is mapped to TMA dimension 1, so its stride is `1@1`;
+   - mode 1 ($k$) is mapped to TMA dimension 0, so its stride is `1@0`.
+
+
+### Partitioning with `tma_partition`
+
+Inside the kernel, the CTA cuts its tile out of the TMA tensor with `local_tile`, as it would cut
+a tile out of an ordinary tensor, and then lets `tma_partition` arrange the global and shared
+sides for the copy:
+
+The destination is a buffer in shared memory. TMA requires its address to be 128-byte
+aligned, so the kernel declares it with `alignas`:
+
+```cpp
+struct SharedStorage {
+  alignas(1024) T a[cosize_v<decltype(sA_layout)>];  // 128 x 64 halves = 16 KiB
+  alignas(8) uint64_t bar;                          // the mbarrier, used below
+};
+extern __shared__ char smem_raw[];
+auto& smem = *reinterpret_cast<SharedStorage*>(smem_raw);
+```
+
+128 bytes is the minimum for an unswizzled box. The kernel aligns to 1024 bytes instead, because
+the 128-byte swizzle repeats every 1024 bytes and the same buffer then works with
+`CU_TENSOR_MAP_SWIZZLE_128B`. The address printed below, `0x73a300000400`, is a multiple of
+1024.<Sidenote>The 128-byte requirement for the shared-memory address of a bulk tensor copy is
+stated in the CUDA C++ Programming Guide's section on the Tensor Memory Accelerator.</Sidenote>
+
+```cpp
+// Shared-memory tile, shape (128,64)
+Tensor sA = make_tensor(
+    make_smem_ptr(smem.a),  // shared memory pointer 
+    sA_layout);             // its layout: (128,64):(64,1)
+
+// This CTA's tile of the TMA tensor, shape (128,64), holding TMA coordinates, not data
+Tensor gA = local_tile(
+    gmem_tensor_coord,                     // the whole TMA tensor, (1024,512):(1@1,1@0)
+    Shape<_128, _64>{},                    // tile size (BM, BK)
+    make_coord(blockIdx.x, blockIdx.y));   // which tile: (bm, bk), ex : (3,5) for this CTA
+
+// Split both sides into "what one TMA instruction moves" x "how many instructions"
+auto [tAgA, tAsA] = tma_partition(
+    tma_load,                // the TMA copy atom from make_tma_copy (holds the tensor map)
+    Int<0>{},                // The CTA's position in its multicast group: 0 (no multicast used now)
+    Layout<_1>{},            // multicast group layout: 1 CTA, i.e. no multicast
+    group_modes<0, 2>(sA),   // smem destination, both modes folded into one box mode
+    group_modes<0, 2>(gA));  // gmem source (coordinates), folded the same way
+// Returns the global side first (tAgA), then the shared side (tAsA)
+```
+
+For CTA (3,5) the kernel printed:
+
+```text
+gA   : ArithTuple(320,384) o (_128,_64):(_1@1,_1@0)
+tAgA : ArithTuple(320,384) o (((_64,_128),_1)):(((_1@0,_1@1),_0))
+tAsA : smem_ptr[16b](0x73a300000400) o ((_8192,_1)):((_1,_0))
+```
+<TileCopyDiagram M={1024} K={512} BM={128} BK={64} tile={[3, 5]} corners caption="The four corner elements of CTA (3,5)'s tile: gA(m,k) and tAgA(i) in global memory, sA(m,k) and tAsA(i) in shared memory, with i = k + 64·m. Click a tile to pick another." />
+
+The two tensors are indexed the same way, but they hold different things: `tAgA(i)` is a TMA
+coordinate and `tAsA(i)` is a shared-memory address. Take $i = 0$. `tAgA(0)` is the coordinate
+(320, 384), which in TMA's order is column $k = 320$, row $m = 384$. `tAsA(0)` is the first
+element of `sA`, at `0x73a300000400`. So TMA copies $A(384, 320)$ into the first shared-memory
+element. Check the next one: `tAgA(1)` = (321, 384), so $A(384, 321)$ lands in `tAsA(1)`, two
+bytes further on.
+
+
+#### What `copy` takes from them
+
+`copy(tma_load.with(bar), tAgA, tAsA)` loops over the trailing mode, here once. For each box, the
+TMA atom reads only two things: the coordinate of the box's first element, `tAgA(0)` =
+`(320,384)`, and the raw shared-memory address, `tAsA.data()`. These become the
+`{%r5, %r3}` coordinate and the destination operand of the `cp.async.bulk.tensor` instruction
+below. The rest of the layout is never used at run time. It exists so that CuTe can check at
+compile time that the box is contiguous in shared memory and fits one instruction.<Sidenote>See
+`copy_unpack` for `SM90_TMA_LOAD` in the same file: `auto src_coord = src(Int<0>{});` and
+`void* dst_ptr = raw_pointer_cast(dst.data());`, which are then passed to the PTX
+wrapper.</Sidenote>
+
+
+
+
+## Issuing the copy and waiting for it
+
+A TMA load is asynchronous: the instruction returns at once, and the bytes arrive later. The
+kernel learns that they have arrived from an **mbarrier**, a 64-bit object in shared memory that
+counts two things, thread arrivals and **transaction bytes**. A phase of the barrier completes
+when both counts reach zero. Thread 0 says how many bytes to expect, the TMA unit counts them
+off as it writes, and every thread waits for the phase to complete.
+
+```cpp
+using Bar = cutlass::arch::ClusterTransactionBarrier;
+constexpr int kBytes = sizeof(T) * size(sA_layout);  // 16384
+
+if (threadIdx.x == 0) Bar::init(&smem.bar, 1);  // 1 arrival per phase
+cutlass::arch::fence_barrier_init();
+__syncthreads();
+
+if (threadIdx.x == 0) {
+  Bar::arrive_and_expect_tx(&smem.bar, kBytes);
+  copy(tma_load.with(smem.bar), tAgA, tAsA);    // one instruction
+}
+Bar::wait(&smem.bar, 0);  // every thread waits for phase 0
+// sA is ready
+```
+
+Step through the handshake:
+
+<SequenceSteps participants={tmaPostParticipants} messages={tmaPostMessages} title="One TMA load, one mbarrier phase" />
+
+The PTX for these calls, from the CuTe kernel (the instruction is one line in the file, split here):
+
+```text
+mbarrier.init.shared::cta.b64 [%r244], %r243;
+fence.mbarrier_init.release.cluster;
+mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r249], %r246;
+cp.async.bulk.tensor.2d.shared::cta.global
+    .mbarrier::complete_tx::bytes.L2::cache_hint
+    [%r248], [%rd188, {%r5, %r3}], [%r249], %rd189;
+mbarrier.try_wait.parity.shared::cta.b64 P1, [%r252], %r253, %r254;
+```
+
+The `cp.async.bulk.tensor` line holds the whole copy: the shared-memory destination, the address
+of the tensor map, the coordinate `{%r5, %r3}` = (320, 384), and the barrier to report to. The
+`L2::cache_hint` operand is an optional cache policy that CuTe always passes. A hand-written
+kernel with raw PTX can leave it out:
+
+```cpp
+asm volatile(
+    "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
+    " [%0], [%1, {%2, %3}], [%4];"
+    :: "r"(smem_u32(sA)), "l"(&map), "r"(64 * blockIdx.y), "r"(128 * blockIdx.x),
+       "r"(smem_u32(&bar)) : "memory");
+```
+
+## Summary
+
+- Before Hopper, every thread computed addresses and copied its own elements, through registers
+  (`LDG` + `STS`) or, on Ampere, with one `cp.async` per 16 bytes.
+- TMA copies a whole tile with one instruction from one thread. The global tensor is described
+  once in a 128-byte tensor map, whose dimension 0 is the contiguous one.
+- CuTe's TMA tensor, `ArithTuple(_0,_0) o (1024,512):(_1@1,_1@0)`, maps an element $(m, k)$ to
+  the TMA coordinate $(k, m)$ with basis strides; `local_tile` and `tma_partition` turn it into
+  the box corner and box that the instruction takes.
+- The kernel waits on an mbarrier: one thread expects the full box size in bytes, the TMA unit
+  counts them off, and every thread waits on the phase parity.
+
+## References
+
+- NVIDIA, [CUDA Driver API: Tensor Map Object Management](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html) (`cuTensorMapEncodeTiled`).
+- NVIDIA, [PTX ISA: `cp.async.bulk.tensor`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-tensor) and [`mbarrier`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier).
+- NVIDIA, [CUDA C++ Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/) (asynchronous data copies using the Tensor Memory Accelerator).
+- CUTLASS at [`f1eac88`](https://github.com/NVIDIA/cutlass/tree/f1eac8846a025862b609616b3c172114028e0f67) (version 4.5.0): `include/cute/atom/copy_traits_sm90_tma.hpp` (`make_tma_copy`, `get_tma_tensor`, `tma_partition`) and `include/cutlass/arch/barrier.h` (`ClusterTransactionBarrier`).
+- C. D. Bose, C. Avalos Baddouh, J. Pan, T. G. Rogers, [When and Why to Use TMA: A Workload-Grounded Characterization of Tensor Memory Acceleration on NVIDIA Hopper GPUs](https://arxiv.org/abs/2610.34907), arXiv:2610.34907, 2026.
+- On this blog: [The CuTe DSL API, Function by Function](/blog/cute-dsl-api/), [Hopper and Blackwell Kernel Q&A](/blog/hopper-blackwell-kernel-qa/), [PTX](/blog/ptx/).
