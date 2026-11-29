@@ -1,0 +1,239 @@
+---
+// Interactive explorer of a 4 KiB guest disk write through VirtIO-blk, QEMU coroutines,
+// qcow2 L1/L2 cluster mapping (overwrite vs. first-write cluster allocation / COW), and
+// Linux io_uring.
+// Usage in .mdx:
+//   import DiskWriteExplorer from "../../utils/qemu/DiskWriteExplorer.astro";
+//   <DiskWriteExplorer title="Tracing a 4 KiB guest disk write through VirtIO-blk and qcow2" />
+import "./qemu.css";
+import {
+	ALLOC_SPLIT,
+	DEMO_BUF_GPA,
+	DEMO_BUF_HVA,
+	DEMO_GUEST_OFFSET,
+	OVERWRITE_SPLIT,
+	OVERWRITE_STEPS,
+	fmtHex32,
+} from "./diskWrite";
+import { fmtHex64 } from "./flatView";
+
+interface Props {
+	title?: string;
+}
+
+const {
+	title = "Tracing a 4 KiB guest disk write through VirtIO-blk and qcow2",
+} = Astro.props;
+const initSplit = OVERWRITE_SPLIT;
+const initStep = OVERWRITE_STEPS[3];
+---
+
+<figure class="qemuf q-disk" data-mode="overwrite" data-step="3">
+	{title && <figcaption class="qemuf-title">{title}</figcaption>}
+
+	<div class="qemuf-tabs">
+		<button type="button" class="qdw-mode" data-mode="overwrite" aria-pressed="true">
+			Case A: Overwrite (L2 hit — cluster already allocated)
+		</button>
+		<button type="button" class="qdw-mode" data-mode="alloc" aria-pressed="false">
+			Case B: First write (L2 miss — allocate 64 KiB cluster / COW)
+		</button>
+	</div>
+
+	<div class="qemuf-card">
+		<div class="qdw-hdr qemuf-mono">
+			<span>Write <b>4096 B</b> from GPA <b>{fmtHex32(DEMO_BUF_GPA)}</b> (HVA {fmtHex64(DEMO_BUF_HVA)})</span>
+			<span>Guest disk offset <b>{fmtHex32(DEMO_GUEST_OFFSET)}</b> (sector <b>{initSplit.sector512.toString()}</b>)</span>
+		</div>
+
+		<div class="qdw-split">
+			<div class="qdw-seg l1">
+				<span class="qdw-slbl">L1 Index [63:29]</span>
+				<code class="qemuf-mono">L1[{initSplit.l1Index.toString()}]</code>
+			</div>
+			<div class="qdw-seg l2">
+				<span class="qdw-slbl">L2 Index [28:16]</span>
+				<code class="qemuf-mono">L2[{initSplit.l2Index.toString()}] (0x{initSplit.l2Index.toString(16)})</code>
+			</div>
+			<div class="qdw-seg off">
+				<span class="qdw-slbl">In-Cluster [15:0]</span>
+				<code class="qemuf-mono">+0x{initSplit.offsetInCluster.toString(16).padStart(4, "0")}</code>
+			</div>
+			<div class="qdw-seg host">
+				<span class="qdw-slbl">Host File Offset (qcow2)</span>
+				<code class="qemuf-mono qdw-host-out">{fmtHex32(initSplit.hostFileOffset)}</code>
+			</div>
+		</div>
+
+		<div class="qemuf-tabs qdw-step-tabs">
+			{
+				OVERWRITE_STEPS.map((s, i) => (
+					<button type="button" class="qdw-step-btn" data-idx={i} aria-pressed={String(i === 3)}>
+						{s.shortLabel}
+					</button>
+				))
+			}
+		</div>
+
+		<div class="qdw-pipe">
+			<div class="qdw-layer">
+				<span class="qemuf-badge exec qdw-layer-badge">{initStep.layer}</span>
+				<code class="qemuf-mono qdw-file">{initStep.file}</code>
+			</div>
+			<div class="qdw-action qemuf-mono">{initStep.action}</div>
+		</div>
+	</div>
+
+	<div class="qemuf-note qdw-note">
+		<p set:html={initStep.note} />
+	</div>
+</figure>
+
+<script>
+	import {
+		ALLOC_SPLIT,
+		ALLOC_STEPS,
+		OVERWRITE_SPLIT,
+		OVERWRITE_STEPS,
+		fmtHex32,
+	} from "./diskWrite";
+
+	for (const fig of document.querySelectorAll<HTMLElement>(".q-disk")) {
+		const modeBtns = [...fig.querySelectorAll<HTMLButtonElement>(".qdw-mode")];
+		const stepWrap = fig.querySelector<HTMLElement>(".qdw-step-tabs")!;
+		const hostOut = fig.querySelector<HTMLElement>(".qdw-host-out")!;
+		const layerBadge = fig.querySelector<HTMLElement>(".qdw-layer-badge")!;
+		const fileEl = fig.querySelector<HTMLElement>(".qdw-file")!;
+		const actionEl = fig.querySelector<HTMLElement>(".qdw-action")!;
+		const noteEl = fig.querySelector<HTMLElement>(".qdw-note p")!;
+
+		let mode: "overwrite" | "alloc" = "overwrite";
+		let idx = 3;
+
+		const getSteps = () => (mode === "overwrite" ? OVERWRITE_STEPS : ALLOC_STEPS);
+
+		const render = () => {
+			const steps = getSteps();
+			const split = mode === "overwrite" ? OVERWRITE_SPLIT : ALLOC_SPLIT;
+			const s = steps[idx];
+
+			for (const b of modeBtns) {
+				b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+			}
+
+			hostOut.textContent =
+				mode === "overwrite"
+					? `${fmtHex32(split.hostFileOffset)} (existing)`
+					: `${fmtHex32(split.hostFileOffset)} (newly allocated)`;
+
+			stepWrap.innerHTML = steps
+				.map(
+					(st, i) =>
+						`<button type="button" class="qdw-step-btn" data-idx="${i}" aria-pressed="${String(i === idx)}">${st.shortLabel}</button>`,
+				)
+				.join("");
+			for (const b of stepWrap.querySelectorAll<HTMLButtonElement>(".qdw-step-btn")) {
+				b.addEventListener("click", () => {
+					idx = Number(b.dataset.idx);
+					render();
+				});
+			}
+
+			layerBadge.textContent = s.layer;
+			fileEl.textContent = s.file;
+			actionEl.textContent = s.action;
+			noteEl.innerHTML = s.note;
+		};
+
+		for (const b of modeBtns) {
+			b.addEventListener("click", () => {
+				mode = (b.dataset.mode as "overwrite" | "alloc") ?? "overwrite";
+				idx = 3; // jump to qcow2 step so the reader immediately sees the difference
+				render();
+			});
+		}
+		render();
+	}
+</script>
+
+<style>
+	.qdw-hdr {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: 0.3rem 0.75rem;
+		font-size: 0.73rem;
+		color: var(--muted);
+		padding-bottom: 0.5rem;
+		margin-bottom: 0.55rem;
+		border-bottom: 1px solid var(--faint);
+	}
+	.qdw-hdr b {
+		color: var(--text);
+	}
+	.qdw-split {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 0.45rem;
+		margin-bottom: 0.65rem;
+	}
+	@media (max-width: 680px) {
+		.qdw-split {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+	.qdw-seg {
+		padding: 0.38rem 0.5rem;
+		border-radius: 6px;
+		border: 1px solid var(--faint);
+		text-align: center;
+	}
+	.qdw-seg.l1 {
+		background: var(--q-exec-soft);
+	}
+	.qdw-seg.l2 {
+		background: var(--q-rom-soft);
+	}
+	.qdw-seg.off {
+		background: var(--q-mmio-soft);
+	}
+	.qdw-seg.host {
+		background: var(--q-ram-soft);
+	}
+	.qdw-slbl {
+		display: block;
+		font-size: 0.64rem;
+		font-weight: 600;
+		color: var(--muted);
+		text-transform: uppercase;
+		letter-spacing: 0.03em;
+		margin-bottom: 0.12rem;
+	}
+	.qdw-seg code {
+		font-size: 0.73rem;
+		font-weight: 600;
+		color: var(--text);
+	}
+	.qdw-pipe {
+		padding: 0.55rem 0.65rem;
+		background: var(--bg);
+		border: 1px solid var(--faint);
+		border-radius: 6px;
+	}
+	.qdw-layer {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+		margin-bottom: 0.35rem;
+	}
+	.qdw-file {
+		font-size: 0.71rem;
+		color: var(--muted);
+	}
+	.qdw-action {
+		font-size: 0.75rem;
+		line-height: 1.5;
+		color: var(--text);
+	}
+</style>

@@ -1,0 +1,968 @@
+---
+title: "Inside QEMU: Emulation, Virtualization and the Core Codebase"
+description: "How QEMU runs a guest machine end to end: the event loop and Big QEMU Lock, QOM and device realization, the Memory API and FlatViews, TCG dynamic binary translation, SoftMMU, executing mov and add instructions, disk virtualization and qcow2 writes, GPU passthrough and kernel launches, and a guided tour of the core codebase."
+date: 2026-11-29
+tags: [Systems, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+import DiskWriteExplorer from "../../utils/qemu/DiskWriteExplorer.astro";
+import FlatViewExplorer from "../../utils/qemu/FlatViewExplorer.astro";
+import InsnExecSteps from "../../utils/qemu/InsnExecSteps.astro";
+import SoftMmuSteps from "../../utils/qemu/SoftMmuSteps.astro";
+import TcgPipelineSteps from "../../utils/qemu/TcgPipelineSteps.astro";
+import {
+	archEdges,
+	archNodes,
+	bootMessages,
+	bootParticipants,
+	codebaseEdges,
+	codebaseNodes,
+	gpuArchEdges,
+	gpuArchNodes,
+	gpuLaunchMessages,
+	gpuLaunchParticipants,
+	qomClasses,
+	qomRelations,
+	virtioMessages,
+	virtioParticipants,
+} from "../../utils/qemu/qemuFigures";
+import UmlClassDiagram from "../../utils/uml/UmlClassDiagram.astro";
+
+## Background
+
+When you launch a Linux virtual machine on your laptop or boot an ARM64 kernel on an x86-64 build
+server, the guest operating system expects an entire computer: CPUs with privilege rings and page
+tables, gigabytes of physical RAM, a PCI bus, an interrupt controller, a disk controller, and a
+serial port. **QEMU** (Quick Emulator) supplies all of that inside a single ordinary user-space
+process. What makes QEMU unusual is that it wears two hats at once. When the guest and host have
+different instruction sets, QEMU acts as a **dynamic binary translator**, compiling guest machine
+code into native host machine code on the fly. When the guest and host share an instruction set
+and hardware virtualization is available, QEMU hands CPU execution to the host kernel (such as
+Linux **KVM**, Kernel-based Virtual Machine) and acts as the **virtual machine monitor** (VMM)
+that builds the motherboard, emulates devices, and routes I/O.
+
+Understanding QEMU's internals explains almost every performance cliff and debugging puzzle you hit
+in virtualization. It explains why accessing an emulated device register costs microseconds while
+reading guest RAM costs nanoseconds, why VirtIO uses shared memory rings plus `ioeventfd` and
+`irqfd` to keep the virtual CPU out of user space, why self-modifying guest code triggers subtle
+flushes, and how a single C codebase manages dozens of CPU architectures and hundreds of hardware
+devices without collapsing under its own weight.
+
+This post walks through QEMU's architecture, its core runtime algorithms, and where each piece
+lives in the source tree. It covers, in order:
+
+1. the **big picture**: system mode vs. user mode, threads, and how one machine model serves
+   multiple accelerators;
+2. **bootstrapping and the event loop**: how `qemu_init()` builds a machine and how `AioContext`
+   and the **Big QEMU Lock (BQL)** keep the main loop and vCPU threads from colliding;
+3. the **QEMU Object Model (QOM)** and **qdev**: how QEMU implements inheritance, properties, and
+   two-phase device realization in plain C;
+4. the **Memory API**: how a nested `MemoryRegion` tree flattens into a `FlatView` and feeds KVM
+   memslots, with a worked 2 GiB guest address map;
+5. the **Tiny Code Generator (TCG)**: translating a concrete RISC-V loop to TCG IR and x86-64
+   machine code, and patching jumps via **direct block chaining**;
+6. **SoftMMU and single-instruction execution**: how QEMU's software TLB turns a guest virtual
+   address into a host pointer in one compare and one 64-bit addition, followed by a complete
+   byte-to-register trace of `mov` and `add` under both TCG (with lazy EFLAGS) and KVM;
+7. **KVM and VirtIO**: the `KVM_RUN` loop, VM-exits, and zero-copy shared rings with `ioeventfd`
+   and `irqfd`;
+8. **disk and GPU virtualization**: how QEMU's block coroutine graph and `qcow2` L1/L2 tables handle
+   a 4 KiB guest disk write, and how VFIO passthrough (vs. `virtio-gpu`) lets a guest launch a
+   CUDA kernel with zero QEMU VM-exits on the hot path;
+9. a **guided tour of the core codebase**: the directory layout and the reading order for tracing
+   bugs or adding a device.
+
+All file paths, symbols, and links in this post refer to **QEMU v10.0.0**.<Sidenote>Primary
+source tree: [qemu/qemu at `v10.0.0`](https://gitlab.com/qemu-project/qemu/-/tree/v10.0.0).
+Earlier blog posts and textbooks often cite `softmmu/vl.c` or `qemu_mutex_lock_iothread()`; QEMU
+renamed `softmmu/` to `system/` in v8.2 and renamed the iothread mutex helpers to `bql_lock()` and
+`bql_unlock()` in v9.0.</Sidenote> Background on hardware TLBs and caches is covered in
+[CPU Microarchitecture for Low-Latency Code](/blog/cpu-microarchitecture/).
+
+## The big picture: two modes and one architecture
+
+QEMU builds two families of binaries from the same repository:
+
+- **System emulation** (`qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv64`, ...):
+  emulates a full machine — physical memory, MMU, privileged instructions, interrupt controllers,
+  buses, and peripherals — so an unmodified operating system kernel can boot inside it.
+- **User-mode emulation** (`qemu-aarch64`, `qemu-riscv64`, ... in `linux-user/` and `bsd-user/`):
+  runs a single foreign-architecture Linux or BSD user-space binary directly on the host kernel.
+  There is no guest OS, no virtual motherboard, and no SoftMMU; QEMU translates guest instructions
+  with TCG and forwards guest Linux syscalls to the host kernel (adjusting struct layouts and
+  endianness along the way).
+
+The rest of this post focuses on **system emulation**, because it exercises every core subsystem.
+Inside a running `qemu-system-*` process, QEMU cleanly separates **what machine is being
+modeled** (the board, CPUs, memory layout, and devices) from **how guest instructions are
+executed** (the **accelerator**). That split lets the exact same `q35` x86 motherboard or `virt`
+ARM motherboard run under **TCG** (software JIT), **KVM** (Linux hardware virtualization), **HVF**
+(macOS Hypervisor.framework), **WHPX** (Windows), or **Xen**.
+
+Click any box in the diagram below to see which threads, locks, and source files back it.
+
+<BoxDiagram
+	nodes={archNodes}
+	edges={archEdges}
+	selected="vcpu"
+	grid={{ cellW: 162, cellH: 52, gapX: 54, gapY: 46 }}
+	title="Inside a running qemu-system-x86_64 process"
+/>
+
+Three kinds of host threads live inside that process:
+
+1. **One Main Thread** running the primary event loop (`qemu_main_loop()`). It handles timers,
+   management commands on the **QEMU Machine Protocol (QMP)** socket, user interfaces (VNC/SPICE),
+   and callbacks for legacy devices.
+2. **One thread per virtual CPU (vCPU)**. Under KVM, each vCPU thread spends almost all its time
+   blocked inside an `ioctl(vcpu_fd, KVM_RUN, 0)` call while the physical CPU executes guest
+   instructions directly. Under **Multi-Threaded TCG (MTTCG)**, each vCPU thread runs translated
+   host code in parallel inside a shared JIT code cache.
+3. **Zero or more IOThreads** (`-object iothread,id=io0`). Each IOThread runs an independent event
+   loop dedicated to high-throughput VirtIO devices so disk or network traffic does not contend with
+   the main loop.
+
+## Bootstrapping a VM and the event loop
+
+### From `main()` to `qemu_main_loop()`
+
+The entry point of every system emulator is surprisingly tiny. In
+[`system/main.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/main.c), `main()` is
+just three calls:
+
+```c
+int main(int argc, char **argv)
+{
+    qemu_init(argc, argv);
+    int status = qemu_main_loop();
+    qemu_cleanup(status);
+    return status;
+}
+```
+
+Almost all startup orchestration happens inside `qemu_init()` in
+[`system/vl.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/vl.c).<Sidenote>Why
+is the file named `vl.c`? Historical trivia: in 2003 Fabrice Bellard originally called the system
+emulator "Virtual Linux" (`vl.c`), and the filename stuck for over twenty years.</Sidenote>
+Before `main()` even starts, C constructor functions (`__attribute__((constructor))`) register
+every QOM type, accelerator, machine board, and device model into module lists. `qemu_init()`
+walks through a strict sequence:
+
+1. **Initialize core subsystems**: `module_call_init(MODULE_INIT_QOM)` populates the global type
+   table; `qemu_init_main_loop()` creates the main `AioContext` and initializes the BQL.
+2. **Parse command-line options**: options like `-machine q35`, `-m 4G`, `-smp 4`, `-accel kvm`,
+   and `-device virtio-blk-pci` are parsed into QDicts and QAPI option objects rather than
+   immediately instantiating hardware, because options can appear in any order.
+3. **Create the machine and configure accelerators**: `qemu_create_machine()` instantiates the
+   chosen `MachineState`, and `configure_accelerators()` selects KVM, TCG, or HVF and calls
+   `acc->init_machine()` (opening `/dev/kvm` or allocating TCG's JIT buffer).
+4. **Build the board (`machine_run_board_init()`)**: calls the board's `init` method (for example
+   `pc_init1()` in `hw/i386/pc_piix.c` or `machvirt_init()` in `hw/arm/virt.c`). This allocates
+   guest RAM, wires the PCI root complex and interrupt controller, creates vCPUs (spawning one
+   host `pthread` per vCPU), and realizes every device plugged on the command line.
+5. **Reset and enter the loop**: `qemu_system_reset()` puts every bus and CPU into power-on state,
+   unparks the vCPU threads, and hands the main thread to `qemu_main_loop()` in
+   [`system/runstate.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/runstate.c).
+
+### Threading, `AioContext` and the Big QEMU Lock (BQL)
+
+QEMU's concurrency model rests on two primitives: **`AioContext`** (an asynchronous event loop) and
+the **Big QEMU Lock (BQL)** (a global mutex protecting shared machine and legacy device state).
+
+An **`AioContext`** (`include/qemu/aio.h`, `util/async.c`, `util/aio-posix.c`) wraps a host
+polling mechanism (`ppoll`, `epoll`, or `io_uring`) together with three event sources: watched file
+descriptors (sockets, pipes, `eventfd`s), timers, and **Bottom Halves (BHs)** — lightweight
+deferred callbacks scheduled to run safely on the next loop iteration (similar to a task queue).
+The main thread integrates its `AioContext` with GLib's `GMainContext` so GTK/VNC/SPICE UI
+callbacks and QEMU I/O handlers share a single poll call.
+
+Because many older device models (legacy IDE, PS/2 keyboard, serial UART, PIC) were written before
+QEMU became multi-threaded, they assume only one thread mutates their registers at a time. That
+serialization is enforced by the **BQL** (`bql_lock()` / `bql_unlock()` in
+[`system/cpus.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/cpus.c)).<Sidenote>QEMU
+used to carry a second coarse lock — the `AioContext` lock — for the block layer. Removing it in
+QEMU 9.0 eliminated a notorious class of lock-ordering deadlocks between the BQL and block
+IOThreads.</Sidenote>
+
+There is an obvious deadlock risk: if the main thread holds the BQL while sleeping in `ppoll()`,
+no vCPU thread can ever acquire the BQL to handle an MMIO trap. QEMU solves this cleanly inside
+`os_host_main_loop_wait()` in
+[`util/main-loop.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/util/main-loop.c):
+
+```c
+bql_unlock();
+ret = qemu_poll_ns(gpollfds->data, gpollfds->len, timeout_ns);
+bql_lock();
+```
+
+Step through the diagram below to trace startup and one complete BQL handoff between the main loop
+and a vCPU thread.
+
+<SequenceSteps
+	participants={bootParticipants}
+	messages={bootMessages}
+	colWidth={128}
+	title="VM bootstrap and one main-loop / BQL handoff"
+/>
+
+## The QEMU Object Model (QOM) and qdev
+
+QEMU emulates hundreds of devices across dozens of machine boards, all in C99/C11 without C++.
+Early QEMU relied on ad-hoc function pointer tables and global variables; today almost everything —
+machines, CPUs, buses, PCI cards, memory backends, IOThreads, and accelerators — is a **QOM**
+(QEMU Object Model) object implemented in
+[`qom/object.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/qom/object.c).
+
+### Types, classes, and single inheritance in C
+
+QOM gives C single inheritance, interfaces, reference counting, and runtime-introspectable
+properties using four structs:
+
+- **`TypeInfo`**: a static descriptor written by the developer declaring the type's string `name`,
+  its `parent` name, `instance_size`, `class_size`, and two hooks: `class_init` and
+  `instance_init`.
+- **`TypeImpl`**: QOM's internal runtime record stored in a global `GHashTable`. Every
+  `type_init(...)` macro expands to a C constructor that converts a `TypeInfo` into a `TypeImpl`
+  before `main()` runs.
+- **`ObjectClass`**: a **singleton** struct allocated once per type (QOM's vtable). When a type is
+  first used, `type_initialize()` copies the parent's `ObjectClass` bytes into the child's
+  `ObjectClass` and then runs the child's `class_init` so it can override virtual method pointers.
+- **`Object`**: the base header embedded as the **first field** of every concrete instance struct.
+
+Embedding the parent struct as the first field is a classic C layout trick: a pointer to a
+`VirtIOBlock` has the exact same memory address as its embedded `VirtIODevice`, which has the same
+address as its embedded `DeviceState`, which has the same address as its embedded `Object`. Type
+casts like `DEVICE(obj)` or `VIRTIO_DEVICE(obj)` check `object_dynamic_cast_assert()` in debug
+builds and compile down to a zero-cost pointer cast.
+
+```c
+struct DeviceState {
+    Object parent_obj;     /* offset 0: safe to cast DeviceState* <-> Object* */
+    char *id;
+    bool realized;
+    BusState *parent_bus;
+};
+```
+
+### Two-phase construction: why `instance_init` is not enough
+
+Built on top of QOM is **qdev**
+([`hw/core/qdev.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/core/qdev.c)), which
+adds the concepts of **devices** (`DeviceState`), **buses** (`BusState`), **GPIO/IRQ lines**, and
+a **two-phase lifecycle**.
+
+Why can't a device finish setting itself up inside its constructor (`instance_init`)? Because at
+allocation time, QEMU has not yet applied the user's command-line properties (`-device
+virtio-blk-pci,drive=d0,num-queues=4`) or linked the device to its backend or parent bus. So qdev
+splits bring-up into two phases:
+
+1. **Creation & configuration**: `object_new(TYPE_VIRTIO_BLK_PCI)` allocates the struct and runs
+   `instance_init` from root (`Object`) down to the concrete subclass, setting safe defaults. Then
+   the machine code or CLI parser sets QOM properties (like `drive`, `iothread`, `mac`, `addr`).
+2. **Realization**: setting the boolean property `"realized"` to `true` (via `qdev_realize()`)
+   invokes `DeviceClass::realize(dev, &err)`. Only here — when all properties are final and errors
+   can be cleanly reported via `Error **errp` — does the device map its `MemoryRegion`s, claim
+   IRQ pins, create child buses, and become visible to the guest.
+
+Click any class in the UML diagram below to see how QOM, `qdev`, `VirtIODevice`, and
+`MachineState` fit together.
+
+<UmlClassDiagram
+	classes={qomClasses}
+	relations={qomRelations}
+	selected="dev"
+	title="Core QOM and qdev class hierarchy"
+/>
+
+## The Memory API: `MemoryRegion`s, `FlatView`s and Listeners
+
+A real computer's physical address space is messy. On an x86 PC, RAM starts at physical address
+`0x0`, gets punched through by legacy VGA windows and a PCI memory-mapped I/O (**MMIO**) hole,
+and gets shadowed at the top of 32-bit space by the BIOS flash ROM — and the guest firmware can
+enable, disable, or relocate PCI Base Address Registers (**BARs**) while the machine is running.
+
+QEMU models this with four abstractions in
+[`system/memory.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/memory.c) and
+[`system/physmem.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/physmem.c):
+
+- **`MemoryRegion` (MR)**: a node in a hierarchical tree. A `MemoryRegion` can be **RAM** (backed
+  by a host `RAMBlock` allocated via `mmap`), **ROM** (read-only RAM), **MMIO** (backed by a
+  `MemoryRegionOps` struct with `.read` and `.write` C callbacks), a **container** (a grouping node
+  with no backing of its own), or an **alias** (a window pointing to a slice of another
+  `MemoryRegion`). Subregions can overlap; higher `priority` wins.
+- **`AddressSpace` (AS)**: a root view over a `MemoryRegion` tree. An x86 machine has at least
+  `address_space_memory` (guest physical memory) and `address_space_io` (x86 I/O ports), plus
+  per-device address spaces when an IOMMU is present.
+- **`FlatView` and `FlatRange`**: walking a nested tree with priorities and aliases on every
+  guest memory access would be far too slow. Whenever a memory topology change commits
+  (`memory_region_transaction_commit()`), QEMU flattens the tree (`render_memory_region()`) into
+  a sorted array of **disjoint, non-overlapping `FlatRange`s** called a `FlatView`, merges adjacent
+  contiguous slices (`flatview_simplify()`), builds a multi-level radix lookup table
+  (`AddressSpaceDispatch`, searched by `phys_page_find()`), and swaps the `as->current_map`
+  pointer atomically using **RCU** (Read-Copy-Update) so concurrent readers never block.
+- **`MemoryListener`**: an observer interface notified of the exact diff between the old and new
+  `FlatView`. KVM registers a `MemoryListener` whose `.region_add` callback (`kvm_region_add()` in
+  `accel/kvm/kvm-all.c`) translates every RAM and ROM `FlatRange` into a
+  `KVM_SET_USER_MEMORY_REGION` ioctl so the host kernel can populate Intel EPT or AMD NPT page
+  tables. MMIO ranges are **deliberately omitted** from KVM memslots so guest accesses to them
+  cause an EPT violation and trap out to QEMU!
+
+### Worked example: flattening a 2 GiB guest physical map
+
+Consider a scaled-down 2 GiB guest physical address space (`0x0000_0000` .. `0x8000_0000`) with a
+root container `system` holding four children:
+
+- `pc.ram`: 2 GiB RAM at `0x0000_0000`, priority 0, backed by host virtual base
+  `0x0000_7f10_0000_0000`.
+- `pci-mmio`: a 256 MiB container at `0x4000_0000`, priority 1, containing two leaf MMIO devices:
+  `virtio-blk.bar0` (`+0x0`, 16 KiB) and `serial.mmio` (`+0x1_0000`, 4 KiB).
+- `vga.window`: a 128 KiB **alias** at `0x6000_0000`, priority 1, redirecting to `pc.ram` at
+  offset `0x000a_0000`.
+- `pc.bios`: a 1 MiB ROM at `0x7ff0_0000`, priority 2, backed by host virtual base
+  `0x0000_7f20_0000_0000`.
+
+Check one subtle case by hand: what happens at GPA `0x4000_5000`? It falls inside the `pci-mmio`
+container (`0x4000_0000..0x5000_0000`), between `virtio-blk.bar0` (ends at `0x4000_4000`) and
+`serial.mmio` (starts at `0x4001_0000`). Because a container has no backing of its own, only its
+leaf subregions carve intervals out of the lower-priority `pc.ram`. So `pc.ram` shines right
+through at `0x4000_4000..0x4001_0000` (48 KiB), producing **8 disjoint `FlatRange`s** and **6 KVM
+memslots** (the 2 MMIO ranges are excluded from KVM).
+
+And check the alias probe at GPA `0x6000_1200`: it hits `FlatRange [5]` (`0x6000_0000..0x6002_0000`,
+`offset_in_region = 0x000a_0000`). Inside `address_space_translate()`, the local offset is
+
+$$
+\text{xlat} = \texttt{0x000a\_0000} + (\texttt{0x6000\_1200} - \texttt{0x6000\_0000}) = \texttt{0x000a\_1200}
+$$
+
+which resolves to host virtual address `0x0000_7f10_0000_0000 + 0x000a_1200 = 0x0000_7f10_000a_1200`.
+
+Try toggling each overlay region and probing different GPAs in the interactive explorer below.
+
+<FlatViewExplorer title="Interactive MemoryRegion flattener, GPA probe and KVM memslots" />
+
+## Tiny Code Generator (TCG): Dynamic Binary Translation
+
+When KVM is unavailable — or when you are emulating a foreign ISA such as RISC-V or ARM64 on an
+x86-64 host — QEMU uses the **Tiny Code Generator (TCG)**. Interpreting guest instructions one by
+one in a C `switch` loop would suffer roughly a 50–100× slowdown because every guest instruction
+pays fetch, decode, and indirect-branch overhead. Instead, TCG is a lightweight **Just-In-Time
+(JIT) compiler** that translates whole basic blocks of guest machine code into native host machine
+code and caches them in an executable host buffer (`code_gen_buffer`).
+
+### Translation Blocks and the execution loop
+
+TCG translates one **Translation Block (TB)** at a time. A TB is a sequence of guest instructions
+ending at the first control-flow instruction (branch, jump, call, return, or system call), a guest
+page boundary, or a maximum instruction cap.
+
+The runtime driver lives in
+[`accel/tcg/cpu-exec.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/tcg/cpu-exec.c).
+For every vCPU, `cpu_exec_loop()` repeats a tight loop:
+
+```c
+/* Simplified from accel/tcg/cpu-exec.c */
+while (!cpu_handle_exception(cpu, &ret)) {
+    if (cpu_handle_interrupt(cpu, &last_tb)) {
+        break;
+    }
+    tb = tb_lookup(cpu, pc, cs_base, flags, cflags);
+    if (tb == NULL) {
+        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+    }
+    if (last_tb != NULL) {
+        tb_add_jump(last_tb, tb_exit, tb); /* direct block chaining */
+    }
+    last_tb = cpu_loop_exec_tb(cpu, tb, pc, &last_tb, &tb_exit);
+}
+```
+
+`tb_lookup()` first checks a tiny per-vCPU direct-mapped jump cache (`tb_jmp_cache`) indexed by a
+hash of `pc`; if that misses, it searches the global lock-free hash table (`QHT`). Notice the key
+is not just `pc`: it also includes **`flags`** (privilege level, 32-bit vs. 64-bit mode, Thumb
+mode, floating-point enabled) and **`cflags`**, because the exact same bytes at the same `pc`
+decode differently if the CPU mode changes.
+
+### Frontend, IR optimization, and host backend
+
+Why does TCG have an intermediate representation (**TCG IR**) instead of translating directly from
+guest assembly to host assembly? Because supporting $G$ guest architectures on $H$ host
+architectures directly would require $G \times H$ translators. With TCG IR in the middle, QEMU only
+needs $G$ **frontends** (in `target/<guest>/translate.c`) and $H$ **backends** (in
+`tcg/<host>/tcg-target.c.inc`), reducing the problem from $G \times H$ to $G + H$.
+
+Inside `tb_gen_code()` (`accel/tcg/translate-all.c`), compilation proceeds in three fast stages:
+
+1. **Front-end decoding (`translator_loop()` in `accel/tcg/translator.c`)**: calls the guest
+   target's `translate_insn` callback in a loop until a branch ends the TB. Guest architectural
+   registers live inside the `CPUArchState` struct in memory; TCG IR exposes them as global temps
+   indexed off a single pinned host register, **`TCG_AREG0`** (for example `%rbp` on x86-64).
+2. **IR optimization (`tcg_optimize()` in `tcg/optimize.c`)**: unlike LLVM, TCG must compile a
+   basic block in microseconds because compilation runs on the critical path of guest execution.
+   So `tcg_optimize()` performs a single linear pass of constant folding, copy propagation,
+   algebraic simplification, and dead-code elimination.
+3. **Register allocation and host emission (`tcg_gen_code()` in `tcg/tcg.c`)**: runs a fast local
+   register allocator over the single basic block and invokes `tcg_out_op()` in
+   `tcg/<host>/tcg-target.c.inc` to write native machine bytes into `code_gen_buffer`.
+
+### Worked example: translating and chaining a RISC-V loop on x86-64
+
+Let's trace a concrete 4-instruction RISC-V RV64 loop that computes $a_0 \leftarrow a_0 + a_1 \cdot
+a_2$, starting with `a0 = 10`, `a1 = 7`, `a2 = 4`:
+
+```asm
+0x8000_1000: loop: add   a0, a0, a1
+0x8000_1004:       addi  a2, a2, -1
+0x8000_1008:       bnez  a2, loop
+0x8000_100c: done: ret
+```
+
+Checking the math over 4 iterations:
+- Iteration 1: `a0 = 10 + 7 = 17`, `a2 = 3` (branch taken to `0x8000_1000`)
+- Iteration 2: `a0 = 17 + 7 = 24`, `a2 = 2` (branch taken)
+- Iteration 3: `a0 = 24 + 7 = 31`, `a2 = 1` (branch taken)
+- Iteration 4: `a0 = 31 + 7 = 38`, `a2 = 0` (fall through to `0x8000_100c`)
+
+Notice what happens to the **branch at the end of TB0** (`0x8000_1008`). If TB0 returned to
+`cpu_exec_loop()` after every iteration, a tight loop would spend most of its time in the C
+dispatcher. Instead, TCG emits two **`goto_tb`** slots — slot `0` for the taken target
+(`0x8000_1000`) and slot `1` for the fall-through (`0x8000_100c`). On the very first run,
+`goto_tb 0` is an unpatched jump to the next instruction, which stores `pc` and executes
+`exit_tb(TB0 | 0)` back to `cpu_exec_loop()`. The dispatcher sees that TB0 exited via slot `0` and
+its next block is TB0 itself, so it calls **`tb_add_jump()`** to atomically rewrite the host `jmp`
+operand in `code_gen_buffer` to jump straight to `0x7f00_0010`!
+
+From iteration 2 onward, the vCPU never leaves `code_gen_buffer` until `a2` hits `0` (or an
+asynchronous interrupt sets the vCPU's `icount_decr` exit flag, which every TB prologue checks).
+Step through all 7 stages below.
+
+<TcgPipelineSteps title="RISC-V loop → TCG IR → x86-64 → Direct block chaining" />
+
+### Self-modifying code and TB invalidation
+
+What if the guest OS loads a new executable into physical page `0x8000_1000` or runs a JIT of its
+own (like V8 inside a guest browser)? If QEMU kept executing the cached x86-64 bytes for TB0, the
+guest would run stale code!
+
+QEMU prevents this in
+[`accel/tcg/tb-maint.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/tcg/tb-maint.c):
+whenever `tb_gen_code()` translates instructions from a guest physical RAM page, QEMU records the
+TB in that page's `PageDesc` list and marks the page **write-protected** in the SoftMMU TLB (via
+`TLB_NOTDIRTY`). If any guest store later writes to that physical page, the store traps into the
+SoftMMU slow path, calls `tb_invalidate_phys_range()`, unlinks every chained `goto_tb` jump
+pointing to affected TBs, and retires them so the next fetch translates the new bytes.
+
+## SoftMMU: translating guest addresses in software
+
+Under TCG system emulation, the host CPU's hardware MMU translates *QEMU's own host virtual
+addresses* — it knows nothing about the guest's page tables (say, RISC-V Sv39 or x86 4-level
+paging). Yet every guest `load` or `store` operates on a **Guest Virtual Address (GVA)** that must
+undergo a two-stage mapping:
+
+$$
+\text{GVA} \xrightarrow{\text{guest page tables}} \text{GPA} \xrightarrow{\text{FlatView / RAMBlock}} \text{HVA} \quad (\text{or MMIO callback})
+$$
+
+Doing a 4-level guest page table walk plus a `FlatView` radix walk on every guest memory
+instruction would destroy performance. QEMU solves this with **SoftMMU**
+([`accel/tcg/cputlb.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/tcg/cputlb.c)),
+a software-managed Translation Lookaside Buffer cached per vCPU and per MMU mode (user, supervisor,
+hypervisor).
+
+### The two tricks that make the fast path ~6 host instructions
+
+Each MMU index has a fast lookup descriptor `CPUTLBDescFast` holding a `mask` and a `table` pointer
+to an array of 32-byte `CPUTLBEntry` structs (`CPU_TLB_ENTRY_BITS = 5`):
+
+```c
+typedef union CPUTLBEntry {
+    struct {
+        target_ulong addr_read;   /* page-aligned GVA tag | low-bit flags */
+        target_ulong addr_write;  /* separate tag + flags for stores      */
+        target_ulong addr_code;   /* separate tag + flags for fetches     */
+        uintptr_t    addend;      /* (HVA_page - GVA_page) mod 2^64       */
+    };
+    uint8_t dummy[1 << CPU_TLB_ENTRY_BITS]; /* padded to 32 bytes */
+} CPUTLBEntry;
+```
+
+Two clever bit-level tricks make the TCG-inlined fast path blazingly fast:
+
+1. **Flags packed into the low page-offset bits**: because 4 KiB pages (`TARGET_PAGE_BITS = 12`)
+   always have zero in bits `[11:0]`, QEMU packs status flags into the low bits of `addr_read` and
+   `addr_write` — notably `TLB_MMIO` (`0x10`), `TLB_INVALID_MASK` (`0x40`), and `TLB_NOTDIRTY`
+   (`0x80`).<Sidenote>Exact flag masks live in
+   [`include/exec/tlb-flags.h`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/include/exec/tlb-flags.h)
+   and `include/exec/cpu-all.h`. Because the fast path compares `(GVA & ~0xfff)` for exact equality
+   against `addr_read` or `addr_write`, **any** non-zero flag bit automatically causes the compare
+   to fail and branch out-of-line to the C slow path — zero extra branches on the hot path!</Sidenote>
+2. **Pre-subtracted `addend`**: instead of storing `HVA_page`, masking off the page offset from
+   `GVA`, and adding the offset back, `tlb_set_page()` stores
+
+$$
+\text{addend} = (\text{HVA}_{\text{page}} - \text{GVA}_{\text{page}}) \bmod 2^{64}.
+$$
+
+Then at runtime, translating the full GVA — page base *and* byte offset together — is a single
+unsigned 64-bit addition:
+
+$$
+\text{HVA} = (\text{GVA} + \text{addend}) \bmod 2^{64}.
+$$
+
+### Worked example: checking the 64-bit wraparound arithmetic
+
+Suppose a 64-bit guest with 4 KiB pages (`TARGET_PAGE_BITS = 12`) and a 256-entry fast TLB
+(`mask = 255 << 5 = 0x1fe0`) executes a load from:
+
+- $\text{GVA} = \texttt{0xffff\_8000\_0020\_3148}$ (page base $\texttt{0xffff\_8000\_0020\_3000}$,
+  offset $\texttt{0x148}$)
+- Guest page tables map that page to $\text{GPA} = \texttt{0x0000\_0000\_1040\_3000}$
+- `pc.ram` lives at host base $\texttt{0x0000\_7f10\_0000\_0000}$, so
+  $\text{HVA}_{\text{page}} = \texttt{0x0000\_7f10\_1040\_3000}$
+
+Let's verify all three fast-path steps:
+
+1. **Index into `table`**: shift right by `TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS` ($12 - 5 = 7$)
+   and mask with `0x1fe0`:
+   `(0xffff_8000_0020_3148 >> 7) & 0x1fe0 = 0x0060`, which is `entry[3]` ($3 \times 32 = 96 =
+   \texttt{0x60}$).
+2. **Tag check**: compare `GVA & ~0xfff` (`0xffff_8000_0020_3000`) against `entry[3].addr_read`
+   (`0xffff_8000_0020_3000`). Exact match — no flags set, so it's a fast-path hit!
+3. **Compute HVA**: when `tlb_set_page()` installed this entry, it stored
+   $$
+   \text{addend} = (\texttt{0x0000\_7f10\_1040\_3000} - \texttt{0xffff\_8000\_0020\_3000}) \bmod 2^{64} = \texttt{0x0000\_ff10\_1020\_0000}.
+   $$
+   Adding `GVA + addend`:
+   $$
+   \texttt{0xffff\_8000\_0020\_3148} + \texttt{0x0000\_ff10\_1020\_0000} = \texttt{0x1\_0000\_7f10\_1040\_3148} \equiv \texttt{0x0000\_7f10\_1040\_3148} \pmod{2^{64}}.
+   $$
+   The 65th carry bit drops off cleanly, landing on the exact host byte `0x0000_7f10_1040_3148`!
+
+Now switch tabs in the interactive explorer below to compare that fast-path hit against a TLB miss,
+a clean-page write (`TLB_NOTDIRTY`), and an MMIO device register store (`TLB_MMIO`).
+
+<SoftMmuSteps title="SoftMMU lookup across four guest accesses (4 KiB pages, 256-entry fast TLB)" />
+
+## Step by step: how a simple `mov` and `add` execute
+
+Putting TCG, SoftMMU, and KVM side by side on two ordinary instructions makes the difference
+between software emulation and hardware virtualization concrete. Suppose a 64-bit x86 guest runs:
+
+```asm
+0x0040_1000:  48 8b 43 10    mov  rax, [rbx + 0x10]
+0x0040_1004:  48 01 c8       add  rax, rcx
+```
+
+Assume `rbx = 0xffff_8000_0020_3138`, `rcx = 17` (`0x11`), and guest memory at
+`0xffff_8000_0020_3148` holds the 64-bit integer `42` (`0x2a`).
+
+### Under TCG: decode, SoftMMU load, and lazy EFLAGS
+
+When `translator_loop()` hands those seven bytes to x86's `disas_insn()` in
+[`target/i386/tcg/translate.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/target/i386/tcg/translate.c):
+
+1. **`mov rax, [rbx + 0x10]` (`48 8b 43 10`)**:
+   - The prefix `0x48` (`REX.W`) sets 64-bit operand width; opcode `0x8b` with ModRM `0x43` decodes
+     to a memory load from base register `rbx` plus signed 8-bit displacement `0x10` into `rax`.
+   - The frontend emits TCG IR to read `env->regs[R_EBX]`, add `0x10`, issue a `qemu_ld_i64`
+     SoftMMU load, and write the result into `env->regs[R_EAX]`.
+   - At runtime inside `code_gen_buffer`, the host CPU computes
+     `GVA = 0xffff_8000_0020_3138 + 0x10 = 0xffff_8000_0020_3148`, indexes SoftMMU slot `3`,
+     confirms `addr_read` matches with zero flag bits set, adds `addend = 0x0000_ff10_1020_0000`
+     to obtain `HVA = 0x0000_7f10_1040_3148`, loads `42` from host RAM, and stores `42` into
+     `env->regs[R_EAX]`. `mov` never modifies flags.
+2. **`add rax, rcx` (`48 01 c8`)**:
+   - On x86, every `add` architecturally updates six status flags in `RFLAGS` (`CF`, `PF`, `AF`,
+     `ZF`, `SF`, `OF`). Computing all six bits eagerly after every arithmetic instruction would
+     bloat every guest `add` by ~10 host instructions — even though 90% of `add` results are
+     immediately overwritten before anything inspects flags!
+   - QEMU avoids that with **lazy condition-code evaluation**
+     ([`target/i386/tcg/cc_helper.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/target/i386/tcg/cc_helper.c)).
+     Instead of computing `RFLAGS`, `gen_add` simply performs `rax = 42 + 17 = 59` (`0x3b`),
+     saves `env->cc_src = 17` and `env->cc_dst = 59`, and tags the translator state with
+     `cc_op = CC_OP_ADDQ`.<Sidenote>Because `59` and `17` uniquely determine the original operands
+     (`src1 = dst - src2 = 42`), `helper_cc_compute_all()` can reconstruct all six flags on demand
+     if a later `jz`, `jc`, or `pushf` reads them: `ZF = (59 == 0) = 0`, `SF = (59 >> 63) = 0`,
+     `CF = (59 < 17) = 0`, and `OF = 0`. If another `add` or `sub` runs first, those two stores
+     are dead and often eliminated entirely by `tcg_optimize()`.</Sidenote>
+
+### Under KVM: physical registers and hardware EPT
+
+Under KVM, QEMU does **not** decode, translate, or even observe either instruction. Once the vCPU
+thread enters `ioctl(vcpu_fd, KVM_RUN, 0)`, the host CPU switches to VMX non-root mode with guest
+`RAX`, `RBX`, `RCX`, and `RFLAGS` loaded directly into physical registers. The `mov` hits the
+hardware TLB (backed by guest page tables + Intel EPT, previously populated from QEMU's
+`KVM_SET_USER_MEMORY_REGION` memslots) and returns `42` in ~4 cycles (~1 ns); the `add` executes
+in 1 physical ALU cycle (~0.2 ns) and sets real hardware `RFLAGS`. QEMU stays completely asleep in
+the kernel.
+
+Switch between **TCG Emulation** and **KVM Hardware** in the interactive trace below to compare
+every step side by side.
+
+<InsnExecSteps title="Executing mov rax, [rbx + 0x10] and add rax, rcx: TCG JIT vs. KVM" />
+
+## Hardware virtualization (KVM) and VirtIO I/O
+
+When host and guest share an architecture (x86-64 on x86-64, or ARM64 on ARM64), QEMU swaps TCG
+for **KVM** (`-accel kvm`). Now the physical CPU runs guest instructions natively in hardware
+virtualization mode (Intel VT-x non-root mode, AMD-V, or ARM EL1/EL0 under EL2), and the
+hardware MMU handles GVA → GPA → HPA translation via two-dimensional paging (Intel EPT / AMD NPT).
+
+### The KVM execution loop and VM-exits
+
+In [`accel/kvm/kvm-all.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/kvm/kvm-all.c),
+each vCPU thread shares a single kernel-mapped page (`struct kvm_run *run = cpu->kvm_run`) with
+`/dev/kvm` and loops in `kvm_cpu_exec()`:
+
+```c
+/* Simplified from accel/kvm/kvm-all.c */
+do {
+    run_ret = kvm_vcpu_ioctl(cpu, KVM_RUN, 0);
+    switch (run->exit_reason) {
+    case KVM_EXIT_IO:
+        kvm_handle_io(run->io.port, attrs, (uint8_t *)run + run->io.data_offset,
+                      run->io.direction, run->io.size, run->io.count);
+        break;
+    case KVM_EXIT_MMIO:
+        address_space_rw(&address_space_memory, run->mmio.phys_addr,
+                         attrs, run->mmio.data, run->mmio.len,
+                         run->mmio.is_write);
+        break;
+    case KVM_EXIT_HLT:
+        /* Guest halted; sleep until an interrupt arrives */
+        break;
+    }
+} while (ret == 0);
+```
+
+Whenever the guest executes a sensitive instruction or touches an MMIO address omitted from KVM's
+memslots, the CPU performs a **VM-Exit** into the Linux kernel. Simple exits (like LAPIC timer
+reads or EPT page faults on RAM) are handled inside the kernel. Exits for emulated devices return
+from `ioctl(KVM_RUN)` all the way into QEMU user space.
+
+A full user-space VM-exit round trip (guest → host kernel → QEMU → device model → host kernel →
+guest) costs roughly **2–5 µs** on modern servers — thousands of CPU cycles per register access.
+An emulated legacy NIC or IDE disk that requires five or ten MMIO writes per packet or sector
+cannot come close to saturating NVMe storage or 100 Gbps Ethernet.
+
+### VirtIO, virtqueues, `ioeventfd`, and `irqfd`
+
+**VirtIO**
+([`hw/virtio/virtio.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/virtio/virtio.c))
+fixes the VM-exit bottleneck with paravirtualization: the guest OS knows it is running in a VM and
+talks to a virtual device built for hypervisors instead of mimicking 1990s silicon.
+
+Instead of pushing data through MMIO registers, the guest driver and QEMU communicate through
+lock-free shared memory rings called **virtqueues** living directly inside guest RAM:
+
+1. **Descriptor Table**: an array of `(guest_phys_addr, len, flags, next)` pointers forming
+   scatter-gather chains for zero-copy I/O.
+2. **Available Ring**: indices of descriptor chains the guest has submitted for QEMU to process.
+3. **Used Ring**: indices of descriptor chains QEMU has completed and returned to the guest.
+
+On top of virtqueues, QEMU and KVM pair two Linux `eventfd` mechanisms to keep the vCPU thread out
+of user space altogether:
+
+- **`ioeventfd`** (guest → host kick): QEMU registers the VirtIO doorbell MMIO address with KVM via
+  `memory_region_add_eventfd()`. When the guest writes the doorbell, KVM catches the EPT exit in
+  the kernel, signals the `eventfd` directly, and **immediately resumes the guest vCPU** — never
+  returning `KVM_EXIT_MMIO` to user space! Meanwhile, a dedicated QEMU **IOThread** (or an in-kernel
+  `vhost` thread, or an external `vhost-user` DPDK/SPDK daemon) wakes up on that `eventfd`, calls
+  `virtqueue_pop()`, and executes the I/O outside the BQL.
+- **`irqfd`** (host → guest completion): once the IOThread calls `virtqueue_push()`,
+  `virtio_notify()` writes to an `irqfd` bound to KVM's in-kernel interrupt controller, injecting
+  an MSI-X interrupt straight into the guest without acquiring the BQL.
+
+Step through the full lifecycle of a 4 KiB VirtIO block read below.
+
+<SequenceSteps
+	participants={virtioParticipants}
+	messages={virtioMessages}
+	colWidth={155}
+	title="One 4 KiB VirtIO block read under KVM with ioeventfd and irqfd"
+/>
+
+## Virtualizing disks: block graphs, `qcow2`, and a guest write
+
+Just as QEMU splits virtual CPUs into a machine model and an accelerator, it splits virtual
+storage into two decoupled halves:
+
+- **Storage frontends** (`hw/block/`, `hw/ide/`, `hw/nvme/`, `hw/scsi/`): the hardware controller
+  the guest OS sees on its PCI bus — legacy IDE/AHCI, an emulated NVMe controller (`nvme`), or a
+  paravirtual **`virtio-blk-pci`** / **`virtio-scsi`** device.
+- **Storage backends** (`block/`): a directed acyclic graph of **`BlockDriverState` (BDS)** nodes
+  attached behind a **`BlockBackend`** (`block/block-backend.c`). A typical chain stacks a
+  **format driver** (such as `qcow2` or `raw`) on top of a **protocol driver** (`file-posix` using
+  `io_uring` or Linux AIO, or a network backend like Ceph RBD / NBD), with optional filter nodes
+  in between (throttling, copy-before-write backup, replication).
+
+All modern block drivers in QEMU run inside **stackful coroutines**
+(`util/qemu-coroutine.c`, `block/io.c`). That lets a format driver like `qcow2` write sequential,
+readable C code (read L2 table → allocate cluster → write data → update L2) while yielding cleanly
+back to the `AioContext` event loop whenever an underlying disk I/O is in flight — servicing
+thousands of concurrent guest requests on a single IOThread without blocking.
+
+### How `qcow2` maps guest disk offsets to host file offsets
+
+A raw disk image maps guest offset `X` directly to host file offset `X`, but cannot grow lazily
+(sparse allocation) or hold copy-on-write snapshots. QEMU's native **`qcow2`** format
+([`block/qcow2.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/block/qcow2.c),
+[`block/qcow2-cluster.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/block/qcow2-cluster.c))
+solves this using a two-level lookup table that works almost identically to a CPU page table:
+
+- The virtual disk is divided into fixed-size **clusters**, by default **64 KiB**
+  (`cluster_bits = 16`).
+- Each **L2 table** occupies one 64 KiB cluster and holds $65{,}536 / 8 = 8{,}192 = 2^{13}$ 64-bit
+  entries, so one L2 table covers $8{,}192 \times 64\ \text{KiB} = 512\ \text{MiB}$ of virtual disk.
+- The **L1 table** points to the host file offset of each L2 table, and each L2 entry points to the
+  host file offset of a 64 KiB data cluster (plus a **copy-on-write** bit indicating whether the
+  cluster's reference count is `1` and therefore safe to overwrite in place).
+
+Given a guest byte offset `guest_offset`, `qcow2` extracts three fields by bit shifting:
+
+$$
+\begin{aligned}
+\text{cluster\_index} &= \text{guest\_offset} \gg 16, \\
+\text{l1\_index} &= \text{cluster\_index} \gg 13, \\
+\text{l2\_index} &= \text{cluster\_index} \bmod 8192, \\
+\text{offset\_in\_cluster} &= \text{guest\_offset} \bmod 65536.
+\end{aligned}
+$$
+
+### Worked example: tracing a 4 KiB guest disk write
+
+Suppose a guest process writes **4 KiB** (`4096` bytes) from a guest RAM buffer at
+`GPA = 0x1040_3000` (backed by host virtual address `HVA = 0x0000_7f10_1040_3000`) to guest disk
+byte offset `0x0200_3000` (33,566,720 bytes, which is 512-byte sector
+`0x0200_3000 / 512 = 65,560`).
+
+Check the `qcow2` arithmetic by hand:
+
+- `cluster_index = 0x0200_3000 >> 16 = 0x200 = 512`
+- `l1_index = 512 >> 13 = 0`
+- `l2_index = 512 & 0x1fff = 512` (`0x200`)
+- `offset_in_cluster = 0x0200_3000 & 0xffff = 0x3000` (12 KiB into the 64 KiB cluster)
+
+Now two very different code paths exist inside `qcow2_co_pwritev_part()`:
+
+- **Case A — Overwrite of an allocated cluster**: `L2[512]` (cached in RAM by QEMU's L2 metadata
+  cache) already points to host cluster `0x0084_0000` with refcount `1`. QEMU computes
+  `host_offset = 0x0084_0000 + 0x3000 = 0x0084_3000` and submits a single zero-copy
+  `IORING_OP_WRITEV` directly from guest RAM HVA `0x0000_7f10_1040_3000` into `disk.qcow2` at
+  `0x0084_3000`!
+- **Case B — First write to a sparse or snapshot-backed cluster**: `L2[512]` is `0` (or its
+  refcount is $> 1$ because a snapshot shares it). `qcow2_alloc_cluster_offset()` claims a fresh
+  64 KiB cluster in the host file (say `0x01a0_0000`), updates the refcount table, performs
+  copy-on-write (or zero-fills) for the surrounding 60 KiB of the cluster, writes the 4 KiB payload
+  to `0x01a0_3000`, and only **after** the data write succeeds updates `L2[512] = 0x01a0_0000` so a
+  power loss never leaves an L2 entry pointing at uninitialized disk blocks.
+
+Toggle between Case A and Case B and step through all six layers of the write path below.
+
+<DiskWriteExplorer title="4 KiB guest disk write: VirtIO-blk → Coroutine → qcow2 L1/L2 → io_uring" />
+
+## Virtualizing GPUs and launching a GPU kernel from a guest
+
+Unlike a disk or a serial port, a modern datacenter GPU (like an NVIDIA H100 or AMD MI300X) executes
+tens of thousands of threads in parallel, exposes gigabytes of HBM over PCIe BARs, and consumes
+proprietary binary command buffers (pushbuffers) rather than a simple standardized register set.
+Emulating a full GPU in C inside QEMU is practically impossible — so QEMU provides three distinct
+mechanisms depending on whether you need **native ML/CUDA compute** or **shared desktop 3D
+graphics**:
+
+| Mechanism | QEMU code & host stack | Guest driver | Hot-path VM-exits | Best for |
+| --- | --- | --- | --- | --- |
+| **VFIO PCI Passthrough** (full GPU, SR-IOV VF, or NVIDIA vGPU `mdev`) | `hw/vfio/pci.c`, `hw/vfio/listener.c` + Linux VFIO & hardware IOMMU | Unmodified vendor driver (`nvidia.ko`, `amdgpu.ko`, CUDA/ROCm) | **0** on doorbell & DMA | ML training/inference, HPC, near-native (&gt;98%) performance |
+| **Paravirtual `virtio-gpu`** (`virgl` OpenGL / `venus` Vulkan) | `hw/display/virtio-gpu.c` + host `virglrenderer` / Vulkan | Guest `virtio_gpu` DRM + Mesa (`virgl` / `venus`) | 1 `ioeventfd` kick per command batch | Shared desktops, GUI apps, lightweight containers, Vulkan compute |
+| **Emulated VGA** (`bochs-display`, `stdvga`, `qxl`) | `hw/display/vga.c`, `bochs-display.c` | Generic framebuffer / VESA | Software rendered | Headless boot console, installer screens |
+
+### How VFIO removes QEMU from the GPU hot path
+
+For AI/ML workloads and CUDA kernels, **VFIO passthrough** (`-device vfio-pci,host=0000:81:00.0`,
+or attaching a hardware-sliced **SR-IOV Virtual Function** or **mediated device (`mdev`)** for
+multi-tenant **vGPU**) is the standard architecture. The key insight is that **QEMU configures the
+hardware wires at VM boot and then gets completely out of the way**:
+
+1. **Direct BAR mapping (`hw/vfio/pci.c`)**: when `vfio_realize()` initializes the passed-through
+   GPU, it `mmap()`s the physical GPU's PCI **BAR0** (control/doorbell registers) and **BAR1**
+   (VRAM aperture) from the VFIO device file descriptor and wraps them with
+   `memory_region_init_ram_device_ptr()`.<Sidenote>Unlike an emulated device's `MemoryRegionOps`
+   MMIO region — which is intentionally omitted from KVM memslots so every write traps to QEMU — a
+   `ram_device` region *is* registered with KVM's EPT/NPT page tables, pointing straight at the
+   physical PCIe MMIO pages.</Sidenote> When the guest writes to BAR0, the CPU translates the GPA
+   via EPT directly to the physical GPU's PCIe address with **zero VM-Exit**.
+2. **IOMMU DMA programming (`hw/vfio/listener.c`)**: VFIO registers a `MemoryListener` on the
+   guest's physical address space. On every RAM `FlatRange`, `vfio_listener_region_add()` issues
+   `ioctl(container_fd, VFIO_IOMMU_MAP_DMA, ...)` (or `IOMMU_IOAS_MAP` under Linux's newer
+   `iommufd`), pinning the guest's RAM pages in host DRAM and programming the hardware **IOMMU**
+   (Intel VT-d, AMD-Vi, or ARM SMMU) to translate Guest Physical Addresses (**IOVAs**) straight to
+   Host Physical Addresses (**HPAs**). That both enables direct GPU DMA and isolates the GPU so a
+   buggy or malicious guest cannot DMA into host kernel memory or another VM.
+3. **Direct interrupt delivery (`VFIO_DEVICE_SET_IRQS`)**: QEMU binds each of the physical GPU's
+   MSI-X interrupt vectors to a KVM **`irqfd`**. When the GPU finishes a kernel and raises a
+   physical MSI-X interrupt, the host VFIO handler triggers `irqfd` directly inside the kernel; on
+   modern CPUs with **posted interrupts**, KVM injects the vector straight into the running guest
+   vCPU without even triggering a VM-Exit.
+
+Click any component in the diagram below to distinguish QEMU's boot-time setup path (dashed) from
+the hardware runtime hot path (solid).
+
+<BoxDiagram
+	nodes={gpuArchNodes}
+	edges={gpuArchEdges}
+	selected="qemu_vfio"
+	grid={{ cellW: 160, cellH: 52, gapX: 60, gapY: 48 }}
+	title="VFIO GPU passthrough: boot-time setup in QEMU (dashed) vs. runtime hot path (solid)"
+/>
+
+### Worked example: launching a CUDA kernel from inside a guest VM
+
+Suppose a PyTorch or CUDA program inside the guest launches a kernel with 128 thread blocks of 256
+threads (`32,768` threads total):
+
+```cpp
+my_kernel<<<128, 256>>>(d_in, d_out, N);
+cudaDeviceSynchronize();
+```
+
+Follow what happens across the guest, EPT/IOMMU, and physical GPU:
+
+1. **Enqueue in guest RAM**: the guest CUDA runtime writes a **Queue Meta Data (QMD)** /
+   pushbuffer launch packet (kernel code pointer in VRAM, grid `(128, 1, 1)`, block `(256, 1, 1)`,
+   device pointers `d_in`, `d_out`) into a pinned command ring in guest RAM at `GPA 0x1200_4000`.
+2. **Ring the BAR0 doorbell (zero VM-Exit)**: the guest driver writes the new ring tail index
+   (`GPPUT`) to the GPU's BAR0 doorbell at guest address `0x3800_0000_0088`. Because QEMU mapped
+   BAR0 directly into Intel EPT / AMD NPT at boot, the host CPU emits a posted PCIe write straight
+   to the physical GPU without trapping to KVM or QEMU.
+3. **IOMMU-translated DMA fetch**: the physical GPU's Command Processor sees the doorbell update
+   and issues a PCIe DMA read for `IOVA 0x1200_4000`. The hardware IOMMU hits its IOTLB, translates
+   `0x1200_4000 → HPA 0x8_4200_4000` in silicon, and returns the launch packet straight from host
+   DRAM.
+4. **Native execution & completion**: the GPU's Streaming Multiprocessors execute all 32,768
+   threads against local HBM at full native bandwidth (zero virtualization overhead!). When the
+   kernel finishes, the GPU DMAs the completion semaphore back to guest RAM via the IOMMU and fires
+   a physical PCIe MSI-X interrupt, which rides `VFIO → irqfd → KVM posted interrupt` back into the
+   guest driver to wake `cudaDeviceSynchronize()`.
+
+What if you do **not** have a dedicated GPU or SR-IOV slice to pass through? With **`virtio-gpu` +
+Venus** (`-device virtio-vga-gl,blob=on,hostmem=4G,venus=on`, supported natively since QEMU 9.2),
+the guest Mesa Vulkan driver serializes `vkCmdDispatch` compute commands into shared VirtIO blob
+buffers, kicks an `ioeventfd`, and host `virglrenderer` replays those Vulkan commands onto the host
+GPU. That allows safe multi-VM GPU sharing for graphics and Vulkan compute, at the cost of API
+serialization overhead and without native CUDA support.
+
+Step through all 9 stages of the VFIO GPU kernel launch below.
+
+<SequenceSteps
+	participants={gpuLaunchParticipants}
+	messages={gpuLaunchMessages}
+	colWidth={155}
+	title="Launching my_kernel<<<128, 256>>> from a guest VM over VFIO passthrough"
+/>
+
+## Guided tour of the QEMU core codebase
+
+Opening the QEMU repository for the first time can feel intimidating: `v10.0.0` spans thousands of
+C files and multiple build targets orchestrated by Meson. Fortunately, the directory structure maps
+almost one-to-one onto the subsystems we just walked through.
+
+Click any module in the dependency map below to see its anchor files.
+
+<BoxDiagram
+	nodes={codebaseNodes}
+	edges={codebaseEdges}
+	selected="accel"
+	grid={{ cellW: 162, cellH: 52, gapX: 60, gapY: 44 }}
+	title="QEMU core codebase module map (v10.0.0)"
+/>
+
+The table below serves as a quick reference when navigating the tree:
+
+| Directory | Responsibility | Anchor files to read first |
+| --- | --- | --- |
+| `system/` | System-mode startup, runstate, Memory API, vCPU lifecycle, BQL | `main.c`, `vl.c`, `runstate.c`, `memory.c`, `physmem.c`, `cpus.c` |
+| `accel/` | Accelerator glue: TCG execution/SoftMMU, KVM, HVF, WHPX, Xen | `accel/tcg/cpu-exec.c`, `cputlb.c`, `translator.c`, `tb-maint.c`, `accel/kvm/kvm-all.c` |
+| `tcg/` | Host-independent IR optimizer and per-host JIT backends | `tcg/tcg.c`, `tcg/optimize.c`, `tcg/i386/tcg-target.c.inc`, `tcg/aarch64/` |
+| `target/` | Guest CPU state, instruction decoders (`target -> TCG IR`), guest MMU | `target/riscv/translate.c`, `target/i386/tcg/translate.c`, `target/arm/tcg/` |
+| `qom/` | QEMU Object Model: type registry, single inheritance, properties | `qom/object.c`, `qom/qom-qobject.c`, `include/qom/object.h` |
+| `hw/` | Virtual boards, qdev core, buses, interrupt controllers, peripherals, VFIO, GPU | `hw/core/qdev.c`, `hw/virtio/virtio.c`, `hw/vfio/pci.c`, `hw/display/virtio-gpu.c` |
+| `util/` | `AioContext`, main loop, coroutines, RCU, QHT, OS wrappers | `util/main-loop.c`, `util/async.c`, `util/aio-posix.c`, `util/rcu.c` |
+| `block/` | Storage image formats (`qcow2`, `raw`) and async coroutine/IO graph (`BlockDriverState`) | `block/qcow2.c`, `block/qcow2-cluster.c`, `block/io.c`, `block/io_uring.c` |
+| `net/` & `chardev/` | Host networking (TAP, vhost-user, slirp) and serial/socket backends | `net/tap.c`, `net/vhost-user.c`, `chardev/char-socket.c` |
+| `migration/` | Live migration (pre-copy, post-copy, CPR) and `VMStateDescription` | `migration/migration.c`, `migration/ram.c`, `migration/vmstate.c` |
+| `qapi/` & `monitor/` | JSON schema code generator and QMP/HMP control plane | `qapi/qapi-schema.json`, `monitor/qmp.c`, `monitor/hmp.c` |
+| `linux-user/` | User-mode ELF loader and Linux syscall translation | `linux-user/main.c`, `linux-user/syscall.c` |
+| `include/` | Public headers mirroring every subsystem (`exec/`, `hw/`, `qom/`, `qemu/`) | `include/hw/core/cpu.h`, `include/exec/memory.h`, `include/exec/tlb-flags.h` |
+
+### How to read the code when tracing a bug or adding a device
+
+If you want to orient yourself inside a real checkout, four targeted reads unlock 80% of the code
+base:
+
+1. **Follow one boot**: trace `qemu_init()` in `system/vl.c` into one small board like
+   `hw/riscv/virt.c` (`virt_machine_init()`). You will see RAM creation, `sysbus_create_simple()`,
+   and `memory_region_add_subregion()` in under 300 lines.
+2. **Read one simple MMIO device**: `hw/char/serial-mm.c` or `hw/misc/edu.c` (QEMU's built-in
+   educational PCI device!). `hw/misc/edu.c` is under 500 lines and demonstrates QOM `TypeInfo`,
+   PCI BAR registration via `memory_region_init_io()`, MSI interrupts, and DMA in one file.
+3. **Trace one guest instruction under TCG**: run `qemu-system-riscv64 -d in_asm,op,op_opt,out_asm`
+   on a tiny binary to watch QEMU print the exact guest assembly, raw TCG IR, optimized TCG IR,
+   and host assembly for every Translation Block live.
+4. **Trace one KVM exit**: follow `kvm_cpu_exec()` in `accel/kvm/kvm-all.c` into
+   `address_space_rw()` in `system/physmem.c` to see how a guest MMIO write reaches your device's
+   `MemoryRegionOps.write` callback.
+
+## Summary
+
+- **One machine model, pluggable accelerators**: QEMU separates hardware modeling (`qom/`, `hw/`,
+  `system/memory.c`) from CPU execution (`accel/tcg/` vs. `accel/kvm/`), letting the same virtual
+  motherboard run via JIT translation or hardware virtualization.
+- **Event-driven main loop + BQL**: the main thread drives `AioContext` and drops the Big QEMU Lock
+  right before `qemu_poll_ns()` so vCPU threads can execute and take device traps without
+  deadlocking; high-throughput VirtIO devices bypass the BQL entirely using dedicated IOThreads.
+- **QOM and two-phase realization**: QEMU implements single inheritance and properties in C by
+  embedding parent structs at offset `0`, and splits hardware setup into `instance_init` (defaults)
+  followed by `realize` (wiring memory and IRQs once properties are final).
+- **FlatViews unify RAM, MMIO, and KVM**: every memory-topology commit flattens the hierarchical
+  `MemoryRegion` tree into disjoint `FlatRange`s swapped under RCU, giving fast lookups for
+  devices/SoftMMU and exact RAM memslots for KVM (while leaving MMIO unmapped so EPT faults trap).
+- **TCG + SoftMMU make software emulation fast**: basic blocks are translated through a shared IR
+  into host machine code and directly chained via patched `goto_tb` jumps; SoftMMU resolves most
+  guest loads and stores in one tag comparison (catching `TLB_MMIO` and `TLB_NOTDIRTY` for free)
+  and one modulo-$2^{64}$ `GVA + addend` addition, while x86 arithmetic avoids computing EFLAGS
+  eagerly through lazy `cc_op`/`cc_dst`/`cc_src` state.
+- **Zero-copy I/O and hardware bypass for disks and GPUs**: VirtIO block writes run inside
+  BQL-free IOThread coroutines that translate guest disk offsets through `qcow2` L1/L2 cluster
+  tables and submit zero-copy `io_uring` writes straight from guest RAM; VFIO GPU passthrough maps
+  physical BARs into EPT, pins guest RAM into the hardware IOMMU, and wires MSI-X to `irqfd` so
+  guest CUDA kernel launches never exit to QEMU at all.
+
+## References
+
+- Fabrice Bellard, *QEMU, a Fast and Portable Dynamic Translator*, USENIX Annual Technical
+  Conference (FREENIX Track), 2005.
+- QEMU Developer Documentation: [TCG Emulation](https://www.qemu.org/docs/master/devel/tcg.html),
+  [The QEMU Object Model (QOM)](https://www.qemu.org/docs/master/devel/qom.html),
+  [The Memory API](https://www.qemu.org/docs/master/devel/memory.html), and
+  [Multi-threaded TCG](https://www.qemu.org/docs/master/devel/multi-thread-tcg.html).
+- QEMU v10.0.0 source tree (pinned tag):
+  [`system/vl.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/vl.c),
+  [`system/memory.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/memory.c),
+  [`system/physmem.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/physmem.c),
+  [`system/cpus.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/system/cpus.c),
+  [`qom/object.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/qom/object.c),
+  [`accel/tcg/cpu-exec.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/tcg/cpu-exec.c),
+  [`accel/tcg/cputlb.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/tcg/cputlb.c),
+  [`target/i386/tcg/translate.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/target/i386/tcg/translate.c),
+  [`accel/kvm/kvm-all.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/accel/kvm/kvm-all.c),
+  [`hw/virtio/virtio.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/virtio/virtio.c),
+  [`block/qcow2.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/block/qcow2.c),
+  [`hw/vfio/pci.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/vfio/pci.c),
+  [`hw/vfio/listener.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/vfio/listener.c),
+  and [`hw/display/virtio-gpu.c`](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/display/virtio-gpu.c).
+- OASIS Virtual I/O Device (VIRTIO) Specification Version 1.2
+  ([docs.oasis-open.org](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)).

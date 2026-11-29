@@ -1,0 +1,259 @@
+---
+// Interactive SoftMMU TLB lookup explorer (accel/tcg/cputlb.c): lets the reader switch
+// between 4 concrete guest memory accesses (RAM hit, RAM miss, TLB_NOTDIRTY write,
+// TLB_MMIO device write) and inspects the 64-bit GVA split, CPUTLBEntry row, tag
+// comparison, and GVA + addend (mod 2^64) = HVA arithmetic.
+// Usage in .mdx:
+//   import SoftMmuSteps from "../../utils/qemu/SoftMmuSteps.astro";
+//   <SoftMmuSteps title="Inside QEMU's SoftMMU fast path and slow-path traps" />
+import "./qemu.css";
+import { SOFTMMU_SCENARIOS, evaluateScenario, fmt32, fmt64 } from "./softMmu";
+
+interface Props {
+	title?: string;
+}
+
+const { title = "Inside QEMU's SoftMMU fast path and slow-path traps" } =
+	Astro.props;
+const evals = SOFTMMU_SCENARIOS.map(evaluateScenario);
+---
+
+<figure class="qemuf q-softmmu" data-idx="0">
+	{title && <figcaption class="qemuf-title">{title}</figcaption>}
+	<div class="qemuf-tabs">
+		{
+			evals.map((ev, i) => (
+				<button
+					type="button"
+					class="qsm-tab"
+					data-idx={i}
+					aria-pressed={String(i === 0)}
+				>
+					{ev.scenario.label}
+				</button>
+			))
+		}
+	</div>
+
+	<div class="qemuf-card">
+		{
+			evals.map((ev, i) => {
+				const s = ev.scenario;
+				const gvaHex = (s.gva & ((1n << 64n) - 1n)).toString(16).padStart(16, "0");
+				const hiBits = `0x${gvaHex.slice(0, 4)}_${gvaHex.slice(4, 8)}_${gvaHex.slice(8, 11)}`;
+				const idxHex = gvaHex.slice(11, 13);
+				const offHex = gvaHex.slice(13, 16);
+				const outcomeCls =
+					s.outcome === "fast-hit"
+						? "ram"
+						: s.outcome === "mmio-slow"
+							? "mmio"
+							: s.outcome === "notdirty-trap"
+								? "rom"
+								: "bad";
+				const outcomeText =
+					s.outcome === "fast-hit"
+						? "FAST PATH HIT (stays in JIT)"
+						: s.outcome === "miss-fill"
+							? "MISS → tlb_fill() guest page walk"
+							: s.outcome === "notdirty-trap"
+								? "TRAP → mark page dirty & clear bit"
+								: `SLOW PATH → ${s.opsName}`;
+
+				return (
+					<div class="qsm-panel" data-idx={i} hidden={i !== 0}>
+						<div class="qsm-top">
+							<span class:list={["qemuf-badge", s.access === "load" ? "exec" : "mmio"]}>
+								guest {s.access}
+							</span>
+							<span class="qemuf-mono qsm-gva">GVA = {fmt64(s.gva)}</span>
+							<span class:list={["qemuf-badge", outcomeCls]}>{outcomeText}</span>
+						</div>
+
+						<div class="qsm-bits">
+							<div class="qsm-bit-seg tag">
+								<span class="qsm-blbl">Upper VPN [63:20]</span>
+								<code class="qemuf-mono">{hiBits}</code>
+							</div>
+							<div class="qsm-bit-seg idx">
+								<span class="qsm-blbl">TLB Index [19:12]</span>
+								<code class="qemuf-mono">0x{idxHex} (slot {ev.tlbIndex})</code>
+							</div>
+							<div class="qsm-bit-seg off">
+								<span class="qsm-blbl">Page Offset [11:0]</span>
+								<code class="qemuf-mono">0x{offHex}</code>
+							</div>
+						</div>
+
+						<div class="qsm-table-wrap">
+							<table class="qemuf-table">
+								<thead>
+									<tr>
+										<th>CPUTLBEntry[{ev.tlbIndex}] (offset 0x{ev.byteOffsetInTable.toString(16).padStart(4, "0")})</th>
+										<th>Stored 64-bit Value</th>
+										<th>Low-bit Flags</th>
+									</tr>
+								</thead>
+								<tbody>
+									<tr class:list={[{ "hit-row": ev.comparedField === "addr_read" }]}>
+										<td class="qemuf-mono">addr_read {ev.comparedField === "addr_read" ? "◀ checked" : ""}</td>
+										<td class="qemuf-mono">{fmt64(s.entryAddrRead)}</td>
+										<td class="qemuf-mono">{ev.comparedField === "addr_read" && ev.flagsSet.length > 0 ? ev.flagsSet.join(", ") : (s.entryAddrRead & 0xfffn) === 0n ? "none (0x000)" : `0x${(s.entryAddrRead & 0xfffn).toString(16)}`}</td>
+									</tr>
+									<tr class:list={[{ "hit-row": ev.comparedField === "addr_write" }]}>
+										<td class="qemuf-mono">addr_write {ev.comparedField === "addr_write" ? "◀ checked" : ""}</td>
+										<td class="qemuf-mono">{fmt64(s.entryAddrWrite)}</td>
+										<td class="qemuf-mono">{ev.comparedField === "addr_write" && ev.flagsSet.length > 0 ? ev.flagsSet.join(", ") : (s.entryAddrWrite & 0xfffn) === 0n ? "none (0x000)" : `0x${(s.entryAddrWrite & 0xfffn).toString(16)}`}</td>
+									</tr>
+									<tr>
+										<td class="qemuf-mono">addend (HVA − GVA)</td>
+										<td class="qemuf-mono">{fmt64(s.entryAddend)}</td>
+										<td class="qemuf-mono">{s.ramHostBase !== null ? "mod 2^64 offset" : "unused (MMIO)"}</td>
+									</tr>
+								</tbody>
+							</table>
+						</div>
+
+						<div class="qsm-check qemuf-mono">
+							<div>
+								<strong>Compare:</strong> <code>(GVA &amp; ~0xfff)</code> = <code>{fmt64(ev.gvaPage)}</code>{" "}
+								{ev.fastPathHit ? "==" : "!="} <code>entry.{ev.comparedField}</code> (<code>{fmt64(ev.comparedValue)}</code>)
+							</div>
+							{ev.computedHva !== null ? (
+								<div>
+									<strong>Result:</strong>{" "}
+									{ev.fastPathHit ? (
+										<>
+											<code>({fmt64(s.gva)} + {fmt64(s.entryAddend)}) mod 2^64</code> ={" "}
+											<strong class="qsm-hva">{fmt64(ev.computedHva)}</strong> (GPA {fmt32(s.gpa)})
+										</>
+									) : (
+										<>
+											Slow path resolves GPA <code>{fmt32(s.gpa)}</code> → HVA{" "}
+											<strong class="qsm-hva">{fmt64(ev.computedHva)}</strong>
+										</>
+									)}
+								</div>
+							) : (
+								<div>
+									<strong>Result:</strong> No host RAM pointer — dispatches GPA <code>{fmt32(s.gpa)}</code> to{" "}
+									<strong>{s.opsName}</strong>
+								</div>
+							)}
+						</div>
+
+						<ol class="qsm-steps">
+							{s.steps.map((st) => <li>{st}</li>)}
+						</ol>
+					</div>
+				);
+			})
+		}
+	</div>
+
+	<div class="qemuf-note">
+		{evals.map((ev, i) => <p class="qsm-note-p" hidden={i !== 0} set:html={ev.scenario.summary} />)}
+	</div>
+</figure>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>(".q-softmmu")) {
+		const tabs = [...fig.querySelectorAll<HTMLButtonElement>(".qsm-tab")];
+		const panels = [...fig.querySelectorAll<HTMLElement>(".qsm-panel")];
+		const notes = [...fig.querySelectorAll<HTMLElement>(".qsm-note-p")];
+		const show = (idx: number) => {
+			tabs.forEach((t, k) => t.setAttribute("aria-pressed", String(k === idx)));
+			panels.forEach((p, k) => {
+				p.hidden = k !== idx;
+			});
+			notes.forEach((n, k) => {
+				n.hidden = k !== idx;
+			});
+		};
+		tabs.forEach((t) =>
+			t.addEventListener("click", () => show(Number(t.dataset.idx))),
+		);
+	}
+</script>
+
+<style>
+	.qsm-top {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.45rem;
+		margin-bottom: 0.65rem;
+	}
+	.qsm-gva {
+		font-size: 0.82rem;
+		font-weight: 600;
+		color: var(--text);
+	}
+	.qsm-bits {
+		display: grid;
+		grid-template-columns: 1.5fr 1fr 0.85fr;
+		gap: 0.45rem;
+		margin-bottom: 0.65rem;
+	}
+	@media (max-width: 640px) {
+		.qsm-bits {
+			grid-template-columns: 1fr;
+		}
+	}
+	.qsm-bit-seg {
+		padding: 0.4rem 0.55rem;
+		border-radius: 6px;
+		border: 1px solid var(--faint);
+		text-align: center;
+	}
+	.qsm-bit-seg.tag {
+		background: var(--q-exec-soft);
+	}
+	.qsm-bit-seg.idx {
+		background: var(--q-ram-soft);
+	}
+	.qsm-bit-seg.off {
+		background: var(--q-mmio-soft);
+	}
+	.qsm-blbl {
+		display: block;
+		font-size: 0.66rem;
+		font-weight: 600;
+		color: var(--muted);
+		text-transform: uppercase;
+		letter-spacing: 0.03em;
+		margin-bottom: 0.12rem;
+	}
+	.qsm-bit-seg code {
+		font-size: 0.76rem;
+		font-weight: 600;
+		color: var(--text);
+	}
+	.qsm-table-wrap {
+		overflow-x: auto;
+		margin-bottom: 0.6rem;
+	}
+	.qsm-check {
+		padding: 0.5rem 0.65rem;
+		background: var(--bg);
+		border: 1px solid var(--faint);
+		border-radius: 6px;
+		font-size: 0.74rem;
+		line-height: 1.6;
+		overflow-x: auto;
+	}
+	.qsm-hva {
+		color: var(--q-ram);
+	}
+	.qsm-steps {
+		margin: 0.55rem 0 0;
+		padding-left: 1.25rem;
+		font-size: 0.78rem;
+		line-height: 1.5;
+		color: var(--text);
+	}
+	.qsm-steps li {
+		margin-bottom: 0.2rem;
+	}
+</style>

@@ -16,6 +16,7 @@ export const DIALECTS: Record<string, string> = {
 	vector: "#b8d98a",
 	llvm: "#f0b88a",
 	ub: "#d9d6cc",
+	tiny: "#e8c6f0",
 };
 
 const OP = /(^|[\s(=])([a-z_]+)\.([a-z_][\w.]*)/g;
