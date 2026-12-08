@@ -1,0 +1,535 @@
+---
+title: "Latent-Variable Models: EM, Variational Inference, VAEs, VQ-VAE and Normalizing Flows"
+description: "Why models with hidden variables have intractable likelihoods, and the three ways deep learning gets around it: bound the likelihood (EM, variational inference, the VAE and its reparameterization trick), make the latents discrete (VQ-VAE), or make the map invertible so the likelihood is exact (normalizing flows, RealNVP and Glow). Every idea is worked on a small example with computed numbers and an interactive figure."
+date: 2026-12-09
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import ElboBars from "../../utils/probtheory/ElboBars.astro";
+import DensityTransform from "../../utils/probtheory/DensityTransform.astro";
+import EmSteps from "../../utils/latent/EmSteps.astro";
+import { vaeEdges, vaeNodes, vqEdges, vqNodes } from "../../utils/latent/latentFigures";
+
+## Background
+
+A photograph of a face is a million pixel values, but it is produced by a handful of causes: who
+the person is, the pose, the lighting, the expression. A **latent-variable model** writes this
+down. It invents a hidden variable $z$, the cause, puts a simple distribution $p(z)$ on it, and
+lets a network decide how $z$ turns into data, $p(x \mid z)$. Mixtures of Gaussians, VAEs,
+VQ-VAEs, normalizing flows and diffusion models are all built this way. (In a normalizing flow
+the map from $z$ to $x$ is deterministic and invertible rather than a distribution, but the idea
+of a simple hidden cause is the same.)
+
+The price of the hidden variable is that the quantity we want to maximise, the likelihood of the
+data, becomes an integral over every possible cause,
+$p(x) = \int p(x \mid z)\, p(z)\, dz$, and for a neural decoder that integral has no closed form.
+The whole field is a set of answers to one question: how do you fit a model whose likelihood you
+cannot compute? There are three answers, and this post works through each:
+
+1. **Bound it.** The evidence lower bound (ELBO) can always be estimated by sampling and never
+   exceeds the log likelihood. Maximising it gives **EM** for simple models, **variational
+   inference** for harder ones and the **variational autoencoder (VAE)** for neural ones, made trainable by the
+   **reparameterization trick**.
+2. **Make the latents discrete.** **VQ-VAE** snaps each code to the nearest entry of a learned
+   codebook and fits a separate prior over the codes afterwards.
+3. **Make the map invertible.** A **normalizing flow** computes the likelihood exactly with the
+   change-of-variables formula, using layers whose Jacobian determinant is cheap: **RealNVP**'s
+   coupling layers and **Glow**'s 1×1 convolutions.
+
+It builds on the [probability post](/blog/probability-foundations/) (Gaussians, KL divergence and
+the ELBO picture), [maximum likelihood](/blog/statistical-estimation/) and
+[matrix calculus](/blog/matrix-calculus/) for log-determinants. Every number below was computed
+by a script.<Sidenote>Python with NumPy and SciPy; the EM trace was computed twice, with NumPy and
+with the TypeScript behind the interactive figure, and the two agree to every printed digit.
+Exact variances and KL divergences were checked against 2,000,000-sample Monte Carlo estimates
+and numerical integration.</Sidenote>
+
+## Why latent variables
+
+### A model with a hidden cause
+
+The smallest latent-variable model is a **mixture of two Gaussians**. A coin with bias
+$\pi_2 = p(z = 2)$ picks a component, then $x$ is drawn from that component's Gaussian:
+
+$$
+p(z = k) = \pi_k, \qquad p(x \mid z = k) = \mathcal{N}(x \mid \mu_k, \sigma_k^2), \qquad
+p(x) = \sum_{k=1}^{2} \pi_k\, \mathcal{N}(x \mid \mu_k, \sigma_k^2).
+$$
+
+If we could see $z$ for every data point, fitting would be trivial: split the data by component
+and fit each Gaussian by its mean and variance. We cannot see $z$, so every data point is
+ambiguous: a point halfway between the two means could belong to either.
+
+### The marginal likelihood is the hard part
+
+The log likelihood of the data is
+
+$$
+\ln p(x_1, \dots, x_N) = \sum_{n=1}^{N} \ln \sum_{k} \pi_k\, \mathcal{N}(x_n \mid \mu_k, \sigma_k^2).
+$$
+
+The sum inside the logarithm couples the components, so setting the gradient to zero has no closed
+form. For a mixture we can at least evaluate the sum. For a VAE, where $z$ is, say, a 32-dimensional
+continuous vector and $p(x \mid z)$ is a neural network, the sum becomes an integral over
+$\mathbb{R}^{32}$ that we cannot even evaluate, let alone differentiate.
+
+### The evidence lower bound
+
+Pick any distribution $q(z)$ over the hidden variable. Then
+
+$$
+\ln p(x) = \underbrace{\mathbb{E}_{q(z)}\!\left[\ln \frac{p(x, z)}{q(z)}\right]}_{\text{ELBO}(q)}
+\; + \; \underbrace{\operatorname{KL}\!\big(q(z) \,\|\, p(z \mid x)\big)}_{\ge 0}.
+$$
+
+The identity takes one line: write $p(x, z) = p(z \mid x)\, p(x)$ inside the first term. Since the
+KL divergence is never negative, the **evidence lower bound (ELBO)** is never above $\ln p(x)$,
+and the gap is exactly how far $q$ is from the true posterior. Unlike $\ln p(x)$, the ELBO is an
+expectation under a distribution we chose, so we can estimate it by sampling from $q$.
+
+<ElboBars x={1} q={0.2} caption="A two-component model with p(z = 1) = 0.3, means −1 and 2 and unit variances, observed at x = 1. Bottom: ln p(x) = −2.204 is fixed; with q(z = 1) = 0.2 it splits into ELBO = −2.645 (blue) and KL = 0.441 (red). Press the button: q jumps to the posterior p(z = 1 | x) = 0.658 and the gap closes." />
+
+Read the figure as the plan for the rest of the post. Maximising the ELBO over $q$ squeezes the
+gap; maximising it over the model parameters pushes up $\ln p(x)$ from below. Every method in the
+next three sections does one or both.
+
+## Expectation–maximisation
+
+### The algorithm
+
+For a mixture we can compute the posterior over $z$ exactly, so we can close the gap completely.
+**Expectation–maximisation (EM)** alternates two steps.<Sidenote>A. P. Dempster, N. M. Laird and
+D. B. Rubin, "Maximum Likelihood from Incomplete Data via the EM Algorithm", *Journal of the Royal
+Statistical Society B* 39(1), 1977.</Sidenote>
+
+**E-step.** With the current parameters, compute each point's **responsibilities**, the posterior
+probability that it came from each component:
+
+$$
+r_{nk} = p(z_n = k \mid x_n) = \frac{\pi_k\, \mathcal{N}(x_n \mid \mu_k, \sigma_k^2)}{\sum_j \pi_j\, \mathcal{N}(x_n \mid \mu_j, \sigma_j^2)}.
+$$
+
+**M-step.** Refit each component as if the responsibilities were fractional labels. With
+$N_k = \sum_n r_{nk}$ the effective number of points in component $k$,
+
+$$
+\pi_k = \frac{N_k}{N}, \qquad
+\mu_k = \frac{1}{N_k} \sum_n r_{nk}\, x_n, \qquad
+\sigma_k^2 = \frac{1}{N_k} \sum_n r_{nk}\, (x_n - \mu_k)^2.
+$$
+
+These are the ordinary maximum-likelihood formulas for a Gaussian, with each point counted
+$r_{nk}$ times.
+
+### One iteration by hand
+
+Take ten points,
+
+$$
+x = (-2.0,\ -1.5,\ -1.2,\ -0.8,\ -0.3,\ 0.9,\ 1.6,\ 2.0,\ 2.4,\ 3.1),
+$$
+
+and a poor starting guess: $\mu = (0, 1)$, $\sigma^2 = (1, 1)$, $\pi = (\tfrac12, \tfrac12)$. The
+starting log likelihood is $-22.002$.
+
+The E-step gives each point a responsibility for component 2:
+
+| $x_n$ | −2.0 | −1.5 | −1.2 | −0.8 | −0.3 | 0.9 | 1.6 | 2.0 | 2.4 | 3.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| $r_{n2}$ | 0.076 | 0.119 | 0.154 | 0.214 | 0.310 | 0.599 | 0.750 | 0.818 | 0.870 | 0.931 |
+
+Check one entry: for $x = 0.9$, $\mathcal{N}(0.9 \mid 0, 1) = 0.2661$ and
+$\mathcal{N}(0.9 \mid 1, 1) = 0.3970$. With equal weights,
+$r_{n2} = 0.3970 / (0.2661 + 0.3970) = 0.599$.
+
+The M-step then sums the columns. Component 2 gets $N_2 = 4.841$ effective points, so
+$\pi_2 = 0.484$; its weighted mean is $\mu_2 = 1.563$ and its weighted variance $\sigma_2^2 = 1.810$.
+Component 1 gets $N_1 = 5.159$, $\mu_1 = -0.653$ and $\sigma_1^2 = 1.623$. The two means have moved
+apart, toward the two clusters, and the log likelihood has risen from $-22.002$ to $-19.129$.
+
+Step through the rest of the run:
+
+<EmSteps iters={10} caption="EM on the ten points. Each press is half an iteration: an E-step recolours the points (blue = component 1, red = component 2, the number is r₂) without moving the curves; an M-step moves the curves without recolouring. The log likelihood below never goes down and reaches −16.880 by iteration 6; by iteration 9 the parameters stop changing at three decimals, with µ = (−1.161, 1.991), σ² = (0.342, 0.570) and π = (0.498, 0.502)." />
+
+### Why the likelihood never goes down
+
+EM is coordinate ascent on the ELBO, with $q$ as one coordinate and the parameters $\theta$ as the
+other:
+
+1. The E-step sets $q(z) = p(z \mid x, \theta_{\text{old}})$, which makes the KL gap zero, so
+   $\text{ELBO} = \ln p(x \mid \theta_{\text{old}})$.
+2. The M-step maximises the ELBO over $\theta$ with $q$ fixed. That can only raise it:
+   $\text{ELBO}(q, \theta_{\text{new}}) \ge \text{ELBO}(q, \theta_{\text{old}})$.
+3. The bound holds for any $\theta$, so
+   $\ln p(x \mid \theta_{\text{new}}) \ge \text{ELBO}(q, \theta_{\text{new}}) \ge \ln p(x \mid \theta_{\text{old}})$.
+
+In the figure, the E-step dots sit at the same height as the M-step before them (the gap is zero
+and the parameters have not moved), and every M-step goes up.
+
+### What can go wrong
+
+EM climbs to a local maximum, so the starting point matters; practitioners run it from several
+starts. A component can also collapse onto a single point: its variance shrinks toward zero and
+its density at that point, and the likelihood, grow without bound. Real implementations put a
+floor on the variance or a prior on the parameters. And the labels are arbitrary: swapping the
+two components gives the same likelihood, so "component 1" means nothing outside one run.
+
+## Variational inference
+
+### When the posterior is intractable
+
+EM needs the exact posterior $p(z \mid x)$ in the E-step. For most models it is out of reach, for
+the same reason $p(x)$ is: it has $p(x)$ in its denominator. **Variational inference** keeps the
+ELBO but restricts $q$ to a family we can handle, for example a Gaussian with a diagonal
+covariance, and maximises over that family. Rearranging the ELBO gives the form used in practice:
+
+$$
+\text{ELBO}(q) = \underbrace{\mathbb{E}_{q(z)}[\ln p(x \mid z)]}_{\text{reconstruction}}
+\; - \; \underbrace{\operatorname{KL}\big(q(z) \,\|\, p(z)\big)}_{\text{stay close to the prior}}.
+$$
+
+The first term rewards codes that explain the data; the second keeps the code distribution near
+the prior so that sampling from the prior later produces sensible data. The **mean-field**
+family goes further and assumes $q$ factorises over the latent variables,
+$q(z) = \prod_j q_j(z_j)$. For many classical models (conjugate exponential families) this gives a
+closed-form update for one factor while the others are held fixed, and cycling through the
+factors, **coordinate ascent**, raises the ELBO at every step. VAEs, below, take a different
+route: they optimize the ELBO by gradient descent.<Sidenote>D. M. Blei, A. Kucukelbir and J. D. McAuliffe, "Variational Inference: A Review
+for Statisticians", *Journal of the American Statistical Association* 112(518), 2017, is the
+standard introduction, including coordinate-ascent updates for mean-field families.</Sidenote>
+
+### Which way round is the KL?
+
+Maximising the ELBO minimises $\operatorname{KL}(q \,\|\, p)$, the **reverse** KL, with the
+approximation first. That choice shapes the answer. The reverse KL charges heavily wherever $q$
+puts mass and $p$ has none, so a $q$ that cannot cover everything retreats to one mode. The
+**forward** KL, $\operatorname{KL}(p \,\|\, q)$, charges wherever $p$ has mass and $q$ has none,
+so it spreads $q$ over everything.
+
+<LineChart
+	x={() => Array.from({ length: 241 }, (_, i) => -6 + i * 0.05)}
+	series={[
+		{ name: "target p: two modes at ±2", fn: (x) => 0.5 * Math.exp(-((x + 2) ** 2) / (2 * 0.36)) / Math.sqrt(2 * Math.PI * 0.36) + 0.5 * Math.exp(-((x - 2) ** 2) / (2 * 0.36)) / Math.sqrt(2 * Math.PI * 0.36) },
+		{ name: "min forward KL(p ‖ q): N(0, 2.088²)", fn: (x) => Math.exp(-(x ** 2) / (2 * 2.088 ** 2)) / Math.sqrt(2 * Math.PI * 2.088 ** 2) },
+		{ name: "min reverse KL(q ‖ p): N(1.997, 0.605²)", fn: (x) => Math.exp(-((x - 1.997) ** 2) / (2 * 0.605 ** 2)) / Math.sqrt(2 * Math.PI * 0.605 ** 2) },
+	]}
+	title="The best single Gaussian under each direction of KL"
+	xLabel="x"
+	yLabel="density"
+	height={280}
+/>
+
+The target is an equal mixture of $\mathcal{N}(-2, 0.6^2)$ and $\mathcal{N}(2, 0.6^2)$. The
+forward-KL fit matches its mean and variance, $\mathcal{N}(0, 2.088^2)$ with
+$2.088 = \sqrt{0.36 + 4}$, and puts its peak in the gap where $p$ has almost none: it gives 37% of
+its mass to $|x| < 1$, where $p$ has under 5%. The
+reverse-KL fit, $\mathcal{N}(1.997, 0.605^2)$, sits on one mode and ignores the other; its KL is
+$0.692 \approx \ln 2$, the cost of covering only half the target. A variational posterior is
+therefore usually too confident: it underestimates uncertainty rather than overestimating it. The
+[information theory post](/blog/information-theory-for-deep-learning/) looks at both directions,
+and the wider family of divergences they belong to, in more detail.
+
+## Variational autoencoders
+
+### Amortized inference
+
+Classical variational inference fits a separate $q$ for every data point, which is far too slow
+for a million images. The **variational autoencoder** trains one network, the **encoder**
+$q_\phi(z \mid x)$, that outputs the parameters of $q$ for any $x$. This is **amortized
+inference**: the cost of inference is paid once, during training, and then every new point gets
+its posterior in one forward pass. A second network, the **decoder** $p_\theta(x \mid z)$, plays
+the role of the likelihood. Both are trained together by maximising the ELBO, averaged over the
+data.<Sidenote>D. P. Kingma and M. Welling, "Auto-Encoding Variational Bayes", ICLR 2014; D. J.
+Rezende, S. Mohamed and D. Wierstra, "Stochastic Backpropagation and Approximate Inference in Deep
+Generative Models", ICML 2014. The two papers introduced the same idea independently.</Sidenote>
+
+<BoxDiagram nodes={vaeNodes} edges={vaeEdges} selected="z" grid={{ cellW: 128, cellH: 50, gapX: 28, gapY: 40 }} title="One VAE training step on a data point x" />
+
+### The reparameterization trick
+
+Training needs the gradient of the reconstruction term with respect to the encoder's parameters,
+$\nabla_\phi\, \mathbb{E}_{q_\phi(z \mid x)}[f(z)]$ with $f(z) = \ln p_\theta(x \mid z)$. The
+difficulty is that $\phi$ sits in the distribution we average over, not in the function. There
+are two ways to estimate such a gradient by sampling.
+
+The **score-function** (or REINFORCE) estimator differentiates the density:
+$\nabla_\phi \mathbb{E}_q[f] = \mathbb{E}_q[f(z)\, \nabla_\phi \ln q_\phi(z)]$. It works for any
+$q$ and any $f$, even a non-differentiable one, which is why reinforcement learning uses it.
+
+The **reparameterization** estimator rewrites the sample as a deterministic function of the
+parameters and some parameter-free noise. For a Gaussian, $z = \mu + \sigma \varepsilon$ with
+$\varepsilon \sim \mathcal{N}(0, 1)$, so
+
+$$
+\nabla_\mu\, \mathbb{E}_{z \sim \mathcal{N}(\mu, \sigma^2)}[f(z)] = \mathbb{E}_{\varepsilon}\big[f'(\mu + \sigma \varepsilon)\big],
+$$
+
+and the gradient flows through $f$ by ordinary backpropagation.
+
+Both are unbiased, but their variances are very different. Take $f(z) = z^2$ and $\sigma = 1$,
+where the true gradient is $\nabla_\mu (\mu^2 + 1) = 2\mu$. The score-function estimator is
+$z^2 (z - \mu)$; subtracting a **baseline** $b = \mathbb{E}[f] = \mu^2 + 1$ gives
+$(z^2 - b)(z - \mu)$, still unbiased because $\mathbb{E}[z - \mu] = 0$; the reparameterized one is
+$2z$. Their variances can be computed exactly from the
+Gaussian moments $\mathbb{E}[\varepsilon^4] = 3$ and $\mathbb{E}[\varepsilon^6] = 15$:
+
+| $\mu$ | true gradient | score function | score function with baseline | reparameterization |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 15 | 10 | 4 |
+| 1 | 2 | 30 | 18 | 4 |
+| 2 | 4 | 87 | 42 | 4 |
+| 3 | 6 | 222 | 82 | 4 |
+
+The score function's variance is $\mu^4 + 14\mu^2 + 15$; subtracting the baseline
+helps but still leaves $8\mu^2 + 10$; the reparameterized
+estimator's variance is $4$ whatever $\mu$ is.<Sidenote>Monte Carlo with 2,000,000 samples gives
+29.91, 87.18 and 220.6 for the score function at µ = 1, 2, 3 and 17.98 and 82.05 with the
+baseline at µ = 1 and 3, matching the exact values.</Sidenote> At $\mu = 3$, one reparameterized
+sample is as informative as 55 score-function samples. The score function sees only the
+scalar value $f(z)$, while reparameterization uses the full gradient of $f$; that difference is
+what makes VAEs trainable with a single sample per data point.
+
+<LineChart
+	x={() => Array.from({ length: 61 }, (_, i) => i * 0.05)}
+	series={[
+		{ name: "score function: µ⁴ + 14µ² + 15", fn: (m) => m ** 4 + 14 * m * m + 15 },
+		{ name: "score function, baseline E[f]: 8µ² + 10", fn: (m) => 8 * m * m + 10 },
+		{ name: "reparameterization: 4", fn: () => 4 },
+	]}
+	title="Variance of one-sample gradient estimates of d/dµ E[z²], z ~ N(µ, 1)"
+	xLabel="µ"
+	yLabel="variance"
+	height={260}
+/>
+
+### The KL term in closed form
+
+The second term of the ELBO needs no sampling when both $q$ and the prior are Gaussian. For a
+diagonal $q = \mathcal{N}(\mu, \operatorname{diag}(\sigma^2))$ and $p(z) = \mathcal{N}(0, I)$,
+
+$$
+\operatorname{KL}\big(q \,\|\, p\big) = \frac12 \sum_j \left(\mu_j^2 + \sigma_j^2 - 1 - \ln \sigma_j^2\right).
+$$
+
+For a two-dimensional code with $\mu = (0.5, -1)$ and $\sigma = (0.8, 1.2)$, the two terms are
+$\tfrac12(0.25 + 0.64 - 1 - \ln 0.64) = 0.168$ and $\tfrac12(1 + 1.44 - 1 - \ln 1.44) = 0.538$, so the
+KL is $0.706$ nats. Each term is zero exactly when $\mu_j = 0$ and $\sigma_j = 1$, so the KL pulls
+every code toward the prior, and the reconstruction term pulls them apart so that different
+inputs stay distinguishable.
+
+### Posterior collapse
+
+When the decoder is powerful enough to model $x$ without looking at $z$, for example an
+autoregressive decoder, the cheapest way to raise the ELBO is to ignore $z$ altogether: set
+$q(z \mid x) = p(z)$, which makes the KL term zero. This is **posterior collapse**, and the code
+then carries no information. Common remedies weaken the decoder, anneal the KL weight from 0 to 1,
+or give each latent dimension a minimum amount of KL it is allowed to use for free. VQ-VAE avoids
+the problem by design, because its KL term is a constant, as the next section shows.
+
+## VQ-VAE: discrete latents
+
+### Quantization
+
+A **vector-quantised VAE (VQ-VAE)** replaces the Gaussian code with a choice from a finite
+**codebook** $e_1, \dots, e_K$ of learned vectors.<Sidenote>A. van den Oord, O. Vinyals and K.
+Kavukcuoglu, "Neural Discrete Representation Learning", NeurIPS 2017.</Sidenote> The encoder
+outputs a continuous vector $z_e(x)$ at each spatial position, and each one is replaced by its
+nearest codebook entry:
+
+$$
+z_q(x) = e_k, \qquad k = \arg\min_j \lVert z_e(x) - e_j \rVert_2.
+$$
+
+<BoxDiagram nodes={vqNodes} edges={vqEdges} selected="q" grid={{ cellW: 150, cellH: 50, gapX: 36, gapY: 40 }} title="VQ-VAE: quantize to the nearest code, decode, then fit a prior over codes" />
+
+In ELBO terms, the posterior is deterministic (a one-hot $q(z = k \mid x)$) and the prior is
+uniform over the $K$ codes during training, so the KL term is the constant $\ln K$ and drops out.
+The interesting modelling moves to a second stage: after the autoencoder is trained, an
+autoregressive network (a PixelCNN in the paper) is fitted to the grids of code indices, and
+sampling from it and decoding generates new images.
+
+### The loss and the straight-through gradient
+
+The argmin has zero gradient almost everywhere, so the encoder would receive no signal. VQ-VAE
+uses the **straight-through estimator**: on the backward pass, the gradient arriving at $z_q$ is
+copied unchanged to $z_e$, as if quantization were the identity. The codebook itself would then get
+no gradient, so the loss adds two terms with the stop-gradient operator $\operatorname{sg}[\cdot]$:
+
+$$
+L = -\ln p(x \mid z_q(x)) + \lVert \operatorname{sg}[z_e(x)] - e_k \rVert_2^2 + \beta\, \lVert z_e(x) - \operatorname{sg}[e_k] \rVert_2^2.
+$$
+
+The **codebook loss** moves the chosen code toward the encoder output. The **commitment loss**
+moves the encoder output toward its code, so that the encoder does not wander away from the
+codebook; the paper uses $\beta = 0.25$.
+
+Work through one vector. Take a codebook of four 2-D codes, $e_1 = (0, 0)$, $e_2 = (1, 0)$,
+$e_3 = (0, 1)$, $e_4 = (1, 1)$, and an encoder output $z_e = (0.7, 0.2)$.
+
+| code | $e_j$ | $\lVert z_e - e_j \rVert^2$ |
+| --- | --- | ---: |
+| 1 | (0, 0) | 0.53 |
+| **2** | **(1, 0)** | **0.13** |
+| 3 | (0, 1) | 1.13 |
+| 4 | (1, 1) | 0.73 |
+
+The nearest code is $e_2$, so $z_q = (1, 0)$. The codebook loss is $0.13$ and the commitment loss
+$0.25 \times 0.13 = 0.0325$. The codebook loss's gradient with respect to $e_2$ is
+$2(e_2 - z_e) = (0.6, -0.4)$; a gradient step with learning rate 0.1 moves $e_2$ to
+$(0.94, 0.04)$, a little toward $z_e$. Over many minibatches each code drifts to the average of
+the encoder outputs assigned to it, like a $k$-means centroid.<Sidenote>The VQ-VAE paper also
+describes replacing the codebook loss with exponential moving averages of the assigned encoder
+outputs, which is the $k$-means update done online; VQ-VAE-2 uses this version.</Sidenote>
+
+### VQ-VAE-2
+
+VQ-VAE-2 stacks two levels of codes: a small top-level grid for global structure and a larger
+bottom-level grid, conditioned on the top, for local detail. Each level gets its own
+autoregressive prior, and the top-level prior uses self-attention to capture long-range structure.
+With this hierarchy, sampling produces high-resolution images competitive with the GANs of the
+time.<Sidenote>A. Razavi, A. van den Oord and O. Vinyals, "Generating Diverse High-Fidelity Images
+with VQ-VAE-2", NeurIPS 2019.</Sidenote> The same recipe, a discrete tokenizer followed by an
+autoregressive model over tokens, underlies many later image and audio generators.
+
+## Normalizing flows: exact likelihood
+
+### Change of variables
+
+A **normalizing flow** avoids the integral altogether. It makes $x$ an invertible, differentiable
+function of $z$, with $z$ of the same dimension and a simple density such as a standard normal.
+Then there is exactly one $z$ for each $x$, and the density of $x$ follows from the
+**change-of-variables formula**. Writing $f$ for the map from data to latent, $z = f(x)$,
+
+$$
+\ln p_x(x) = \ln p_z\big(f(x)\big) + \ln \left| \det \frac{\partial f(x)}{\partial x} \right|.
+$$
+
+The determinant measures how much $f$ stretches volume near $x$. Where $f$ spreads a small patch
+of data space over a large patch of latent space ($|\det| > 1$), the probability that patch
+carries in $z$ is squeezed into a small region of $x$, so the density of $x$ is higher there.
+
+The figure below uses the letters of the [probability post](/blog/probability-foundations/): its
+$x$ is our latent $z$ (the simple Gaussian), its $y$ is our data $x$, and its map $g$ is our $f$.
+
+<DensityTransform mu={6} sigma={1} samples={50000} caption="A density pushed through an invertible map. The magenta density of y includes the factor |dx/dy| and matches the histogram of transformed samples; plain substitution (green) does not. A flow applies this correction in every layer, in many dimensions at once." />
+
+The likelihood is exact, so flows train by plain maximum likelihood with no bound and no encoder.
+The catch is the determinant: for a general $D \times D$ Jacobian it costs $O(D^3)$, hopeless for
+a $D = 3072$ image. Flow architectures are all about layers whose determinants are cheap.
+
+### Coupling layers
+
+An **affine coupling layer** splits the input into two halves, leaves the first unchanged and
+transforms the second with a scale and shift computed from the first:
+
+$$
+y_1 = x_1, \qquad y_2 = x_2 \odot \exp\big(s(x_1)\big) + t(x_1).
+$$
+
+The functions $s$ and $t$ can be any neural networks, because they are never inverted. The inverse
+is $x_2 = (y_2 - t(y_1)) \odot \exp(-s(y_1))$. The Jacobian is block triangular, with the identity
+in the top-left and $\operatorname{diag}(\exp s(x_1))$ in the bottom-right, so its log-determinant
+is just $\sum_j s_j(x_1)$.<Sidenote>L. Dinh, J. Sohl-Dickstein and S. Bengio, "Density Estimation
+Using Real NVP", ICLR 2017. Alternating which half is transformed, from layer to layer, lets every
+dimension be updated.</Sidenote>
+
+Work one step with scalars: $x = (1.0, 2.0)$, $s(x_1) = 0.3\,x_1$ and $t(x_1) = x_1 - 0.5$. Then
+$y_1 = 1$, $y_2 = 2 e^{0.3} + 0.5 = 3.200$, and the log-determinant is $s(1) = 0.3$. The inverse
+recovers $x_2 = (3.200 - 0.5)\, e^{-0.3} = 2.000$. The layer's output $y$ is the latent $z$, so under a standard normal base density,
+$\ln p_z(y) = \ln \mathcal{N}(1) + \ln \mathcal{N}(3.200) = -7.457$, so the model assigns
+$\ln p_x(x) = -7.457 + 0.3 = -7.157$.
+
+### Glow
+
+Glow builds each step of its flow from three invertible layers:<Sidenote>D. P. Kingma and P.
+Dhariwal, "Glow: Generative Flow with Invertible 1×1 Convolutions", NeurIPS 2018.</Sidenote>
+
+1. **Actnorm**, a per-channel scale and bias initialised from the first minibatch so that
+   activations start with zero mean and unit variance. Its log-determinant is
+   $h \cdot w \cdot \sum_c \ln |s_c|$ for an $h \times w$ feature map.
+2. An **invertible 1×1 convolution**, a learned $c \times c$ matrix $W$ applied at every pixel. It
+   generalises the fixed channel permutations of RealNVP. Because the same matrix acts at all
+   $h \cdot w$ positions, its log-determinant is $h \cdot w \cdot \ln |\det W|$, so computing it
+   costs $O(c^3)$ instead of $O((hwc)^3)$; parametrising $W$ by its LU decomposition cuts the cost
+   of computing $\ln |\det W|$ to $O(c)$, the sum of the logs of the diagonal of $U$.
+3. An **affine coupling layer** as above.
+
+For a $3 \times 3$ matrix $W$ with $\det W = 1.01$ applied to a $32 \times 32$ feature map, the
+layer contributes $1024 \times \ln 1.01 = 10.19$ nats. A small change in volume per pixel adds up
+over a thousand pixels, so even a nearly volume-preserving layer moves the log likelihood by
+many nats, and the term cannot be dropped or approximated loosely.
+
+Flows and VAEs report their results as **bits per dimension**, the negative log likelihood
+divided by the number of dimensions and converted to base 2. The [information theory
+post](/blog/information-theory-for-deep-learning/) explains the conversion and the correction for
+modelling 8-bit pixels with a continuous density.
+
+## Where the bounds show up in the papers
+
+The same three ideas recur across the influential papers of the last decade:
+
+| Paper | Latent variable | What is optimized |
+| --- | --- | --- |
+| VQ-VAE (2017), VQ-VAE-2 (2019) | discrete code grid | reconstruction + codebook + commitment, then a prior over codes |
+| Glow (2018) | $z$ of the same size as the image | exact log likelihood |
+| Denoising diffusion (2020) | the noisy images $x_1, \dots, x_T$ | a reweighted ELBO: plain noise prediction |
+| Decision-Making with AEVB (2020) | VAE latent | ELBO for the model, then other objectives for importance-sampling proposals |
+| LLaDA (2025) | randomly masked copies of a text | a masked-token cross-entropy that bounds the negative log likelihood |
+
+Denoising diffusion is a latent-variable model whose latents are the whole chain of noisy images,
+with a fixed rather than learned encoder; its ELBO and why it becomes a noise-prediction loss are
+in the [diffusion models post](/blog/diffusion-models/). LLaDA applies the same thinking to text:
+each token is masked independently with a probability $t$ drawn uniformly from $[0, 1]$, a
+Transformer predicts the masked tokens, and the cross-entropy on masked tokens, weighted by
+$1/t$, is an upper bound on the negative log likelihood, the discrete counterpart of the
+diffusion ELBO.<Sidenote>S. Nie et al., "Large Language Diffusion Models", NeurIPS 2025
+([arXiv:2502.09992](https://arxiv.org/abs/2502.09992)).</Sidenote> Decision-Making with AEVB
+points out that the VAE's posterior, trained for a good ELBO, is not automatically a good proposal
+for the [importance sampling](/blog/importance-sampling/) that downstream decisions need. It
+keeps the ELBO-fitted model, fits several extra proposals with other objectives (such as the
+importance-weighted bound, a forward KL and a $\chi^2$ divergence) and combines them by multiple
+importance sampling.<Sidenote>R. Lopez, P. Boyeau, N. Yosef, M. I.
+Jordan and J. Regier, "Decision-Making with Auto-Encoding Variational Bayes", NeurIPS
+2020.</Sidenote>
+
+## Summary
+
+- A latent-variable model is easy to write down and hard to fit: its likelihood
+  $\ln \int p(x \mid z) p(z)\, dz$ has no closed form for neural decoders.
+- $\ln p(x) = \text{ELBO}(q) + \operatorname{KL}(q \,\|\, p(z \mid x))$ for any $q$. **EM** closes
+  the gap exactly and then raises the bound, so the likelihood never decreases; **variational
+  inference** and the **VAE** settle for the best $q$ in a tractable family.
+- The **reparameterization trick** $z = \mu + \sigma \varepsilon$ gives low-variance gradients
+  through sampling; in the worked example its variance stays at 4 while the score-function
+  estimator's grows to 222.
+- **VQ-VAE** uses discrete codes with a straight-through gradient and codebook and commitment
+  losses, and moves the modelling into a prior over codes fitted afterwards.
+- **Normalizing flows** compute the likelihood exactly with the change-of-variables formula, using
+  layers with cheap log-determinants: coupling layers ($\sum s$) and Glow's 1×1 convolutions
+  ($h w \ln |\det W|$).
+
+## References
+
+- C. M. Bishop and H. Bishop, *Deep Learning: Foundations and Concepts*, Springer, 2024
+  (mixtures, EM, VAEs and normalizing flows).
+- A. P. Dempster, N. M. Laird and D. B. Rubin, "Maximum Likelihood from Incomplete Data via the EM
+  Algorithm", *JRSS B* 39(1), 1977.
+- D. M. Blei, A. Kucukelbir and J. D. McAuliffe, "Variational Inference: A Review for
+  Statisticians", *JASA* 112(518), 2017.
+- D. P. Kingma and M. Welling, "Auto-Encoding Variational Bayes", ICLR 2014.
+- D. J. Rezende, S. Mohamed and D. Wierstra, "Stochastic Backpropagation and Approximate Inference
+  in Deep Generative Models", ICML 2014.
+- A. van den Oord, O. Vinyals and K. Kavukcuoglu, "Neural Discrete Representation Learning",
+  NeurIPS 2017.
+- A. Razavi, A. van den Oord and O. Vinyals, "Generating Diverse High-Fidelity Images with
+  VQ-VAE-2", NeurIPS 2019.
+- L. Dinh, J. Sohl-Dickstein and S. Bengio, "Density Estimation Using Real NVP", ICLR 2017.
+- D. P. Kingma and P. Dhariwal, "Glow: Generative Flow with Invertible 1×1 Convolutions",
+  NeurIPS 2018.
+- R. Lopez, P. Boyeau, N. Yosef, M. I. Jordan and J. Regier, "Decision-Making with Auto-Encoding
+  Variational Bayes", NeurIPS 2020.
+- J. Ho, A. Jain and P. Abbeel, "Denoising Diffusion Probabilistic Models", NeurIPS 2020.
+- S. Nie et al., "Large Language Diffusion Models", NeurIPS 2025.

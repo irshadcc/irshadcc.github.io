@@ -1,0 +1,518 @@
+---
+title: "Information Theory for Deep Learning: Divergences, Critics and Contrastive Bounds"
+description: "The information theory behind GANs, contrastive learning, InfoGAN, learned compression and likelihood models: f-divergences, their variational forms as optimizations over a critic, the Barber–Agakov and InfoNCE bounds on mutual information and why InfoNCE can never exceed ln K, rate–distortion, and bits per dimension, each worked on small examples with computed numbers and an interactive figure."
+date: 2026-12-09
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import GaussianKl from "../../utils/probtheory/GaussianKl.astro";
+import InfoBars from "../../utils/probtheory/InfoBars.astro";
+import InfoNceBound from "../../utils/infotheory/InfoNceBound.astro";
+
+## Background
+
+Information theory began as the mathematics of sending bits down a noisy wire. In deep learning
+it shows up somewhere else: in the losses. Cross-entropy is a KL divergence plus a constant. The
+original GAN minimizes a Jensen–Shannon divergence. Contrastive methods such as CPC (contrastive predictive coding), SupCon
+(supervised contrastive learning) and wav2vec 2.0 maximize a lower bound on mutual information. Learned image codecs minimize a rate
+plus a distortion. Likelihood models report their results in bits per dimension.
+
+These quantities are hard to compute directly. A divergence between a data distribution and a
+model needs both densities, and we usually have only samples. The trick that makes them usable is
+the one from the [duality post](/blog/convex-optimization-and-duality/): write the quantity as
+the optimum of a problem over a **critic** function, then train a network to solve that problem.
+The value the network reaches is a lower bound, and how tight it is depends on the critic and,
+for contrastive methods, on the batch size.
+
+This post covers:
+
+1. **A recap** of entropy, cross-entropy, KL divergence and mutual information, with label
+   smoothing as an example.
+2. **f-divergences**: one recipe that gives KL, reverse KL, Jensen–Shannon, total variation and
+   χ², and the derivation that the GAN game minimizes Jensen–Shannon.
+3. **Variational representations**: how Fenchel conjugates turn every f-divergence into a
+   maximisation over critics (f-GAN, Donsker–Varadhan, NWJ).
+4. **Bounds on mutual information**: the Barber–Agakov bound behind InfoGAN, and InfoNCE, with an
+   interactive figure showing why it can never exceed $\ln K$.
+5. **Rate–distortion**: the trade-off that learned image compression and β-VAE optimize.
+6. **Bits per dimension**: how likelihoods are reported, and the discretization constant that
+   makes continuous and discrete models comparable.
+
+The basics (entropy, KL, mutual information) are derived in the [probability foundations
+post](/blog/probability-foundations/); this post builds on them.<Sidenote>The standard references
+are T. M. Cover and J. A. Thomas, *Elements of Information Theory*, 2nd ed., Wiley, 2006, and
+D. J. C. MacKay, *Information Theory, Inference, and Learning Algorithms*, Cambridge University
+Press, 2003, free at [inference.org.uk/itila](https://www.inference.org.uk/itila/). Every number
+in this post was computed by a script with NumPy and SciPy; the InfoNCE figure's TypeScript
+estimates were cross-checked against an independent NumPy implementation.</Sidenote> Logarithms
+are natural, so information is in **nats**, unless a quantity is labelled in bits.
+
+## A recap: entropy, cross-entropy and KL
+
+### Cross-entropy is KL plus a constant
+
+For a distribution $p$, the **entropy** $H(p) = -\sum_x p(x) \ln p(x)$ is the average surprise of
+a sample. If we code samples from $p$ using a model $q$, the average cost is the **cross-entropy**
+
+$$
+H(p, q) = -\sum_x p(x) \ln q(x) = H(p) + \mathrm{KL}(p \,\|\, q),
+\qquad
+\mathrm{KL}(p \,\|\, q) = \sum_x p(x) \ln \frac{p(x)}{q(x)}.
+$$
+
+The **Kullback–Leibler divergence** is the extra cost of using the wrong model. It is never
+negative and is zero only when $q = p$. Take $p = (0.6, 0.3, 0.1)$ and $q = (0.2, 0.3, 0.5)$:
+$H(p) = 0.898$, $H(p, q) = 1.396$, and the difference is $\mathrm{KL}(p \| q) = 0.498$ nats. When
+$p$ is the data distribution, $H(p)$ does not depend on the model, so minimizing cross-entropy is
+minimizing KL to the data, which is maximum likelihood (see the [statistical estimation
+post](/blog/statistical-estimation/)).
+
+KL is not symmetric. In the same example $\mathrm{KL}(q \| p) = 0.585$, not $0.498$. The figure
+shows the asymmetry for two Gaussians.
+
+<GaussianKl mu={0} sigma={1} m={1} s={2} caption="Top: p = N(0, 1) and q = N(1, 2²). Bottom: the integrand p ln(p/q), with positive area blue and negative area red. The net area is KL(p‖q) = 0.443; the readout shows that KL(q‖p) is different. Make q narrower than p and watch KL(p‖q) blow up: q is punished for putting little mass where p has a lot." />
+
+### Label smoothing changes the target, not the loss
+
+**Label smoothing** trains a $K$-class classifier against a softened target: probability
+$1 - \varepsilon + \varepsilon / K$ on the true class and $\varepsilon / K$ on each other class.
+The loss is still cross-entropy, so it equals $H(\text{target}) + \mathrm{KL}(\text{target} \| q)$
+and is minimized at $q = \text{target}$.
+
+With $K = 10$ and $\varepsilon = 0.1$, the target puts $0.91$ on the true class and $0.01$ on each
+of the others. The best the model can do is copy it, which needs a logit gap of
+$\ln(0.91 / 0.01) = \ln 91 = 4.51$ between the true class and the rest. With a one-hot target the
+optimal gap is infinite, so the logits grow without bound. Smoothing caps them, which is why
+smoothed models are better calibrated and why their penultimate-layer features form tight,
+equally spaced clusters.<Sidenote>R. Müller, S. Kornblith and G. Hinton, "When Does Label
+Smoothing Help?", NeurIPS 2019. The floor of the smoothed loss is $H(\text{target}) = 0.500$
+nats in this example, not zero.</Sidenote>
+
+### Mutual information
+
+The **mutual information** between $X$ and $Y$ is the KL divergence between their joint
+distribution and the product of their marginals,
+
+$$
+I(X; Y) = \mathrm{KL}\big(p(x, y) \,\|\, p(x)\, p(y)\big) = H(X) - H(X \mid Y).
+$$
+
+It is how much knowing $Y$ reduces the uncertainty about $X$, and it is zero exactly when $X$ and
+$Y$ are independent.
+
+<InfoBars preset="noisy" caption="Entropies of two binary variables as an information diagram: H[x] (blue) and H[y] (purple) overlap in the mutual information (gold). The preset is a fair bit x and y = x flipped 10% of the time, so I = ln 2 − H_b(0.1) = 0.368 nats; the Barber–Agakov example below uses the same channel. Make x and y independent and the overlap vanishes; make y a copy of x and everything collapses to one bar." />
+
+## f-divergences
+
+### One recipe, many divergences
+
+KL is one member of a family. For a convex function $f$ with $f(1) = 0$, the **f-divergence**
+of $P$ from $Q$ is
+
+$$
+D_f(P \,\|\, Q) = \mathbb{E}_{x \sim Q}\left[ f\!\left( \frac{p(x)}{q(x)} \right) \right] = \sum_x q(x)\, f\!\left( \frac{p(x)}{q(x)} \right).
+$$
+
+It averages a convex function of the **density ratio** $t = p / q$ under $Q$. By Jensen's
+inequality, $D_f \ge f(\mathbb{E}_Q[p/q]) = f(1) = 0$, with equality when $P = Q$. Different
+generators $f$ give the divergences used across machine learning:
+
+| Divergence | generator $f(t)$ | conjugate $f^*(u)$ | value for $p, q$ above |
+| --- | --- | --- | ---: |
+| KL$(P \Vert Q)$ | $t \ln t$ | $e^{u - 1}$ | 0.498 |
+| reverse KL $=$ KL$(Q \Vert P)$ | $-\ln t$ | $-1 - \ln(-u)$, $u < 0$ | 0.585 |
+| Jensen–Shannon | $\tfrac12\big(t \ln t - (t + 1) \ln \tfrac{t + 1}{2}\big)$ | — | 0.125 |
+| total variation | $\tfrac12 \lvert t - 1 \rvert$ | $u$, $\lvert u \rvert \le \tfrac12$ | 0.400 |
+| Pearson $\chi^2$ | $(t - 1)^2$ | $u + u^2/4$, $u \ge -2$ | 1.120 |
+| squared Hellinger | $(\sqrt{t} - 1)^2$ | $u / (1 - u)$, $u < 1$ | 0.260 |
+
+<LineChart
+	x={() => Array.from({ length: 80 }, (_, i) => 0.05 + i * 0.05)}
+	series={[
+		{ name: "KL: t ln t", fn: (t) => t * Math.log(t) },
+		{ name: "reverse KL: −ln t", fn: (t) => -Math.log(t) },
+		{ name: "Jensen–Shannon", fn: (t) => 0.5 * (t * Math.log(t) - (t + 1) * Math.log((t + 1) / 2)) },
+		{ name: "total variation: ½|t − 1|", fn: (t) => 0.5 * Math.abs(t - 1) },
+		{ name: "squared Hellinger: (√t − 1)²", fn: (t) => (Math.sqrt(t) - 1) ** 2 },
+	]}
+	title="Generators f(t) of five f-divergences; all are convex and vanish at t = 1"
+	xLabel="density ratio t = p/q"
+	yLabel="f(t)"
+	height={300}
+/>
+
+The shape of $f$ says what each divergence punishes. Reverse KL's $-\ln t$ explodes as $t \to 0$,
+so it heavily punishes a model that puts mass where the data has none ($p \ll q$): it prefers to
+cover one mode well and ignore others. Forward KL's $t \ln t$ grows fastest for large $t$, where the
+data has mass the model misses ($p \gg q$), so it prefers to cover every mode, even at the cost of
+blurring them. Jensen–Shannon and total variation stay bounded, which makes them stable but, as
+WGAN pointed out, flat and uninformative when the two distributions barely overlap.
+
+### The GAN game minimizes Jensen–Shannon
+
+The original GAN trains a discriminator $D$ to tell data $p$ from generated samples $q$:
+
+$$
+V(D) = \mathbb{E}_{x \sim p}[\ln D(x)] + \mathbb{E}_{x \sim q}[\ln(1 - D(x))].
+$$
+
+For each $x$ separately, $p(x) \ln D + q(x) \ln(1 - D)$ is maximised at
+$D^\star(x) = p(x) / (p(x) + q(x))$. Substituting it back,
+
+$$
+V(D^\star) = \mathrm{KL}\big(p \,\|\, m\big) + \mathrm{KL}\big(q \,\|\, m\big) - \ln 4 = 2\,\mathrm{JS}(p, q) - \ln 4,
+\qquad m = \tfrac12 (p + q).
+$$
+
+So with a perfect discriminator, the generator minimizes the Jensen–Shannon divergence, and the
+minimum $-\ln 4$ is reached only at $q = p$.<Sidenote>I. Goodfellow et al., "Generative
+Adversarial Nets", NIPS 2014, Proposition 1 and Theorem 1. In practice the generator is trained
+with the non-saturating loss $-\ln D(G(z))$, which has the same fixed point but a different
+gradient.</Sidenote> Check it on the three-point example: $D^\star = (0.75, 0.5, 0.167)$, and
+$V(D^\star) = -1.136$, which equals $2 \times 0.125 - \ln 4 = 0.250 - 1.386$.
+
+## Variational representations: divergences as critics
+
+### The f-GAN bound
+
+The divergences above need both densities. The [duality post](/blog/convex-optimization-and-duality/)
+introduced the **Fenchel conjugate** $f^*(u) = \sup_t\, (ut - f(t))$ and the fact that a convex
+$f$ equals its biconjugate: $f(t) = \sup_u\, (tu - f^*(u))$. Substitute that into the definition
+of $D_f$ and let the maximising $u$ depend on $x$ through a function $T$, the **critic**:
+
+$$
+D_f(P \,\|\, Q) = \sum_x q(x) \sup_u \left( \frac{p(x)}{q(x)}\, u - f^*(u) \right)
+\;\ge\; \sup_{T}\; \mathbb{E}_{x \sim P}[T(x)] - \mathbb{E}_{x \sim Q}\big[f^*(T(x))\big].
+$$
+
+The right-hand side needs only **samples** from $P$ and $Q$, and the critic can be a neural
+network. The inequality becomes an equality at $T^\star(x) = f'(p(x) / q(x))$, so a perfectly
+trained critic recovers the divergence and a poorly trained one gives a lower bound. This is the
+**f-GAN** framework: pick a divergence from the table, use its conjugate, and train a generator
+against the critic.<Sidenote>S. Nowozin, B. Cseke and R. Tomioka, "f-GAN: Training Generative
+Neural Samplers using Variational Divergence Minimization", NeurIPS 2016. With the generator
+$f(t) = t \ln t - (t + 1)\ln(t + 1)$, conjugate $-\ln(1 - e^u)$, the bound reduces to the original
+GAN objective; its divergence equals $2\,\mathrm{JS} - \ln 4$.</Sidenote>
+
+### Two bounds on KL: NWJ and Donsker–Varadhan
+
+For KL, $f(t) = t \ln t$ and $f^*(u) = e^{u - 1}$, which gives the **NWJ bound** (Nguyen, Wainwright
+and Jordan):
+
+$$
+\mathrm{KL}(P \,\|\, Q) \ge \mathbb{E}_P[T] - \mathbb{E}_Q[e^{T - 1}],
+\qquad \text{tight at } T^\star = 1 + \ln \frac{p}{q}.
+$$
+
+The **Donsker–Varadhan bound** is tighter for every critic:
+
+$$
+\mathrm{KL}(P \,\|\, Q) \ge \mathbb{E}_P[T] - \ln \mathbb{E}_Q[e^{T}],
+$$
+
+because $\ln z \le z / e$ for every $z > 0$. It is tight at $T^\star = \ln(p / q)$ plus any constant.
+**MINE** (mutual information neural estimation) estimates mutual information by maximising the Donsker–Varadhan bound with
+$P = p(x, y)$ and $Q = p(x)p(y)$.<Sidenote>M. I. Belghazi et al., "Mutual Information Neural
+Estimation", ICML 2018. Because DV has the expectation inside a logarithm, its minibatch
+gradient is biased; MINE corrects it with a moving average.</Sidenote>
+
+To see how the bounds behave with an imperfect critic, scale the optimal log ratio by a factor
+$a$: use $T = 1 + a \ln(p/q)$ for NWJ and $T = a \ln(p/q)$ for DV, on the three-point example.
+
+<LineChart
+	x={() => Array.from({ length: 81 }, (_, i) => i * 0.025)}
+	series={[
+		{ name: "KL(P‖Q) = 0.498", fn: () => 0.49822358195745564 },
+		{
+			name: "Donsker–Varadhan with T = a ln(p/q)",
+			fn: (a) => {
+				const p = [0.6, 0.3, 0.1];
+				const q = [0.2, 0.3, 0.5];
+				let ep = 0;
+				let z = 0;
+				for (let i = 0; i < 3; i++) {
+					const r = Math.log(p[i] / q[i]);
+					ep += p[i] * a * r;
+					z += q[i] * Math.exp(a * r);
+				}
+				return ep - Math.log(z);
+			},
+		},
+		{
+			name: "NWJ with T = 1 + a ln(p/q)",
+			fn: (a) => {
+				const p = [0.6, 0.3, 0.1];
+				const q = [0.2, 0.3, 0.5];
+				let s = 0;
+				for (let i = 0; i < 3; i++) {
+					const r = Math.log(p[i] / q[i]);
+					s += p[i] * (1 + a * r) - q[i] * Math.exp(a * r);
+				}
+				return s;
+			},
+		},
+	]}
+	title="Both bounds touch KL only for the optimal critic (a = 1); DV is never below NWJ"
+	xLabel="critic scale a"
+	yLabel="nats"
+	height={280}
+/>
+
+At $a = 0.5$ the bounds give $0.388$ (DV) and $0.379$ (NWJ); at $a = 1$ both equal
+$\mathrm{KL} = 0.498$; at $a = 1.5$ they fall to $0.422$ and $0.363$. An overconfident critic is
+punished too, not only an underconfident one.
+
+## Bounds on mutual information
+
+### Barber–Agakov and InfoGAN
+
+Mutual information is $H(X) - H(X \mid Y)$. The conditional entropy is the hard part, since it
+needs the true posterior $p(x \mid y)$. Replace it by any model $q(x \mid y)$:
+
+$$
+I(X; Y) \;\ge\; H(X) + \mathbb{E}_{p(x, y)}\big[\ln q(x \mid y)\big],
+$$
+
+with gap $\mathbb{E}_y\, \mathrm{KL}\big(p(x \mid y) \,\|\, q(x \mid y)\big) \ge 0$. This is the
+**Barber–Agakov bound**. A worked case: $X$ is a fair bit and $Y$ is $X$ flipped with probability
+$0.1$. The true information is $\ln 2 - H_b(0.1) = 0.368$ nats. A decoder $q$ that knows the flip
+rate attains it exactly; one that believes the flip rate is $0.3$ gets $0.252$; one that ignores
+$Y$ ($q = 0.5$) gets $0$.
+
+InfoGAN uses exactly this bound. It feeds a code $c$ (for example a uniform digit class) to the
+generator along with noise, and adds an auxiliary network $Q(c \mid x)$ that tries to recover $c$
+from the generated image. The extra loss
+$L_I = \mathbb{E}[\ln Q(c \mid x)] + H(c)$ is a lower bound on $I(c; G(z, c))$, and maximising it
+forces the generator to make $c$ visible in the image, so $c$ becomes an interpretable
+factor.<Sidenote>X. Chen et al., "InfoGAN: Interpretable Representation Learning by Information
+Maximizing Generative Adversarial Nets", NeurIPS 2016, Section 5, Equation (5). $H(c)$ is a constant because the
+code distribution is fixed, so in practice $L_I$ is a cross-entropy on $Q$'s prediction of
+$c$.</Sidenote>
+
+### InfoNCE
+
+Barber–Agakov needs a normalized model $q(x \mid y)$, which is hard to build for images or audio.
+**InfoNCE** avoids it. Draw one positive pair $(x, y_1) \sim p(x, y)$ and $K - 1$ negatives
+$y_2, \dots, y_K \sim p(y)$, score every pair with a critic $f(x, y)$, and train the critic to pick
+out the positive with a $K$-way softmax:
+
+$$
+\mathcal{L}_{\text{NCE}} = -\,\mathbb{E}\left[ \ln \frac{e^{f(x, y_1)}}{\sum_{j=1}^{K} e^{f(x, y_j)}} \right],
+\qquad
+I(X; Y) \;\ge\; \ln K - \mathcal{L}_{\text{NCE}}.
+$$
+
+The loss is ordinary classification cross-entropy, so it is cheap and stable. The bound becomes
+tight as $K \to \infty$ when the critic is $f^\star(x, y) = \ln p(y \mid x) / p(y)$ plus any
+function of $x$.<Sidenote>A. van den Oord, Y. Li and O. Vinyals, "Representation Learning with
+Contrastive Predictive Coding", 2018, introduced the bound. B. Poole, S. Ozair, A. van den Oord,
+A. A. Alemi and G. Tucker, "On Variational Bounds of Mutual Information", ICML 2019, prove it
+cleanly by applying NWJ to a multi-sample critic and show it is a member of a family that trades
+bias for variance.</Sidenote>
+
+But the bound has a hard ceiling. Write the estimate as $\ln K - \mathcal{L}_{\text{NCE}}$ and look
+at one term: the positive is one of the $K$ scores in the denominator, so
+
+$$
+\ln \frac{e^{f(x, y_1)}}{\tfrac1K \sum_j e^{f(x, y_j)}} \le \ln \frac{e^{f(x, y_1)}}{\tfrac1K e^{f(x, y_1)}} = \ln K.
+$$
+
+**InfoNCE can never report more than $\ln K$ nats, however good the critic.** To measure
+$I$ nats you need a batch of at least $e^I$, and in practice a good deal more. The figure shows this on Gaussians where everything is
+known: $d$ independent coordinate pairs with correlation $\rho$, true information
+$I = -\tfrac{d}{2} \ln(1 - \rho^2)$, and the optimal critic, so the only error is the batch size.
+
+<InfoNceBound rho={0.9} d={4} caption="InfoNCE estimates (dots, ±2 standard errors) with the optimal critic for batch sizes 2 to 1024, against the true information (orange) and the ceiling ln K (dashed). With ρ = 0.9 and d = 4 the truth is 3.32 nats and the estimate creeps up to it. Switch to d = 16: the truth is 13.3 nats, and the dots ride exactly on ln K. Hover a dot for its value." />
+
+With $\rho = 0.9$ and $d = 4$, the true information is $3.321$ nats. The estimate is $1.773$ at
+$K = 8$, $2.846$ at $K = 64$ and $3.214 \pm 0.054$ ($\pm 2$ standard errors) at $K = 1024$: close, but still biased low.
+With $d = 16$ the truth is $13.29$ nats, and the estimate at $K = 1024$ is $6.905$, essentially the
+ceiling $\ln 1024 = 6.931$. Reaching the truth would need a batch of about
+$e^{13.29} \approx 589{,}000$. With little information ($\rho = 0.5$, $d = 1$, truth $0.144$) the
+opposite problem appears: a batch of 8 already reaches $0.125$, and the noise at large $K$ is
+larger than the remaining bias.
+
+### Contrastive learning is InfoNCE
+
+Most contrastive methods are InfoNCE with a particular choice of pairs and critic. The critic is
+usually a scaled cosine similarity, $f(x, y) = \operatorname{sim}(g(x), h(y)) / \tau$ with a
+temperature $\tau$:
+
+- **CPC** pairs a context with a future frame or patch, and introduced the bound.
+- **wav2vec 2.0** pairs each masked time step's context vector with its true quantized latent and
+  draws the distractors from other masked steps of the same utterance.
+- **SupCon** generalizes the loss to several positives per anchor: every other image of the same
+  class counts as a positive.
+- **ALBEF** (align before fuse)'s image–text contrastive loss pairs an image with its caption, and keeps a queue of
+  features from a momentum encoder so that $K$ is far larger than the batch.
+- **Contrastive RL** pairs a state–action with a future state of the same trajectory; the 2025
+  NeurIPS best paper on 1000-layer networks scales exactly this objective in depth.
+
+The ceiling explains why these methods want very large numbers of negatives (big batches, memory
+queues): $K$ caps how much dependence the loss can see. It also explains why they work despite
+being loose bounds: the critic only has to rank the positive above the negatives, and good
+representations come from that ranking, not from an accurate estimate of $I$.
+
+## Rate–distortion
+
+### The trade-off
+
+Lossy compression asks: what is the fewest nats per sample (the **rate** $R$) we can send and
+still reconstruct a source with expected error at most $D$ (the **distortion**)? The answer is the
+**rate–distortion function** $R(D)$, the smallest mutual information between the source and its
+reconstruction over all codecs that meet the distortion budget. For a Gaussian source with
+variance $\sigma^2$ and squared error,
+
+$$
+R(D) = \tfrac12 \ln \frac{\sigma^2}{D} \quad (0 < D \le \sigma^2), \qquad R(D) = 0 \text{ for } D \ge \sigma^2.
+$$
+
+<LineChart
+	x={() => Array.from({ length: 99 }, (_, i) => 0.02 + i * 0.01)}
+	series={[{ name: "R(D) in bits, σ² = 1", fn: (d) => 0.5 * Math.log2(1 / d) }]}
+	title="Rate–distortion function of a unit-variance Gaussian: each halving of the error costs ½ bit"
+	xLabel="distortion D (mean squared error)"
+	yLabel="rate R (bits per sample)"
+	height={260}
+/>
+
+Check one point: to reach $D = 0.25$ with $\sigma^2 = 1$ costs $\tfrac12 \log_2 4 = 1$ bit per
+sample. Every further halving of the error costs another half bit.
+
+### R + λD is a Lagrangian
+
+A codec designer does not pick $D$ directly; they minimize $R + \lambda D$. That is the Lagrangian
+of "minimise $R$ subject to distortion at most $D$", and $\lambda$ is the shadow price of
+distortion from the [duality post](/blog/convex-optimization-and-duality/): the slope
+$-dR/dD$ at the chosen point. For the Gaussian in nats, $\tfrac{d}{dD}\big(\tfrac12 \ln \tfrac1D + \lambda D\big) = 0$
+gives $D = 1/(2\lambda)$; with $\lambda = 2$ that is $D = 0.25$ and $R = 0.693$ nats, the 1 bit above.
+Sweeping $\lambda$ traces out the whole curve.
+
+**Learned image compression** trains an encoder, a quantizer, a decoder and an entropy model
+end to end on exactly this objective: $R$ is the expected code length of the quantized latents
+under the learned entropy model, $-\log_2 p(\hat y)$, and $D$ is the mean squared error of the
+reconstruction. Minnen, Ballé and Toderici made the entropy model better by combining an
+autoregressive context model with a hyperprior, which lowers $R$ at the same
+$D$.<Sidenote>D. Minnen, J. Ballé and G. Toderici, "Joint Autoregressive and Hierarchical Priors
+for Learned Image Compression", NeurIPS 2018. One model is trained per value of $\lambda$, which
+gives one point on the rate–distortion curve.</Sidenote>
+
+The **β-VAE** objective has the same shape. The negative ELBO is a distortion (reconstruction
+error, $-\mathbb{E}_q[\ln p(x \mid z)]$) plus a rate (the KL between the encoder and the prior,
+which bounds the information the latent carries about $x$). Weighting the rate by $\beta > 1$
+moves along the curve toward lower rate and more abstract latents.<Sidenote>I. Higgins et al.,
+"β-VAE: Learning Basic Visual Concepts with a Constrained Variational Framework", ICLR 2017;
+A. Alemi et al., "Fixing a Broken ELBO", ICML 2018, make the rate–distortion reading
+precise.</Sidenote> The [latent-variable models post](/blog/latent-variable-models/) derives the
+ELBO itself.
+
+## Bits per dimension
+
+### From nats per image to bits per dimension
+
+Likelihood models of images report **bits per dimension** (bpd): the negative log-likelihood of a
+test image in bits, divided by its number of dimensions $M$ (we use $M$, as Glow does, because $D$ already
+means distortion above),
+
+$$
+\text{bpd} = \frac{-\ln p(x)}{M \ln 2}.
+$$
+
+It is a compression rate: raw 8-bit pixels cost 8 bits per dimension, and a model with 3.35 bpd
+could, with an arithmetic coder, store the test set in 3.35 bits per subpixel. Dividing by $M$
+makes numbers comparable across resolutions. A CIFAR-10 image has $M = 32 \times 32 \times 3 = 3072$,
+so 3.35 bpd means $-\ln p(x) = 3.35 \times 3072 \times \ln 2 = 7133$ nats per image, against
+$17{,}035$ nats for raw pixels.
+
+### Continuous models need a discretization constant
+
+Pixels are integers, but flows and diffusion models define a *density* over continuous values.
+Densities are not probabilities, and their logarithms can be positive. To compare fairly, the
+continuous model must assign probability to the whole bin of each integer value. The standard
+recipe is **uniform dequantization**: add noise $u \sim \mathcal U(0, 1)$ to each integer
+subpixel, scale to $[0, 1)$ by dividing by 256, and fit a density $p$ to the result. Each bin then
+has width $1/256$, so the probability of an image is about $p(x) \cdot 256^{-M}$ and
+
+$$
+\text{bpd} = \frac{-\ln p(x)}{M \ln 2} + \log_2 256 = \frac{-\ln p(x)}{M \ln 2} + 8.
+$$
+
+Glow writes this as an objective with the constant $c = -M \ln a$ for discretization level $a$
+and $M$ dimensions.<Sidenote>D. P. Kingma and P. Dhariwal, "Glow: Generative Flow with Invertible
+1×1 Convolutions", NeurIPS 2018, Section 2. DDPM instead ends its reverse process with a discrete
+decoder that integrates a Gaussian over each pixel's bin (Ho et al., Section 3.3), which plays the
+same role.</Sidenote> A worked number: Glow's 3.35 bpd on CIFAR-10 corresponds to a continuous log
+density of $(8 - 3.35) \times 3072 \times \ln 2 = +9{,}901$ nats per image on the $[0, 1)$
+scale. Forgetting the constant would make a continuous model look many thousands of nats better
+than a discrete one.
+
+| Model (CIFAR-10 test) | bpd | how the likelihood is computed |
+| --- | ---: | --- |
+| PixelRNN | 3.00 | exact, autoregressive over subpixels |
+| Gated PixelCNN | 3.03 | exact, autoregressive over subpixels |
+| Glow | 3.35 | exact, flow with dequantization |
+| RealNVP | 3.49 | exact, flow with dequantization |
+| DDPM | ≤ 3.70 | variational bound (ELBO) |
+
+The DDPM number carries a "≤" because a diffusion model's likelihood is only bounded by its ELBO;
+the [diffusion models post](/blog/diffusion-models/) derives that bound. DDPM's samples were far
+better than these likelihood models', a reminder that bits per dimension measure compression, not
+visual quality.<Sidenote>Numbers from A. van den Oord et al., "Conditional Image Generation with
+PixelCNN Decoders", NeurIPS 2016, Table 1 (PixelRNN and Gated PixelCNN); Kingma and Dhariwal
+2018, Table 2 (RealNVP and Glow); J. Ho, A. Jain and P. Abbeel, "Denoising Diffusion Probabilistic
+Models", NeurIPS 2020, Table 1 (the $L$, fixed isotropic Σ variant).</Sidenote>
+
+## Summary
+
+- **Cross-entropy is entropy plus KL**, so minimizing it is maximum likelihood; label smoothing
+  only changes the target and caps the optimal logit gap ($\ln 91 = 4.51$ for $K = 10$,
+  $\varepsilon = 0.1$).
+- **f-divergences** $\mathbb{E}_Q[f(p/q)]$ cover KL, reverse KL, Jensen–Shannon, total variation
+  and χ²; the original GAN minimizes $2\,\mathrm{JS} - \ln 4$.
+- **Fenchel conjugates turn divergences into critic problems**,
+  $D_f \ge \sup_T \mathbb{E}_P[T] - \mathbb{E}_Q[f^*(T)]$, which need only samples and are tight at
+  the optimal critic.
+- **InfoNCE** is classification cross-entropy with $K$ candidates and a lower bound on mutual
+  information that **can never exceed $\ln K$**; contrastive methods are instances of it.
+- **Rate–distortion** ($R + \lambda D$) and **bits per dimension** (with the $+8$ discretization
+  constant for continuous models on 8-bit data) are how compression and likelihood are measured.
+
+## References
+
+- T. M. Cover and J. A. Thomas, *Elements of Information Theory*, 2nd ed., Wiley, 2006.
+- D. J. C. MacKay, *Information Theory, Inference, and Learning Algorithms*, Cambridge University
+  Press, 2003. [Free online](https://www.inference.org.uk/itila/).
+- I. Goodfellow et al., "Generative Adversarial Nets", NIPS 2014.
+- S. Nowozin, B. Cseke and R. Tomioka, "f-GAN: Training Generative Neural Samplers using
+  Variational Divergence Minimization", NeurIPS 2016.
+- X. Nguyen, M. J. Wainwright and M. I. Jordan, "Estimating Divergence Functionals and the
+  Likelihood Ratio by Convex Risk Minimization", *IEEE Transactions on Information Theory*, 2010.
+- M. I. Belghazi et al., "Mutual Information Neural Estimation", ICML 2018.
+- D. Barber and F. Agakov, "The IM Algorithm: A Variational Approach to Information
+  Maximization", NIPS 2003.
+- X. Chen et al., "InfoGAN: Interpretable Representation Learning by Information Maximizing
+  Generative Adversarial Nets", NeurIPS 2016.
+- A. van den Oord, Y. Li and O. Vinyals, "Representation Learning with Contrastive Predictive
+  Coding", arXiv:1807.03748, 2018.
+- B. Poole, S. Ozair, A. van den Oord, A. A. Alemi and G. Tucker, "On Variational Bounds of Mutual
+  Information", ICML 2019.
+- P. Khosla et al., "Supervised Contrastive Learning", NeurIPS 2020.
+- A. Baevski, H. Zhou, A. Mohamed and M. Auli, "wav2vec 2.0: A Framework for Self-Supervised
+  Learning of Speech Representations", NeurIPS 2020.
+- J. Li et al., "Align before Fuse: Vision and Language Representation Learning with Momentum
+  Distillation", NeurIPS 2021.
+- K. Wang et al., "1000 Layer Networks for Self-Supervised RL: Scaling Depth Can Enable New
+  Goal-Reaching Capabilities", NeurIPS 2025.
+- R. Müller, S. Kornblith and G. Hinton, "When Does Label Smoothing Help?", NeurIPS 2019.
+- D. Minnen, J. Ballé and G. Toderici, "Joint Autoregressive and Hierarchical Priors for Learned
+  Image Compression", NeurIPS 2018.
+- I. Higgins et al., "β-VAE: Learning Basic Visual Concepts with a Constrained Variational
+  Framework", ICLR 2017.
+- A. Alemi et al., "Fixing a Broken ELBO", ICML 2018.
+- D. P. Kingma and P. Dhariwal, "Glow: Generative Flow with Invertible 1×1 Convolutions",
+  NeurIPS 2018.
+- A. van den Oord, N. Kalchbrenner, O. Vinyals, L. Espeholt, A. Graves and K. Kavukcuoglu,
+  "Conditional Image Generation with PixelCNN Decoders", NeurIPS 2016.
+- J. Ho, A. Jain and P. Abbeel, "Denoising Diffusion Probabilistic Models", NeurIPS 2020.

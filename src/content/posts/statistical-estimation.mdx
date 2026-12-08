@@ -1,0 +1,564 @@
+---
+title: "Statistical Estimation: Fisher Information, Exponential Families, Scoring Rules and Bradley–Terry"
+description: "What makes an estimate good, why maximum likelihood is usually the answer, how much a sample can tell you (Fisher information and the Cramér–Rao bound), why exponential families make softmax and logistic losses so clean, which losses reward honest probabilities, how Bradley–Terry turns preferences into rewards for RLHF and DPO, and how the pass@k estimator avoids a hidden bias. Every idea is worked on a small example with computed numbers."
+date: 2026-12-09
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import ProperScoring from "../../utils/estimation/ProperScoring.astro";
+import {
+	passAtKPluginMean,
+	passAtKUnbiasedMean,
+	preferenceEdges,
+	preferenceNodes,
+	relativeLikelihood,
+} from "../../utils/estimation/estimationFigures";
+
+## Background
+
+Every number a machine learning paper reports is an **estimate**. Model weights are estimated from
+data, a reward model estimates how much people like an answer, and "pass@10 = 72%" estimates how
+often a code model would succeed if it were run forever. An estimate can be wrong in two ways: it
+can be off on average (**bias**) or it can jump around from sample to sample (**variance**).
+Statistical estimation is the theory of how to control both, and of how much any sample can tell
+you at all.
+
+The theory matters because the same few ideas sit under losses that look unrelated. Cross-entropy
+is maximum likelihood. The softmax gradient $p - y$ is a property of exponential families. The
+reward-model loss in InstructGPT and the DPO loss are both Bradley–Terry likelihoods. Deep
+ensembles are trained with **proper scoring rules**, the losses that reward honest probabilities.
+And the pass@k numbers in code-generation papers use an estimator chosen specifically because
+the obvious one is biased.
+
+This post covers, in order:
+
+1. **Estimators**: bias, variance, mean squared error and consistency, with a shrinkage example.
+2. **Maximum likelihood theory**: the score, Fisher information, the Cramér–Rao bound and
+   asymptotic normality, which give every standard error.
+3. **Exponential families**: sufficient statistics, the log-partition function and moment
+   matching, which explain the softmax gradient.
+4. **Proper scoring rules**: which losses make honest forecasts optimal.
+5. **Bradley–Terry**: estimating strengths from pairwise comparisons, the model behind RLHF reward
+   models, DPO and SimPO.
+6. **Unbiased estimators in evaluation**: the pass@k estimator and bootstrap confidence intervals.
+
+It builds on the [probability post](/blog/probability-foundations/), which derives maximum
+likelihood for the Gaussian and the bias of its variance estimate, and the
+[Bayesian statistics post](/blog/bayesian-statistics-and-optimisation/). The standard references
+are Casella and Berger's *Statistical Inference* and Wasserman's *All of Statistics*.<Sidenote>G.
+Casella and R. L. Berger, *Statistical Inference*, 2nd ed., Duxbury, 2002, chapters 7 and 10; L.
+Wasserman, *All of Statistics*, Springer, 2004, chapters 6, 8 and 9. Every number in this post was
+computed by a Python script (NumPy, SciPy) and checked again with the TypeScript functions that
+draw the figures; simulated values used 200,000 repetitions.</Sidenote>
+
+## Estimators and their errors
+
+### Bias, variance and mean squared error
+
+An **estimator** is any rule $\hat\theta = \hat\theta(x_1, \dots, x_n)$ that turns a sample into a
+guess of an unknown quantity $\theta$. Because the sample is random, so is $\hat\theta$, and we
+judge it by its distribution:
+
+- its **bias** is $\operatorname{bias}(\hat\theta) = \mathbb{E}[\hat\theta] - \theta$, the error
+  on average;
+- its **variance** is $\operatorname{Var}(\hat\theta) = \mathbb{E}[(\hat\theta - \mathbb{E}\hat\theta)^2]$,
+  how much it moves between samples;
+- its **mean squared error** combines the two:
+
+$$
+\operatorname{MSE}(\hat\theta) = \mathbb{E}[(\hat\theta - \theta)^2] = \operatorname{bias}(\hat\theta)^2 + \operatorname{Var}(\hat\theta).
+$$
+
+The decomposition follows by adding and subtracting $\mathbb{E}\hat\theta$ inside the square; the
+cross term has expectation zero. It is the same bias–variance trade-off that the
+[probability post](/blog/probability-foundations/) shows for regression models.
+
+### A worked example: shrinking the sample mean
+
+Draw $n = 10$ points from a Gaussian with unknown mean $\mu$ and known variance $\sigma^2 = 4$, and
+estimate $\mu$. The sample mean $\bar x$ is unbiased with variance $\sigma^2 / n = 0.4$, so its MSE
+is $0.4$. Now consider the **shrinkage estimator** $c \bar x$ for a constant $c$. Its bias is
+$(c - 1)\mu$ and its variance is $c^2 \sigma^2 / n$, so
+
+$$
+\operatorname{MSE}(c\bar x) = (c - 1)^2 \mu^2 + c^2 \frac{\sigma^2}{n}.
+$$
+
+The chart plots the two terms and their sum against $c$ for a true mean of $\mu = 1$.
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => i * 0.01)}
+	series={[
+		{ name: "bias² = (c − 1)² μ²", fn: (c) => (c - 1) ** 2 },
+		{ name: "variance = c² σ² / n", fn: (c) => c * c * 0.4 },
+		{ name: "MSE", fn: (c) => (c - 1) ** 2 + c * c * 0.4 },
+	]}
+	title="Shrinking the sample mean trades bias for variance (μ = 1, σ² = 4, n = 10)"
+	xLabel="shrinkage factor c"
+	yLabel="squared error"
+	height={280}
+/>
+
+Setting the derivative to zero gives $c^\star = \mu^2 / (\mu^2 + \sigma^2 / n) = 1 / 1.4 = 0.714$,
+where the bias² is $0.082$, the variance $0.204$ and the MSE $0.286$, lower than the unbiased
+estimator's $0.4$. A simulation with 200,000 samples gives $0.285$. Accepting a little bias bought
+a 29% lower error. The catch is that $c^\star$ depends on the unknown $\mu$, which is why practical
+shrinkage (ridge regression, weight decay, James–Stein) chooses the amount from data or a prior.
+**Unbiased is not the same as good.**
+
+### Consistency
+
+An estimator is **consistent** if it converges to the truth as the sample grows:
+$\hat\theta_n \to \theta$ in probability as $n \to \infty$. A sufficient condition is that both
+bias and variance go to zero. Here $c\bar x$ with a fixed $c \ne 1$ is not consistent (its bias
+stays), but $c_n \bar x$ with $c_n \to 1$ is. Consistency is the minimum we ask of an estimator; the
+theory below says how *fast* a good one converges.
+
+## Maximum likelihood and Fisher information
+
+### The score and the likelihood's curvature
+
+For a model $p(x \mid \theta)$ and independent data, the **log-likelihood** is
+$\ell(\theta) = \sum_{i=1}^n \log p(x_i \mid \theta)$, and the **maximum likelihood estimate
+(MLE)** $\hat\theta$ maximizes it. The gradient of one term is the **score**,
+
+$$
+s(\theta; x) = \frac{\partial}{\partial \theta} \log p(x \mid \theta),
+$$
+
+and it has two key properties. At the true parameter its mean is zero,
+$\mathbb{E}_\theta[s(\theta; X)] = \int \partial_\theta p(x \mid \theta)\,dx = \partial_\theta 1 = 0$.
+Its variance is the **Fisher information**
+
+$$
+I(\theta) = \mathbb{E}_\theta\big[s(\theta; X)^2\big] = -\mathbb{E}_\theta\left[\frac{\partial^2}{\partial \theta^2} \log p(X \mid \theta)\right].
+$$
+
+The second form says Fisher information is the expected **curvature** of the log-likelihood. A
+sharply curved likelihood pins the parameter down; a flat one leaves it uncertain. With $n$
+independent observations the information adds up to $n I(\theta)$.<Sidenote>The equality of the two
+forms comes from differentiating $\mathbb{E}_\theta[s] = 0$ once more under the integral sign. For
+vector parameters $I(\theta)$ is a matrix, the expected outer product of the score, and its inverse
+plays the role of $1/I(\theta)$ below. It is also the metric behind natural gradient methods and
+K-FAC.</Sidenote>
+
+### Example: a coin with $\hat p = 0.3$
+
+For a Bernoulli variable, $\log p(x \mid p) = x \log p + (1 - x)\log(1 - p)$, the MLE is the
+fraction of successes $\hat p$, and the Fisher information per observation is
+
+$$
+I(p) = \frac{1}{p(1 - p)} = \frac{1}{0.3 \times 0.7} = 4.76 \quad \text{at } p = 0.3.
+$$
+
+The chart shows the **relative likelihood** $L(p) / L(\hat p)$ for three samples that all have
+$\hat p = 0.3$ but different sizes. The peak is in the same place; the width is not.
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => 0.02 + i * 0.005)}
+	series={[
+		{ name: "n = 10", fn: (p) => relativeLikelihood(10, 0.3, p) },
+		{ name: "n = 40", fn: (p) => relativeLikelihood(40, 0.3, p) },
+		{ name: "n = 160", fn: (p) => relativeLikelihood(160, 0.3, p) },
+	]}
+	title="Relative likelihood L(p) / L(0.3): four times the data, half the width"
+	xLabel="p"
+	yLabel="L(p) / L(p̂)"
+	height={280}
+/>
+
+Check one point: with $n = 40$, the value $p = 0.2$ is still $0.32$ times as likely as the MLE,
+while with $n = 160$ it has fallen to $0.011$. The curvature at the peak is
+$n I(\hat p) = 47.6$, $190.5$ and $761.9$: it grows linearly with $n$, so the width shrinks like
+$1/\sqrt n$.
+
+### The Cramér–Rao bound and asymptotic normality
+
+Two theorems turn this picture into numbers.
+
+**Cramér–Rao bound.** Any unbiased estimator of $\theta$ from $n$ observations has
+
+$$
+\operatorname{Var}(\hat\theta) \ge \frac{1}{n I(\theta)}.
+$$
+
+No amount of cleverness beats the information in the data. For the coin,
+$1/(nI(p)) = p(1 - p)/n$, which is exactly the variance of $\hat p$: the sample fraction is
+**efficient**.<Sidenote>Proof sketch: for unbiased $\hat\theta$, differentiating
+$\mathbb{E}_\theta[\hat\theta] = \theta$ gives $\operatorname{Cov}(\hat\theta, S_n) = 1$ where $S_n$
+is the total score. Cauchy–Schwarz then says
+$1 \le \operatorname{Var}(\hat\theta)\operatorname{Var}(S_n) = \operatorname{Var}(\hat\theta)\, nI(\theta)$.
+See Casella and Berger, Theorem 7.3.9.</Sidenote>
+
+**Asymptotic normality of the MLE.** Under regularity conditions the MLE is consistent and
+
+$$
+\sqrt{n}\,(\hat\theta - \theta) \xrightarrow{d} \mathcal{N}\big(0,\ I(\theta)^{-1}\big),
+$$
+
+so for large $n$ the MLE reaches the Cramér–Rao bound. This gives the **standard error**
+$\operatorname{se}(\hat\theta) \approx 1/\sqrt{n I(\hat\theta)}$ and the familiar 95% interval
+$\hat\theta \pm 1.96\,\operatorname{se}$.
+
+| $n$ | Fisher information $n I(\hat p)$ | standard error | 95% interval for $p$ |
+| ---: | ---: | ---: | ---: |
+| 10 | 47.6 | 0.145 | [0.016, 0.584] |
+| 40 | 190.5 | 0.072 | [0.158, 0.442] |
+| 160 | 761.9 | 0.036 | [0.229, 0.371] |
+
+A simulation of 200,000 samples of size 40 with $p = 0.3$ gives a standard deviation of $\hat p$ of
+$0.0724$, against the predicted $0.0725$. Note that maximizing the average log-likelihood is the
+same as minimizing the cross-entropy between the data and the model, so this theory is also the
+theory of cross-entropy training.
+
+## Exponential families
+
+### One form for many distributions
+
+Many distributions can be written as
+
+$$
+p(x \mid \eta) = h(x) \exp\big(\eta^\top T(x) - A(\eta)\big),
+$$
+
+with **natural parameters** $\eta$, **sufficient statistics** $T(x)$ and **log-partition function**
+$A(\eta) = \log \int h(x) e^{\eta^\top T(x)}\, dx$, which normalizes the density. This is an
+**exponential family**. The Bernoulli, categorical, Gaussian, Poisson, Beta and Gamma distributions
+are all members.
+
+| Distribution | $T(x)$ | natural parameter $\eta$ | $A(\eta)$ | $\nabla A(\eta) = \mathbb{E}[T]$ |
+| --- | --- | --- | --- | --- |
+| Bernoulli$(p)$ | $x$ | $\log \frac{p}{1 - p}$ (the logit) | $\log(1 + e^\eta)$ | $\sigma(\eta) = p$ |
+| Categorical$(p)$ | one-hot $x$ | logits $z$ | $\log \sum_k e^{z_k}$ | $\operatorname{softmax}(z) = p$ |
+| Poisson$(\lambda)$ | $x$ | $\log \lambda$ | $e^\eta$ | $\lambda$ |
+| Gaussian$(\mu, \sigma^2)$ | $(x, x^2)$ | $\left(\frac{\mu}{\sigma^2}, -\frac{1}{2\sigma^2}\right)$ | $-\frac{\eta_1^2}{4\eta_2} - \frac12\log(-2\eta_2)$ | $(\mu,\ \mu^2 + \sigma^2)$ |
+
+### The log-partition function does all the work
+
+$A$ is convex, and its derivatives are the moments of $T$:
+
+$$
+\nabla A(\eta) = \mathbb{E}_\eta[T(X)], \qquad \nabla^2 A(\eta) = \operatorname{Cov}_\eta[T(X)] = I(\eta).
+$$
+
+So the Hessian of $A$ is both the covariance of the sufficient statistics and the Fisher
+information. For the Bernoulli in its logit, $A(\eta) = \log(1 + e^\eta)$, the slope is the mean
+$\sigma(\eta)$ and the curvature is $\sigma(\eta)(1 - \sigma(\eta)) = p(1 - p)$, largest at
+$\eta = 0$ ($p = 0.5$, variance $0.25$), where a coin is least predictable.
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => -6 + i * 0.1)}
+	series={[
+		{ name: "A′(η) = σ(η) = mean p", fn: (e) => 1 / (1 + Math.exp(-e)) },
+		{ name: "A″(η) = σ(1 − σ) = variance", fn: (e) => { const s = 1 / (1 + Math.exp(-e)); return s * (1 - s); } },
+	]}
+	title="Derivatives of A(η) = log(1 + eᵑ): the slope is the mean, the curvature the variance"
+	xLabel="natural parameter η (logit)"
+	yLabel="value"
+	height={280}
+/>
+
+The [duality post](/blog/convex-optimization-and-duality/) adds one more fact: the convex
+conjugate of $A$ is the negative entropy. The map $\eta \mapsto \nabla A(\eta)$ from natural
+parameters to means is the same gradient map that turns logits into softmax probabilities.
+
+### Moment matching and the softmax gradient
+
+For $n$ observations the log-likelihood is
+$\ell(\eta) = \eta^\top \sum_i T(x_i) - n A(\eta) + \text{const}$, so its gradient is
+
+$$
+\nabla \ell(\eta) = \sum_i T(x_i) - n \nabla A(\eta).
+$$
+
+Setting it to zero gives the MLE condition $\nabla A(\hat\eta) = \frac1n \sum_i T(x_i)$: **the
+model's expected sufficient statistics must match the data's**. This is **moment matching**, and it
+is why exponential-family fits are so simple: count, average, invert $\nabla A$.
+
+For one example of the categorical family, the negative log-likelihood is the cross-entropy loss
+$-\log p_y = -z_y + \log \sum_k e^{z_k}$, and its gradient with respect to the logits is
+
+$$
+\nabla_z(-\log p_y) = \operatorname{softmax}(z) - e_y = p - y.
+$$
+
+Take logits $z = (2, 1, 0)$ with true class 2 of 3. Then $p = (0.665, 0.245, 0.090)$, the loss is
+$-\ln 0.245 = 1.408$, and the gradient is $(0.665, -0.755, 0.090)$: push the true logit up by the
+probability it is missing, push the others down by the probability they wrongly hold. Every
+classifier's final layer gets exactly this gradient. Logistic regression, softmax regression and
+the generalized linear models are all "exponential family plus a linear map to $\eta$".
+
+## Proper scoring rules
+
+### Which losses reward honesty?
+
+A model that outputs a probability should be trained, and judged, by a loss that is best when the
+probability is *right*. Formalize this for a binary event with true probability $p$. A forecaster
+reports $q$, the outcome $y \in \{0, 1\}$ is observed, and a **scoring rule** pays $S(q, y)$. The
+expected payment is $\mathbb{E}_p[S(q, Y)] = p\,S(q, 1) + (1 - p)\,S(q, 0)$. The rule is
+**proper** if this is maximized by reporting $q = p$, and **strictly proper** if $q = p$ is the
+only maximizer.<Sidenote>T. Gneiting and A. E. Raftery, "Strictly Proper Scoring Rules,
+Prediction, and Estimation", *Journal of the American Statistical Association* 102(477), 2007. The
+negated Brier score is from G. W. Brier, "Verification of Forecasts Expressed in Terms of
+Probability", *Monthly Weather Review*, 1950.</Sidenote>
+
+Three candidates, all "higher is better":
+
+- the **log score** $S(q, y) = \log q_y$, the negative of cross-entropy;
+- the negated **Brier score** $S(q, y) = -(y - q)^2$, the negative squared error of the probability;
+- the **linear score** $S(q, y) = q_y$, "the probability you gave to what happened".
+
+<ProperScoring p={0.7} q={0.9} caption="Expected score against the report q when the event has true probability p = 0.7. The log and Brier curves peak at q = p (dots on the dashed line); the linear score keeps rising to q = 1. Move q to see each rule's regret, and move p: below 0.5 the linear score's best report jumps to 0." />
+
+Work it at $p = 0.7$:
+
+| report $q$ | log score | Brier (negated) | linear score |
+| ---: | ---: | ---: | ---: |
+| 0.5 | −0.6931 | −0.2500 | 0.5000 |
+| **0.7** (honest) | **−0.6109** | **−0.2100** | 0.5800 |
+| 0.9 | −0.7645 | −0.2500 | 0.6600 |
+
+The log and Brier scores are best at the honest report. The linear score pays more for $0.9$ than
+for $0.7$, and most for $q = 1$: it is improper, and a model trained on it learns to be
+overconfident. Its expected value $pq + (1 - p)(1 - q)$ is linear in $q$, so the maximum is always
+at an end.
+
+### The penalty for dishonesty is a divergence
+
+The **regret** of reporting $q$ instead of $p$ is a divergence between the two:
+
+$$
+\text{log score: } \operatorname{KL}(p \,\|\, q), \qquad \text{Brier: } (p - q)^2.
+$$
+
+At $p = 0.7$, $q = 0.9$ the log score loses $\operatorname{KL} = 0.154$ nats and Brier loses
+$0.04$. The two rules penalize differently: Brier is symmetric (reporting 0.5 also loses 0.04), while
+the log score punishes overconfidence harder (reporting 0.5 loses only 0.082) and becomes infinite
+when a report of $0$ or $1$ turns out wrong. A proper loss only makes honesty optimal *in
+expectation*; a network that overfits its training set can still end up overconfident on new data,
+which is why calibration is checked separately.
+
+Lakshminarayanan et al. built **deep ensembles** around this idea: each network is trained with a
+proper scoring rule (the negative log-likelihood, with Brier as an alternative), and the ensemble
+averages their predictive distributions.<Sidenote>B. Lakshminarayanan, A. Pritzel and C. Blundell,
+"Simple and Scalable Predictive Uncertainty Estimation using Deep Ensembles", NeurIPS 2017. By Jensen's inequality (log is concave), the averaged prediction's log score is at least the
+average of the members' log scores.</Sidenote>
+
+## Bradley–Terry: strengths from comparisons
+
+### The model
+
+Sometimes the data are not labels but comparisons: player $i$ beat player $j$, response A was
+preferred to response B. The **Bradley–Terry model** gives each item a positive strength
+$\pi_i$ and says
+
+$$
+P(i \text{ beats } j) = \frac{\pi_i}{\pi_i + \pi_j} = \sigma(r_i - r_j), \qquad r_i = \log \pi_i,
+$$
+
+where $\sigma$ is the logistic function. The probability depends only on the *difference* of
+log-strengths, so the strengths are identified only up to a common factor: we fix them to sum to
+one, or fix one $r_i$ at zero.<Sidenote>R. A. Bradley and M. E. Terry, "Rank Analysis of Incomplete
+Block Designs: I. The Method of Paired Comparisons", *Biometrika* 39, 1952. E. Zermelo described
+the same model for chess in 1929. The Elo rating system is an online version of it.</Sidenote>
+
+### A worked tournament
+
+Four items A, B, C and D play every other item ten times. The wins are:
+
+| winner \ loser | A | B | C | D | total wins $W_i$ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | — | 7 | 8 | 9 | 24 |
+| B | 3 | — | 6 | 7 | 16 |
+| C | 2 | 4 | — | 6 | 12 |
+| D | 1 | 3 | 4 | — | 8 |
+
+The log-likelihood is $\ell(\pi) = \sum_{i \ne j} w_{ij} \log \frac{\pi_i}{\pi_i + \pi_j}$, with
+$w_{ij}$ the number of times $i$ beat $j$. A simple algorithm, Hunter's **MM algorithm**, updates
+each strength by
+
+$$
+\pi_i \leftarrow \frac{W_i}{\sum_{j \ne i} \dfrac{n_{ij}}{\pi_i + \pi_j}},
+$$
+
+then rescales to sum one, where $n_{ij} = 10$ is the number of games between $i$ and $j$. Each step
+maximizes a lower bound that touches the log-likelihood at the current point, so the likelihood
+can never decrease.<Sidenote>D. R. Hunter, "MM Algorithms for Generalized Bradley–Terry Models",
+*The Annals of Statistics* 32(1), 2004. MM stands for minorize–maximize; the EM algorithm in the
+[latent-variable models post](/blog/latent-variable-models/) is a special case of the same
+idea.</Sidenote>
+
+| iteration | $\pi_A$ | $\pi_B$ | $\pi_C$ | $\pi_D$ | log-likelihood |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.2500 | 0.2500 | 0.2500 | 0.2500 | −41.589 |
+| 1 | 0.4000 | 0.2667 | 0.2000 | 0.1333 | −35.352 |
+| 2 | 0.4662 | 0.2551 | 0.1726 | 0.1062 | −34.420 |
+| 3 | 0.5026 | 0.2425 | 0.1577 | 0.0972 | −34.163 |
+| 5 | 0.5384 | 0.2268 | 0.1448 | 0.0900 | −34.035 |
+| 10 | 0.5613 | 0.2155 | 0.1375 | 0.0858 | −34.008 |
+| 20 | 0.5647 | 0.2137 | 0.1364 | 0.0851 | −34.008 |
+
+Check the first step for A by hand: with all strengths $0.25$, the denominator is
+$3 \times 10 / 0.5 = 60$, so $\pi_A \leftarrow 24 / 60 = 0.4$, and the four values $0.4, 0.267,
+0.2, 0.133$ already sum to one. A general-purpose optimizer (BFGS on the log-strengths) reaches the
+same $\hat\pi = (0.5648, 0.2137, 0.1364, 0.0851)$.
+
+The fitted model predicts $P(A \text{ beats } B) = 0.5648 / (0.5648 + 0.2137) = 0.726$ against an
+observed $0.7$, and $P(A \text{ beats } D) = 0.869$ against $0.9$. It does not reproduce every pair,
+because four strengths, of which only three are free once their scale is fixed, cannot fit six
+independent win rates. What it reproduces exactly is each
+item's **total** wins: the expected wins under $\hat\pi$ are $(24, 16, 12, 8)$. That is moment
+matching again, because Bradley–Terry is an exponential family whose sufficient statistics are the
+win totals.
+
+### From strengths to reward models, DPO and SimPO
+
+Replace "item" by "response to a prompt" and "won" by "a person preferred it", and Bradley–Terry
+becomes the statistical model of RLHF.
+
+<BoxDiagram nodes={preferenceNodes} edges={preferenceEdges} selected="rm" grid={{ cellW: 150, cellH: 48, gapX: 48, gapY: 44 }} title="Two ways to fit a policy to Bradley–Terry preferences" />
+
+**Reward models.** InstructGPT trains a reward model $r_\theta(x, y)$ by maximizing the
+Bradley–Terry likelihood of the labellers' choices, that is, by minimizing
+
+$$
+\mathcal{L}(\theta) = -\mathbb{E}_{(x, y_w, y_l)}\big[\log \sigma\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)\big],
+$$
+
+averaged over all pairs from each ranked group of $K$ responses.<Sidenote>L. Ouyang et al.,
+"Training Language Models to Follow Instructions with Human Feedback", NeurIPS 2022; each prompt has between $K = 4$ and $K = 9$ ranked responses, giving
+$\binom{K}{2}$ comparisons.</Sidenote> The rewards play the role of log-strengths, so only their
+differences mean anything. For a pair with $r_w - r_l = 1$, the model assigns the observed
+preference probability $\sigma(1) = 0.731$, the loss is $0.313$, and the gradient with respect to
+$r_w$ is $-(1 - 0.731) = -0.269$: the reward of the winner is pushed up in proportion to how
+surprised the model was.
+
+**DPO.** Rafailov et al. note that the KL-regularized RL problem RLHF solves has a closed-form
+optimum, which can be inverted to express the reward through the policy,
+$r(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \text{const}$. Plugging
+this into the same Bradley–Terry likelihood removes the reward model and the RL loop: the policy is
+fitted directly by a logistic loss on preference pairs.<Sidenote>R. Rafailov et al., "Direct
+Preference Optimization: Your Language Model is Secretly a Reward Model", NeurIPS 2023. The
+derivation, with a numerical DPO update, is in the [RLHF post](/blog/reinforcement-learning-and-llm-alignment/).</Sidenote>
+
+**SimPO.** Meng, Xia and Chen drop the reference model and use the length-normalized
+log-likelihood as the implicit reward, with a target margin $\gamma$:
+
+$$
+\mathcal{L}_{\text{SimPO}} = -\log \sigma\left(\frac{\beta}{|y_w|}\log \pi_\theta(y_w \mid x) - \frac{\beta}{|y_l|}\log \pi_\theta(y_l \mid x) - \gamma\right).
+$$
+
+The margin is a Bradley–Terry model with a handicap: the winner must beat the loser by $\gamma$ in
+reward to get the same probability.<Sidenote>Y. Meng, M. Xia and D. Chen, "SimPO: Simple Preference
+Optimization with a Reference-Free Reward", NeurIPS 2024.</Sidenote> All three methods are maximum
+likelihood under the same model; they differ in how the reward is parametrized.
+
+## Unbiased estimators in evaluation
+
+### pass@k and the plug-in trap
+
+Code models are scored by **pass@k**: the probability that at least one of $k$ sampled programs
+passes the unit tests. If one sample passes with probability $p$, then
+$\text{pass@}k = 1 - (1 - p)^k$.
+
+The obvious estimate draws $n$ samples, counts $c$ correct ones, and plugs $\hat p = c / n$ into the
+formula: $1 - (1 - c/n)^k$. That estimate is **biased low**. The function $p \mapsto (1 - p)^k$ is
+convex, so by Jensen's inequality $\mathbb{E}[(1 - \hat p)^k] \ge (1 - p)^k$, and the estimate of
+pass@k is too small on average.
+
+Chen et al. use instead
+
+$$
+\widehat{\text{pass@}k} = 1 - \frac{\binom{n - c}{k}}{\binom{n}{k}},
+$$
+
+the probability that a random subset of $k$ of the $n$ samples contains at least one correct
+program. It is exactly unbiased for every $p$.<Sidenote>M. Chen et al., "Evaluating Large Language
+Models Trained on Code", arXiv:2107.03374, 2021. They compute it as
+$1 - \prod_{i = n - c + 1}^{n} (1 - k/i)$ to avoid huge binomial coefficients; they used $n = 200$
+samples per problem.</Sidenote> The chart compares the true pass@5 with the *expected value* of each
+estimator when $n = 10$ samples are drawn, computed exactly by summing over the binomial
+distribution of $c$.
+
+<LineChart
+	x={() => Array.from({ length: 99 }, (_, i) => (i + 1) / 100)}
+	series={[
+		{ name: "true pass@5 = 1 − (1 − p)⁵", fn: (p) => 1 - (1 - p) ** 5 },
+		{ name: "E[unbiased estimator] (n = 10)", fn: (p) => passAtKUnbiasedMean(10, 5, p) },
+		{ name: "E[plug-in 1 − (1 − c/n)⁵] (n = 10)", fn: (p) => passAtKPluginMean(10, 5, p) },
+	]}
+	title="The plug-in estimate of pass@5 is biased low; the combinatorial one is not"
+	xLabel="per-sample success probability p"
+	yLabel="pass@5"
+	height={280}
+/>
+
+The orange curve for the unbiased estimator lies exactly on the blue true curve, so only two
+lines are visible; the green plug-in curve sits below them everywhere.
+
+Take a problem where $n = 10$ samples gave $c = 3$ passes, and $k = 5$. The unbiased estimate is
+$1 - \binom{7}{5} / \binom{10}{5} = 1 - 21/252 = 0.917$; the product form
+$1 - \tfrac38 \cdot \tfrac49 \cdot \tfrac{5}{10} = 1 - 0.083$ agrees. The plug-in gives
+$1 - 0.7^5 = 0.832$. Over repeated experiments with true $p = 0.3$, the plug-in averages $0.760$
+against the true $0.832$, a bias of $-0.072$ (the largest bias on this curve, $-0.079$, is near
+$p = 0.2$). Since a benchmark score is an average over problems, these per-problem biases add up
+rather than cancel. The 2025 NeurIPS runner-up on whether reinforcement learning improves reasoning
+(Yue et al.) compares models through pass@k curves up to large $k$, exactly where getting the
+estimator right matters.
+
+### Bootstrap confidence intervals
+
+An estimate also needs an error bar. When no formula is handy, the **bootstrap** gives one:
+resample the data with replacement many times, recompute the estimate on each resample, and read
+the spread off the resampled values.<Sidenote>B. Efron, "Bootstrap Methods: Another Look at the
+Jackknife", *The Annals of Statistics* 7(1), 1979. The percentile interval used here is the
+simplest bootstrap interval; corrected versions (BCa) are better for skewed statistics.</Sidenote>
+
+A model answers 34 of 50 benchmark questions correctly, an accuracy of $0.68$. With 10,000
+bootstrap resamples of the 50 answers, the middle 95% of the resampled accuracies runs from
+$0.54$ to $0.80$. The normal approximation from the Fisher information,
+$0.68 \pm 1.96\sqrt{0.68 \times 0.32 / 50} = 0.68 \pm 0.13$, gives $[0.55, 0.81]$, nearly the same.
+The lesson is the width: on a 50-question benchmark, two models 5 points apart are not reliably
+different. The [A/B testing post](/blog/ab-testing/) covers how to compare two estimates properly,
+with power and p-values.
+
+## Summary
+
+- **Judge an estimator by its error distribution**: MSE = bias² + variance, and a little bias can
+  buy a large drop in variance (shrinkage, regularization).
+- **Fisher information is the curvature of the log-likelihood**; it sets the Cramér–Rao lower bound
+  $1/(nI)$ on variance, which the MLE reaches asymptotically, giving every standard error.
+- **Exponential families** have the log-partition function as their engine: its gradient is the
+  mean, its Hessian the Fisher information, and the MLE matches moments, which is why the softmax
+  cross-entropy gradient is $p - y$.
+- **Strictly proper scoring rules** (log, Brier) make honest probabilities optimal; their regret is
+  a divergence. Improper rules reward overconfidence.
+- **Bradley–Terry** is the likelihood behind reward models, DPO and SimPO, and pass@k must be
+  estimated with the combinatorial formula because the plug-in is biased low.
+
+## References
+
+- G. Casella and R. L. Berger, *Statistical Inference*, 2nd ed., Duxbury, 2002.
+- L. Wasserman, *All of Statistics: A Concise Course in Statistical Inference*, Springer, 2004.
+- T. Gneiting and A. E. Raftery, "Strictly Proper Scoring Rules, Prediction, and Estimation",
+  *JASA* 102(477), 2007.
+- B. Lakshminarayanan, A. Pritzel and C. Blundell, "Simple and Scalable Predictive Uncertainty
+  Estimation using Deep Ensembles", NeurIPS 2017.
+- R. A. Bradley and M. E. Terry, "Rank Analysis of Incomplete Block Designs: I. The Method of Paired
+  Comparisons", *Biometrika* 39(3/4), 1952.
+- D. R. Hunter, "MM Algorithms for Generalized Bradley–Terry Models", *The Annals of Statistics*
+  32(1), 2004.
+- L. Ouyang et al., "Training Language Models to Follow Instructions with Human Feedback",
+  NeurIPS 2022.
+- R. Rafailov, A. Sharma, E. Mitchell, S. Ermon, C. D. Manning and C. Finn, "Direct Preference
+  Optimization: Your Language Model is Secretly a Reward Model", NeurIPS 2023.
+- Y. Meng, M. Xia and D. Chen, "SimPO: Simple Preference Optimization with a Reference-Free
+  Reward", NeurIPS 2024.
+- M. Chen et al., "Evaluating Large Language Models Trained on Code", arXiv:2107.03374, 2021.
+- Y. Yue et al., "Does Reinforcement Learning Really Incentivize Reasoning Capacity in LLMs Beyond
+  the Base Model?", NeurIPS 2025.
+- B. Efron, "Bootstrap Methods: Another Look at the Jackknife", *The Annals of Statistics* 7(1),
+  1979.

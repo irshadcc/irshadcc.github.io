@@ -1,0 +1,332 @@
+---
+// The KKT conditions in two variables. A polygon of linear constraints a_i · x <= b_i (shaded)
+// and the optimum x* of one of two problems over it:
+//   mode="projection": minimise ½‖x − t‖², the closest feasible point to a target t. Drag the
+//     target (or use the sliders). The dashed circle is the level set of the objective through
+//     x*, the blue arrow is −∇f(x*) = t − x*, and the orange arrows are λ_i a_i for the active
+//     constraints; stationarity says the orange arrows add up to the blue one.
+//   mode="linear": maximise c · x, a linear program. The angle slider turns c; the dashed line
+//     is the level set c · x = c · x*, the blue arrow is c and the orange arrows λ_i a_i again
+//     add up to it. The multipliers are the dual variables (shadow prices).
+// A table lists every constraint's slack, multiplier and their product (complementary
+// slackness: always 0). Exact solvers in kkt.ts.
+// Usage in .mdx:
+//   <KktExplorer mode="projection" target={[4, 3]} />
+//   <KktExplorer mode="linear" c={[3, 2]} />
+import "../sampling/sampling.css";
+import { type Halfplane, polygonVertices, productionPolygon } from "./kkt";
+
+interface Props {
+	mode?: "projection" | "linear";
+	constraints?: Halfplane[];
+	/** Starting target t (projection mode). */
+	target?: [number, number];
+	/** Objective vector c (linear mode); the slider rotates it and keeps its length. */
+	c?: [number, number];
+	/** Visible region [xmin, xmax, ymin, ymax]. */
+	view?: [number, number, number, number];
+	title?: string;
+	caption?: string;
+}
+
+const {
+	mode = "projection",
+	constraints = productionPolygon,
+	target = [4, 3],
+	c = [3, 2],
+	view = [-1.5, 6, -1.5, 4.5],
+	title,
+	caption,
+} = Astro.props;
+if (polygonVertices(constraints).length < 3)
+	throw new Error("KktExplorer: the constraints must bound a polygon");
+const angle = (Math.atan2(c[1], c[0]) * 180) / Math.PI;
+const data = JSON.stringify({ mode, constraints, target, c, view });
+---
+
+<figure class="smp-fig kkt-fig" data-kkt={data}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-legend">
+		<span><i class="box kkt-k-region"></i>feasible set</span>
+		<span><i class="k-p"></i>{mode === "projection" ? "−∇f(x*) = t − x*" : "c (gradient of c · x)"}</span>
+		<span><i class="kkt-k-lam"></i>λᵢ aᵢ for active constraints</span>
+		<span><i class="k-qd"></i>{mode === "projection" ? "level set of f through x*" : "level line c · x = c · x*"}</span>
+	</div>
+	<svg class="smp-svg kkt-svg" viewBox="0 0 640 400" role="img" aria-label="Feasible polygon, optimum and KKT multipliers"></svg>
+	<div class="smp-controls">
+		{
+			mode === "projection" ? (
+				<>
+					<label class="smp-slider">t₁ = <strong class="v-tx" />
+						<input type="range" class="i-tx" min={view[0]} max={view[1]} step="0.05" value={target[0]} aria-label="Target x" />
+					</label>
+					<label class="smp-slider">t₂ = <strong class="v-ty" />
+						<input type="range" class="i-ty" min={view[2]} max={view[3]} step="0.05" value={target[1]} aria-label="Target y" />
+					</label>
+				</>
+			) : (
+				<label class="smp-slider">angle of c = <strong class="v-ang" />
+					<input type="range" class="i-ang" min="-180" max="180" step="0.5" value={angle.toFixed(1)} aria-label="Angle of the objective vector" />
+				</label>
+			)
+		}
+	</div>
+	<div class="smp-metrics">
+		<div><span>x*</span><strong class="m-x"></strong></div>
+		<div><span>{mode === "projection" ? "f(x*) = ½‖x* − t‖²" : "c · x*"}</span><strong class="m-f"></strong></div>
+		<div><span>{mode === "projection" ? "‖(t − x*) − Σ λᵢ aᵢ‖" : "‖c − Σ λᵢ aᵢ‖"}</span><strong class="m-res"></strong></div>
+	</div>
+	<table class="smp-table kkt-table">
+		<thead><tr><th>constraint</th><th>slack bᵢ − aᵢ · x*</th><th>λᵢ</th><th>λᵢ × slack</th></tr></thead>
+		<tbody></tbody>
+	</table>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { el, fmt } from "../sampling/plot";
+	import { type Halfplane, type KktResult, polygonVertices, solveLinear, solveProjection } from "./kkt";
+
+	interface Cfg {
+		mode: "projection" | "linear";
+		constraints: Halfplane[];
+		target: [number, number];
+		c: [number, number];
+		view: [number, number, number, number];
+	}
+
+	function attach(fig: HTMLElement) {
+		const cfg = JSON.parse(fig.dataset.kkt!) as Cfg;
+		const svg = fig.querySelector<SVGSVGElement>("svg")!;
+		const body = fig.querySelector("tbody")!;
+		const [x0, x1, y0, y1] = cfg.view;
+		const box = { x: 30, y: 12, w: 590, h: 360 };
+		// Equal scale on both axes so angles and lengths are true.
+		const k = Math.min(box.w / (x1 - x0), box.h / (y1 - y0));
+		const ox = box.x + (box.w - k * (x1 - x0)) / 2;
+		const oy = box.y + (box.h + k * (y1 - y0)) / 2;
+		const sx = (v: number) => ox + (v - x0) * k;
+		const sy = (v: number) => oy - (v - y0) * k;
+		const poly = polygonVertices(cfg.constraints);
+		const cLen = Math.hypot(cfg.c[0], cfg.c[1]);
+		let t: [number, number] = [...cfg.target];
+		let ang = Math.atan2(cfg.c[1], cfg.c[0]);
+
+		const clipId = `kkt-clip-${Math.random().toString(36).slice(2, 8)}`;
+		const inView = (p: number[]) => p[0] >= x0 - 1e-9 && p[0] <= x1 + 1e-9 && p[1] >= y0 - 1e-9 && p[1] <= y1 + 1e-9;
+		/** The part of the line u · x = v inside the view, as two end points. */
+		const visible = (u: readonly number[], v: number): [number, number][] => {
+			const pts: [number, number][] = [];
+			if (Math.abs(u[1]) > 1e-9) for (const xv of [x0, x1]) pts.push([xv, (v - u[0] * xv) / u[1]]);
+			if (Math.abs(u[0]) > 1e-9) for (const yv of [y0, y1]) pts.push([(v - u[1] * yv) / u[0], yv]);
+			const inside = pts.filter(inView);
+			// A line through a corner of the view hits two edges at the same point, so keep the
+			// pair that is farthest apart.
+			let best: [number, number][] = [];
+			let far = 1e-9;
+			for (let i = 0; i < inside.length; i++)
+				for (let j = i + 1; j < inside.length; j++) {
+					const d = Math.hypot(inside[i][0] - inside[j][0], inside[i][1] - inside[j][1]);
+					if (d > far) {
+						far = d;
+						best = [inside[i], inside[j]];
+					}
+				}
+			return best;
+		};
+
+		/** Label boxes already placed, in pixels (centre x, centre y, width, height). */
+		type Rect = [number, number, number, number];
+		let placed: Rect[] = [];
+		const textW = (s: string) => s.length * 6.2 + 4;
+		const gap = (a: Rect, b: Rect) =>
+			Math.max(Math.abs(a[0] - b[0]) - (a[2] + b[2]) / 2, Math.abs(a[1] - b[1]) - (a[3] + b[3]) / 2);
+		const label = (g: Element, cx: number, cy: number, text: string, cls: string) => {
+			placed.push([cx, cy, textW(text), 13]);
+			el("text", { x: cx, y: cy + 4, class: cls, "text-anchor": "middle" }, g, text);
+		};
+
+		const arrow = (g: Element, from: number[], vec: number[], cls: string, text?: string) => {
+			const len = Math.hypot(vec[0], vec[1]);
+			if (len * k < 3) return;
+			const a = [sx(from[0]), sy(from[1])];
+			const b = [sx(from[0] + vec[0]), sy(from[1] + vec[1])];
+			const ux = (b[0] - a[0]) / (len * k);
+			const uy = (b[1] - a[1]) / (len * k);
+			el("line", { x1: a[0], y1: a[1], x2: b[0] - ux * 6, y2: b[1] - uy * 6, class: cls }, g);
+			el("path", { d: `M${b[0]},${b[1]} L${b[0] - ux * 10 - uy * 5},${b[1] - uy * 10 + ux * 5} L${b[0] - ux * 10 + uy * 5},${b[1] - uy * 10 - ux * 5}Z`, class: `${cls}-head` }, g);
+			// Label beside the middle of the arrow, on its left-hand side.
+			if (text) label(g, (a[0] + b[0]) / 2 + uy * 14, (a[1] + b[1]) / 2 - ux * 14, text, "smp-text kkt-arrow-lbl");
+		};
+
+		function draw() {
+			svg.replaceChildren();
+			placed = [];
+			const defs = el("defs", {}, svg);
+			const clip = el("clipPath", { id: clipId }, defs);
+			el("rect", { x: sx(x0), y: sy(y1), width: (x1 - x0) * k, height: (y1 - y0) * k }, clip);
+			const g = el("g", {}, svg);
+			for (let v = Math.ceil(x0); v <= x1; v++) {
+				el("line", { x1: sx(v), x2: sx(v), y1: sy(y0), y2: sy(y1), class: v === 0 ? "kkt-axis" : "smp-grid" }, g);
+				el("text", { x: sx(v), y: sy(y0) + 12, class: "smp-tick", "text-anchor": "middle" }, g, String(v));
+			}
+			for (let v = Math.ceil(y0); v <= y1; v++) {
+				el("line", { x1: sx(x0), x2: sx(x1), y1: sy(v), y2: sy(v), class: v === 0 ? "kkt-axis" : "smp-grid" }, g);
+				el("text", { x: sx(x0) - 4, y: sy(v) + 3.5, class: "smp-tick", "text-anchor": "end" }, g, String(v));
+			}
+			el("path", { d: `M${poly.map((p) => `${sx(p[0])},${sy(p[1])}`).join("L")}Z`, class: "kkt-region" }, g);
+			const clipped = el("g", { "clip-path": `url(#${clipId})` }, svg);
+			const front = el("g", {}, svg);
+
+			let r: KktResult;
+			let grad: [number, number];
+			if (cfg.mode === "projection") {
+				r = solveProjection(cfg.constraints, t);
+				grad = [t[0] - r.x[0], t[1] - r.x[1]];
+			} else {
+				grad = [cLen * Math.cos(ang), cLen * Math.sin(ang)];
+				r = solveLinear(cfg.constraints, grad);
+			}
+			// Constraint boundary lines (active ones solid orange).
+			const segs = cfg.constraints.map((h) => visible(h.a, h.b));
+			cfg.constraints.forEach((_, i) => {
+				const s = segs[i];
+				if (s.length < 2) return;
+				el("line", { x1: sx(s[0][0]), y1: sy(s[0][1]), x2: sx(s[1][0]), y2: sy(s[1][1]), class: r.slack[i] === 0 ? "kkt-con active" : "kkt-con" }, clipped);
+			});
+			// Level set through the optimum.
+			if (cfg.mode === "projection") {
+				const rad = Math.hypot(grad[0], grad[1]);
+				if (rad > 1e-6) el("circle", { cx: sx(t[0]), cy: sy(t[1]), r: rad * k, class: "smp-q-dash" }, clipped);
+			} else {
+				const s = visible(grad, r.value);
+				if (s.length === 2) el("line", { x1: sx(s[0][0]), y1: sy(s[0][1]), x2: sx(s[1][0]), y2: sy(s[1][1]), class: "smp-q-dash" }, clipped);
+			}
+			// Arrows: blue = −∇f or c (wide, underneath), orange = λ_i a_i head to tail on top, so
+			// both stay visible when they coincide. In linear mode c is rescaled to 1.5 units.
+			const scale = cfg.mode === "projection" ? 1 : 1.5 / cLen;
+			arrow(front, r.x, [grad[0] * scale, grad[1] * scale], "kkt-grad", cfg.mode === "projection" ? "t − x*" : "c");
+			let acc: [number, number] = [r.x[0], r.x[1]];
+			r.lambda.forEach((l, i) => {
+				if (l <= 1e-9) return;
+				const v = [l * cfg.constraints[i].a[0] * scale, l * cfg.constraints[i].a[1] * scale];
+				arrow(front, acc, v, "kkt-lam");
+				acc = [acc[0] + v[0], acc[1] + v[1]];
+			});
+			el("circle", { cx: sx(r.x[0]), cy: sy(r.x[1]), r: 5, class: "kkt-opt" }, front);
+			placed.push([sx(r.x[0]), sy(r.x[1]), 12, 12]);
+			label(front, sx(r.x[0]) - 16, sy(r.x[1]) + 14, "x*", "smp-text");
+			if (cfg.mode === "projection") {
+				el("circle", { cx: sx(t[0]), cy: sy(t[1]), r: 7, class: "kkt-target" }, front);
+				placed.push([sx(t[0]), sy(t[1]), 16, 16]);
+				label(front, sx(t[0]) + 14, sy(t[1]) - 12, "t", "smp-text");
+			}
+			// Constraint labels: active first, each at the free spot along its line (offset to the
+			// infeasible side) that is farthest from everything already drawn.
+			const order = cfg.constraints.map((_, i) => i).sort((i, j) => Number(r.slack[i] !== 0) - Number(r.slack[j] !== 0));
+			const plot: Rect = [sx((x0 + x1) / 2), sy((y0 + y1) / 2), (x1 - x0) * k, (y1 - y0) * k];
+			for (const i of order) {
+				const s = segs[i];
+				if (s.length < 2) continue;
+				const h = cfg.constraints[i];
+				const n = Math.hypot(h.a[0], h.a[1]);
+				const nx = h.a[0] / n;
+				const ny = -h.a[1] / n;
+				const w = textW(h.label);
+				let best: Rect | undefined;
+				let bestScore = Number.NEGATIVE_INFINITY;
+				for (let q = 0.06; q <= 0.95; q += 0.04) {
+					const px = sx(s[0][0] + q * (s[1][0] - s[0][0]));
+					const py = sy(s[0][1] + q * (s[1][1] - s[0][1]));
+					const cand: Rect = [px + nx * (w / 2 + 4) * Math.abs(nx) + nx * 4, py + ny * 11, w, 13];
+					const fits =
+						cand[0] - w / 2 >= plot[0] - plot[2] / 2 + 2 &&
+						cand[0] + w / 2 <= plot[0] + plot[2] / 2 - 2 &&
+						cand[1] - 11 >= plot[1] - plot[3] / 2 &&
+						cand[1] + 9 <= plot[1] + plot[3] / 2;
+					if (!fits) continue;
+					const score = Math.min(40, ...placed.map((p) => gap(cand, p)));
+					if (score > bestScore + 0.5) {
+						bestScore = score;
+						best = cand;
+					}
+				}
+				if (best) label(front, best[0], best[1], h.label, r.slack[i] === 0 ? "smp-text kkt-lbl active" : "smp-note kkt-lbl");
+			}
+
+			// Readouts.
+			const res = grad;
+			const sum = r.lambda.reduce((s, l, i) => [s[0] + l * cfg.constraints[i].a[0], s[1] + l * cfg.constraints[i].a[1]], [0, 0]);
+			fig.querySelector(".m-x")!.textContent = `(${fmt(r.x[0])}, ${fmt(r.x[1])})`;
+			fig.querySelector(".m-f")!.textContent = fmt(r.value, 3);
+			fig.querySelector(".m-res")!.textContent = fmt(Math.hypot(res[0] - sum[0], res[1] - sum[1]), 3);
+			body.replaceChildren();
+			cfg.constraints.forEach((h, i) => {
+				const tr = document.createElement("tr");
+				if (r.slack[i] === 0) tr.className = "active";
+				for (const s of [h.label, fmt(r.slack[i], 3), fmt(r.lambda[i], 3), fmt(r.lambda[i] * r.slack[i], 3)]) {
+					const td = document.createElement("td");
+					td.textContent = s;
+					tr.append(td);
+				}
+				body.append(tr);
+			});
+			const vtx = fig.querySelector(".v-tx");
+			if (vtx) vtx.textContent = fmt(t[0]);
+			const vty = fig.querySelector(".v-ty");
+			if (vty) vty.textContent = fmt(t[1]);
+			const va = fig.querySelector(".v-ang");
+			if (va) va.textContent = `${((ang * 180) / Math.PI).toFixed(1)}°, c = (${fmt(grad[0])}, ${fmt(grad[1])})`;
+		}
+
+		const tx = fig.querySelector<HTMLInputElement>(".i-tx");
+		const ty = fig.querySelector<HTMLInputElement>(".i-ty");
+		const ia = fig.querySelector<HTMLInputElement>(".i-ang");
+		tx?.addEventListener("input", () => { t = [Number(tx.value), t[1]]; draw(); });
+		ty?.addEventListener("input", () => { t = [t[0], Number(ty.value)]; draw(); });
+		ia?.addEventListener("input", () => { ang = (Number(ia.value) * Math.PI) / 180; draw(); });
+		if (cfg.mode === "projection") {
+			let dragging = false;
+			const move = (e: PointerEvent) => {
+				const p = svg.createSVGPoint();
+				p.x = e.clientX;
+				p.y = e.clientY;
+				const q = p.matrixTransform(svg.getScreenCTM()!.inverse());
+				const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+				t = [clamp(x0 + (q.x - ox) / k, x0, x1), clamp(y0 + (oy - q.y) / k, y0, y1)];
+				t = [Math.round(t[0] * 20) / 20, Math.round(t[1] * 20) / 20];
+				if (tx) tx.value = String(t[0]);
+				if (ty) ty.value = String(t[1]);
+				draw();
+			};
+			svg.addEventListener("pointerdown", (e) => { dragging = true; svg.setPointerCapture(e.pointerId); move(e); });
+			svg.addEventListener("pointermove", (e) => { if (dragging) move(e); });
+			svg.addEventListener("pointerup", () => { dragging = false; });
+			svg.style.cursor = "crosshair";
+		}
+		draw();
+	}
+	document.querySelectorAll<HTMLElement>(".kkt-fig").forEach(attach);
+</script>
+
+<style is:global>
+	.kkt-fig { --kkt-lam: #d9822b; }
+	@media (prefers-color-scheme: dark) { .kkt-fig { --kkt-lam: #f0a860; } }
+	.kkt-fig .kkt-region { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+	.kkt-fig .kkt-axis { stroke: var(--muted); stroke-width: 0.8; }
+	.kkt-fig .kkt-con { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 3; }
+	.kkt-fig .kkt-con.active { stroke: var(--kkt-lam); stroke-width: 1.6; stroke-dasharray: none; }
+	.kkt-fig .kkt-lbl.active { fill: var(--kkt-lam); font-weight: 600; }
+	.kkt-fig .kkt-grad { stroke: var(--smp-p); stroke-width: 5; stroke-opacity: 0.55; }
+	.kkt-fig .kkt-arrow-lbl { fill: var(--smp-p); font-weight: 600; }
+	.kkt-fig .kkt-lbl { paint-order: stroke; stroke: var(--bg); stroke-width: 3px; }
+	.kkt-fig .kkt-grad-head { fill: var(--smp-p); fill-opacity: 0.7; }
+	.kkt-fig .kkt-lam { stroke: var(--kkt-lam); stroke-width: 2.2; }
+	.kkt-fig .kkt-lam-head { fill: var(--kkt-lam); }
+	.kkt-fig .kkt-opt { fill: var(--text); }
+	.kkt-fig .kkt-target { fill: var(--smp-bad); stroke: var(--bg); stroke-width: 2; cursor: grab; }
+	.kkt-fig .kkt-k-region { background: var(--accent-soft); border: 1px solid var(--accent); }
+	.kkt-fig .kkt-k-lam { border-color: var(--kkt-lam); }
+	.kkt-fig .kkt-table tr.active td { color: var(--kkt-lam); font-weight: 600; }
+	.kkt-fig .kkt-table { margin-top: 0.6rem; }
+</style>
