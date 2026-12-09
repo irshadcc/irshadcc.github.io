@@ -1,0 +1,450 @@
+---
+title: "Floating Point and Quantization: From IEEE 754 to NF4"
+description: "How a number is stored in FP32, FP16, BF16 and FP8, why the gap between representable numbers grows with their size, how rounding errors build up in sums and softmaxes, and how 4-bit quantization with block-wise scales and the NormalFloat code book lets QLoRA fine-tune a 65B model on one GPU. Every number is computed by a script, with interactive figures for the bit layout and for block quantization."
+date: 2026-12-09
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import FloatBits from "../../utils/numerics/FloatBits.astro";
+import QuantBlock from "../../utils/numerics/QuantBlock.astro";
+import { BLOCK_SIZES, blockMse, runningSums, SUM_STEP } from "../../utils/numerics/numericsFigures";
+
+## Background
+
+Every weight, activation and gradient in a neural network is stored in a fixed number of bits.
+For years that number was 32. Today most training runs in 16-bit formats, inference often uses
+8 bits, and fine-tuning methods such as QLoRA store weights in 4 bits. Each halving of the bit
+width halves memory and memory traffic, which is usually what limits speed. It also throws away
+information, and the question is always where.
+
+The answer depends on how the bits are spent. A **floating-point** format spends some bits on an
+exponent, so it can store very large and very small numbers, and the rest on a mantissa, which
+sets how finely it can tell neighbouring numbers apart. A **quantized** format stores small
+integers plus a shared scale. Understanding both explains a list of practical rules: why
+mixed-precision training needs loss scaling in FP16 but not in BF16, why sums are accumulated in
+FP32, why softmax subtracts the maximum, and why QLoRA's 4-bit code book is not evenly spaced.
+
+This post covers, in order:
+
+1. **How a float is stored**: sign, exponent and mantissa, special values, and the gap between
+   neighbouring numbers.
+2. **The formats used in deep learning**: FP32, TF32, FP16, BF16 and the two FP8 variants.
+3. **Rounding error**: the standard model, cancellation, and how errors grow in long sums.
+4. **Stable softmax and log-sum-exp**.
+5. **Quantization**: scales and zero points, quantization noise, outliers and block-wise scales.
+6. **NF4 and QLoRA**: why equal-probability levels suit Gaussian weights, and double
+   quantization.
+
+It links to the [FlashAttention post](/blog/flash-attention/) for the online softmax and to the
+[information theory post](/blog/information-theory-for-deep-learning/) for rate–distortion.<Sidenote>Every number in this post was computed by a script: NumPy for FP32 and FP16, `ml_dtypes` 0.7.0 for BF16 and FP8, and the hard-coded NF4 and FP4 tables from the bitsandbytes 0.50.2 package. The interactive figures use their own TypeScript encoder and quantizer, which were checked against those scripts: the encoder agrees with `ml_dtypes` on 1,655 test values, including ties, overflows and subnormals.</Sidenote>
+
+## How a float is stored
+
+### Sign, exponent and mantissa
+
+A binary floating-point number has three fields: one **sign** bit $s$, $e$ **exponent** bits
+holding an integer $E$, and $m$ **mantissa** (or **fraction**) bits $f_1 f_2 \dots f_m$. For
+ordinary values it stands for
+
+$$
+x = (-1)^s \times 1.f_1 f_2 \dots f_m{}_{(2)} \times 2^{E - \text{bias}},
+\qquad \text{bias} = 2^{e - 1} - 1.
+$$
+
+The leading 1 is not stored, because every non-zero binary number starts with one; this
+**hidden bit** buys one bit of precision for free. The bias lets the exponent field be an
+unsigned integer while the actual exponent can be negative. Numbers of this form are called
+**normal**.
+
+Take $0.1$ in FP32 ($e = 8$, $m = 23$, bias $127$). It lies between $2^{-4} = 0.0625$ and
+$2^{-3} = 0.125$, so the exponent is $-4$ and the field holds $-4 + 127 = 123 = 01111011_2$.
+The mantissa must make $1.f \times 2^{-4} = 0.1$, so $1.f = 1.6$. In binary $1.6$ is
+$1.1001\,1001\,1001\dots$ with the pattern repeating forever. Rounding it to 23 bits gives the
+stored value $0.100000001490116\dots$, which is $1.49 \times 10^{-9}$ too large. **Most decimal
+fractions cannot be stored exactly in binary**, for the same reason that $1/3$ cannot be written
+exactly in decimal.
+
+<FloatBits value="0.1" format="FP32" caption="0.1 in FP32: sign 0, exponent 01111011 (123 − 127 = −4) and a mantissa whose 1001 pattern is cut after 23 bits. Pick BF16 to see the same number with 7 mantissa bits (stored as 0.10009765625), or type 1/3, 2049, 65520 or 1e-8 and switch formats. The table repeats the input in every format." />
+
+### Special values
+
+The two extreme values of the exponent field are reserved:
+
+- **Zero**: exponent and mantissa all zeros. The sign bit still counts, so there is a $+0$ and a
+  $-0$; they compare equal.
+- **Subnormal** numbers: exponent field 0 and a non-zero mantissa. They drop the hidden bit and
+  stand for $0.f \times 2^{1 - \text{bias}}$. They fill the gap between zero and the smallest
+  normal number evenly, at the price of fewer significant bits: in FP16, $3 \times 10^{-6}$ is
+  subnormal and is stored as $2.98 \times 10^{-6}$, 0.66% off, while a normal FP16 number is
+  never more than 0.05% off.
+- **Infinity**: exponent all ones, mantissa 0. It is what an overflowing result becomes.
+- **NaN** ("not a number"): exponent all ones, mantissa non-zero. It is the result of
+  $\infty - \infty$, $0 \times \infty$ or $0 / 0$, and it spreads through every later operation.
+
+### The gap between neighbours grows with size
+
+Within one exponent, the $2^m$ mantissa values are evenly spaced. The spacing, called the **unit
+in the last place (ULP)**, is $2^{E - \text{bias} - m}$. It doubles every time the exponent goes
+up by one. Two quantities summarize a format's precision:
+
+- **Machine epsilon** $\varepsilon = 2^{-m}$, the gap between $1$ and the next number up.
+- **Unit roundoff** $u = \varepsilon / 2 = 2^{-(m+1)}$, the largest relative error of rounding a
+  number in range to the nearest representable one.
+
+FP16 has $m = 10$, so its ULP is $2^{-10} \approx 0.00098$ at $1$, exactly $1$ at $1024$ and $2$
+at $2048$. At $2048$ the integers themselves run out: $2048 + 1$ is exactly halfway between the
+neighbours $2048$ and $2050$, and FP16 returns $2048$. The rule for such ties is **round to
+nearest, ties to even**: pick the neighbour whose last mantissa bit is 0. So $2049$ rounds down to
+$2048$ but $2051$ rounds up to $2052$. Rounding ties alternately up and down stops a long sequence
+of operations from drifting in one direction.
+
+The chart shows the relative spacing, ULP divided by the value, on a log scale. It is a sawtooth:
+the relative gap is $2^{-m}$ just above a power of two and halves to $2^{-(m+1)}$ just below the
+next. Fewer mantissa bits lift the whole curve. On the left, each format enters its subnormal
+range and the relative gap grows until the format runs out of numbers.
+
+<LineChart
+	x={() => Array.from({ length: 881 }, (_, i) => -28 + i * 0.05)}
+	series={[
+		{ name: "FP16 (m = 10)", fn: (t) => (t > Math.log2(65504) || t < -24 ? Number.NaN : Math.max(Math.floor(t), -14) - 10 - t) },
+		{ name: "BF16 (m = 7)", fn: (t) => Math.max(Math.floor(t), -126) - 7 - t },
+		{ name: "FP8 E4M3 (m = 3)", fn: (t) => (t > Math.log2(448) || t < -9 ? Number.NaN : Math.max(Math.floor(t), -6) - 3 - t) },
+	]}
+	title="Relative spacing of representable numbers, log₂(ULP / |x|)"
+	xLabel="log₂ |x|"
+	yLabel="log₂(ULP / |x|)"
+	height={300}
+/>
+
+## Formats used in deep learning
+
+Every format trades **range** (exponent bits) against **precision** (mantissa bits):
+
+| Format | sign / exponent / mantissa bits | largest | smallest normal | smallest subnormal | machine ε |
+| --- | --- | ---: | ---: | ---: | ---: |
+| FP32 | 1 / 8 / 23 | 3.40 × 10³⁸ | 1.18 × 10⁻³⁸ | 1.40 × 10⁻⁴⁵ | 1.19 × 10⁻⁷ |
+| TF32 | 1 / 8 / 10 | 3.40 × 10³⁸ | 1.18 × 10⁻³⁸ | 1.15 × 10⁻⁴¹ | 9.77 × 10⁻⁴ |
+| FP16 | 1 / 5 / 10 | 65,504 | 6.10 × 10⁻⁵ | 5.96 × 10⁻⁸ | 9.77 × 10⁻⁴ |
+| BF16 | 1 / 8 / 7 | 3.39 × 10³⁸ | 1.18 × 10⁻³⁸ | 9.18 × 10⁻⁴¹ | 7.81 × 10⁻³ |
+| FP8 E4M3 | 1 / 4 / 3 | 448 | 1.56 × 10⁻² | 1.95 × 10⁻³ | 0.125 |
+| FP8 E5M2 | 1 / 5 / 2 | 57,344 | 6.10 × 10⁻⁵ | 1.53 × 10⁻⁵ | 0.25 |
+
+- **FP16** (IEEE half precision) has a fine mantissa but a narrow range: anything above 65,504
+  overflows to infinity, and anything below about $3 \times 10^{-8}$, half the smallest subnormal,
+  underflows to zero.
+- **BF16** (brain floating point) keeps FP32's 8-bit exponent and cuts the mantissa to 7 bits.
+  It is the top half of an FP32 number, so it has FP32's range with about 2–3 significant decimal
+  digits. Converting FP32 to BF16 just rounds away the low 16 bits.
+- **TF32** is not a storage format but a tensor-core input mode on NVIDIA GPUs since Ampere: FP32
+  inputs are rounded to a 10-bit mantissa before multiplying, and products are accumulated in
+  FP32. (The table and the figure treat it as an IEEE-style 19-bit format.)
+- **FP8** comes in two variants.<Sidenote>P. Micikevicius et al., "FP8 Formats for Deep Learning", arXiv:2209.05433, 2022, which proposes E4M3 for weights and activations and E5M2 for gradients, which need more range. E4M3 here is the variant without infinities, called `float8_e4m3fn` in `ml_dtypes`: it reuses the all-ones exponent for normal numbers, keeps only one NaN pattern per sign, and so reaches 448 instead of 240. A value that rounds past 448 becomes NaN, not infinity; type 500 into the figure above with E4M3 selected.</Sidenote>
+  E4M3 trades range for a third mantissa bit; E5M2 has FP16's exponent and range but only 4
+  values per binade.
+
+Compare $1/3$ in three of them. FP32 stores $0.3333333433$, FP16 stores $0.3332519531$ and BF16
+stores $0.333984375$. The BF16 error, $6.5 \times 10^{-4}$, is 8 times the FP16 error,
+$8.1 \times 10^{-5}$, because BF16 has 3 fewer mantissa bits and $2^3 = 8$. In exchange, BF16 can store
+$10^{-8}$ (as $1.0012 \times 10^{-8}$), which FP16 rounds to zero. That trade is the whole story
+of the next section's loss scaling.
+
+## Rounding error and how it accumulates
+
+### The standard model
+
+IEEE 754 requires the basic operations to be **correctly rounded**: the result of
+$a + b$, $a - b$, $a \times b$, $a / b$ and $\sqrt a$ is the exact result rounded to the nearest
+representable number. That gives the **standard model** of floating-point arithmetic:
+
+$$
+\operatorname{fl}(a \circ b) = (a \circ b)(1 + \delta), \qquad |\delta| \le u,
+$$
+
+for each operation $\circ$, as long as the result neither overflows nor underflows. One operation
+loses at most half an ULP. The trouble starts when many operations are chained, or when one
+operation turns a small relative error into a large one.
+
+### Catastrophic cancellation
+
+Subtraction is exact when the operands are close, but it exposes the rounding errors they already
+carry. Compute $(1 - \cos x)/x^2$, which tends to $\tfrac12$, at $x = 10^{-3}$ in FP32. The cosine is
+$0.9999995$, stored with a relative error near $u = 6 \times 10^{-8}$. Subtracting it from 1
+leaves $5 \times 10^{-7}$, a number of the same size as that error, so most of its digits are
+noise. FP32 returns $0.4768$ instead of $0.5$, a 5% error from a formula with three operations. At
+$x = 10^{-4}$ it returns exactly $0$.
+
+The cure is algebra, not more bits. The identity $1 - \cos x = 2 \sin^2(x/2)$ removes the
+subtraction, and $2\sin^2(x/2)/x^2$ gives $0.5$ in FP32 at both points. Library functions such
+as `log1p(x)` for $\ln(1 + x)$ and `expm1(x)` for $e^x - 1$ exist for exactly this reason.
+
+### Long sums
+
+Now add $0.1$ to a running total 10,000 times. The exact answer is $1000$.
+
+<LineChart
+	x={() => Array.from({ length: runningSums.fp16Naive.length }, (_, i) => i * SUM_STEP)}
+	series={[
+		{ name: "exact, 0.1 n", fn: (n) => 0.1 * n },
+		{ name: "FP16, naive loop", fn: (n) => runningSums.fp16Naive[n / SUM_STEP] },
+		{ name: "FP16, Kahan summation", fn: (n) => runningSums.fp16Kahan[n / SUM_STEP] },
+		{ name: "FP32, naive loop", fn: (n) => runningSums.fp32Naive[n / SUM_STEP] },
+	]}
+	title="Adding 0.1 ten thousand times"
+	xLabel="number of additions n"
+	yLabel="running total"
+	height={300}
+/>
+
+At this scale the Kahan and FP32 curves lie on top of the exact line. The FP16 loop stops growing
+at exactly $256$, after 2,207 additions. Before that it runs ahead of
+the true total ($105.2$ after 1,000 additions): between $64$ and $256$ the ULP is $0.0625$ or $0.125$,
+and all but one of the 1,536 additions there round $0.1$ up to a step of $0.125$. At $256$ the ULP of FP16 is
+$0.25$, so half an ULP is $0.125$. Adding $0.1$, less than half an ULP, rounds straight back to
+$256$, and every later addition is lost. The FP32 loop ends at $999.903$: no stall, but the
+error grows steadily, because every addition rounds a total that keeps getting larger.
+
+For naive summation of $n$ terms the error bound grows like $(n - 1)\,u \sum_i |x_i|$. Two
+standard fixes shrink it:
+
+- **Pairwise summation** adds neighbours, then neighbouring pairs, in a tree. Each term passes
+  through only $\log_2 n$ additions, so the bound grows like $u \log_2 n$. In FP16 it reaches
+  $1000.0$.
+- **Kahan (compensated) summation** keeps a second variable that collects the low-order bits each
+  addition drops and feeds them back into the next addition. Its error bound is about $2u$,
+  independent of $n$ to first order. In FP16 it also ends at $1000.0$.<Sidenote>Both FP16 results are the FP16 number nearest to $999.76$, the exact sum of 10,000 copies of $0.0999755859$, which is what $0.1$ becomes in FP16. The near-$n$-independent error bound for Kahan summation, $(2u + O(nu^2)) \sum_i |x_i|$, is in N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 4.</Sidenote>
+
+In practice, the fix that matters most is the simplest: **accumulate in a wider format**. Tensor
+cores multiply FP16, BF16 or FP8 inputs but usually accumulate the products of a matrix multiply in FP32,
+and reductions such as the sums inside layer normalization and softmax are done in FP32 even when
+their inputs are 16-bit. A dot product of length 4,096 in a transformer is exactly the long sum
+above.
+
+### Loss scaling: keeping small gradients alive in FP16
+
+Mixed-precision training keeps an FP32 **master copy** of the weights and runs the forward and
+backward passes in 16 bits. In FP16 the danger is underflow: many gradient values are tiny. A
+gradient of $10^{-8}$ is below FP16's smallest subnormal, $5.96 \times 10^{-8}$, and becomes
+exactly 0. A gradient of $3 \times 10^{-6}$ survives only as a subnormal, 0.66% off.
+
+**Loss scaling** multiplies the loss by a constant $S$ before the backward pass. By the chain
+rule every gradient is multiplied by $S$ too, which moves the small ones up into FP16's normal
+range; the optimizer divides by $S$ before updating the FP32 weights. With $S = 1024$, the
+$10^{-8}$ gradient is stored as $1.0252 \times 10^{-5}$ and comes back as
+$1.0012 \times 10^{-8}$, and the $3 \times 10^{-6}$ gradient's error falls from 0.66% to
+0.024%.<Sidenote>P. Micikevicius et al., "Mixed Precision Training", ICLR 2018. In *dynamic* loss scaling, used by PyTorch's `GradScaler`, $S$ starts large; when a step produces an infinity or NaN, the step is skipped and $S$ is halved, and after a run of good steps $S$ is doubled again.</Sidenote>
+The scale must not be so large that the biggest gradients overflow past 65,504.
+
+BF16 needs none of this. Its smallest normal number is $1.18 \times 10^{-38}$, the same as
+FP32's, so $10^{-8}$ is stored directly (as $1.0012 \times 10^{-8}$). BF16 gives up precision,
+not range, and gradient descent tolerates imprecise gradients far better than gradients that
+silently become zero. That is why BF16 replaced FP16 as the default for training large models.
+
+## Stable softmax and log-sum-exp
+
+Softmax turns logits $z$ into probabilities $p_i = e^{z_i} / \sum_j e^{z_j}$. In FP16, $e^z$
+overflows as soon as $z > \ln 65504 = 11.09$. With logits $(10, 11, 12)$ the exponentials are
+$22{,}030$, $59{,}870$ and $\infty$, and the naive softmax returns $(0, 0, \text{NaN})$.
+
+Softmax does not change if a constant is subtracted from every logit, because the factor
+$e^{-c}$ cancels between numerator and denominator. Subtracting the maximum, $c = \max_j z_j$,
+makes every exponent at most 0, so nothing can overflow, and the largest term is exactly
+$e^0 = 1$, so the denominator is at least 1 and cannot underflow to zero:
+
+$$
+p_i = \frac{e^{z_i - c}}{\sum_j e^{z_j - c}}.
+$$
+
+On the same logits FP16 now returns $(0.0901, 0.2448, 0.6655)$ against the exact
+$(0.0900, 0.2447, 0.6652)$. The same trick computes the **log-sum-exp**,
+$\log \sum_j e^{z_j} = c + \log \sum_j e^{z_j - c}$, here $12 + \ln(e^{-2} + e^{-1} + 1) = 12.408$.
+It appears in every cross-entropy loss.
+
+FlashAttention cannot see all the logits of a row at once, because it processes keys in tiles. It
+keeps a running maximum and rescales the partial sums whenever the maximum grows, the **online
+softmax**; the [FlashAttention post](/blog/flash-attention/) derives it step by step.
+
+## Quantization
+
+### Uniform quantization: scales and zero points
+
+**Quantization** replaces each real number by a small integer code plus a shared real **scale**.
+The simplest scheme, **symmetric absmax** quantization to $b$ bits, uses the scale
+$s = \max_i |x_i| / q_{\max}$ with $q_{\max} = 2^{b-1} - 1$ (127 for int8, 7 for int4), stores the
+codes $q_i = \operatorname{round}(x_i / s)$, and dequantizes as $\hat x_i = s\, q_i$.
+
+When the data are not centred on zero, an **affine** scheme adds an integer **zero point** $z$, so
+that the codes $0, \dots, 2^b - 1$ cover the actual range $[\ell, h]$:
+
+$$
+s = \frac{h - \ell}{2^b - 1}, \qquad z = \operatorname{round}(-\ell / s), \qquad
+q = \operatorname{clip}(\operatorname{round}(x / s) + z,\ 0,\ 2^b - 1), \qquad \hat x = s (q - z).
+$$
+
+For activations in $[-1, 3]$ and 8 bits, $s = 4/255 = 0.01569$ and $z = \operatorname{round}(63.75) = 64$.
+The values $-1, 0, 0.5, 3$ get codes $0, 64, 96, 255$ and come back as
+$-1.0039, 0, 0.5020, 2.9961$. Rounding the zero point to an integer guarantees that $0$ is
+represented exactly, which matters for zero padding and ReLU outputs.
+
+### Quantization error behaves like noise
+
+Rounding to a grid with step $\Delta$ makes an error that is spread almost uniformly over
+$[-\Delta/2, \Delta/2]$ when the data vary over many steps. A uniform variable on that interval has
+variance $\Delta^2/12$, which is the standard estimate of the mean squared quantization error.
+Check it: quantize 1.28 million $\mathcal{N}(0, 1)$ weights to int8 with one absmax scale per block
+of 64. The block maxima average $2.60$, so the steps average $2.60/127 = 0.0205$, and $\Delta^2/12$
+averaged over the blocks predicts $3.58 \times 10^{-5}$. The measured mean squared error is
+$3.53 \times 10^{-5}$.
+
+The formula also says what to fight: the error is set by the step, and the step is set by the
+**largest** value in the group.
+
+### Outliers and block-wise scales
+
+One large value ruins absmax quantization for everything that shares its scale. Quantize eight
+weights,
+
+$$
+(0.12,\ -0.40,\ 0.05,\ 0.31,\ -0.08,\ 0.22,\ -0.15,\ 2.50),
+$$
+
+to int4. The outlier $2.50$ sets the scale to $2.50/7 = 0.357$, so the codes are
+$(0, -1, 0, 1, 0, 1, 0, 7)$: four of the seven ordinary weights become exactly 0, and their mean
+squared error is $0.0098$. Without the outlier the scale is $0.40/7 = 0.057$, the codes are
+$(2, -7, 1, 5, -1, 4, -3)$, and the error is $0.00025$, 40 times smaller.
+
+The standard defence is to use **many scales**: one per output channel (**per-channel**), or one
+per **block** of consecutive weights (**block-wise**). An outlier then only coarsens the grid of
+its own block. Storing more scales costs memory, which is the trade-off the next section
+quantifies.
+
+<QuantBlock codebook="int4" blockSize={64} outlier={8} caption="64 weights drawn from N(0, 1), quantized to 4 bits (the block option uses 16 weights per block instead of QLoRA's 64, so the blocks can be seen). Start: int4 with one scale and weight #37 replaced by an outlier of 8; the other 63 weights fall onto just 5 levels (code entropy 1.94 bits) and their MSE is 0.106. Switch to one scale per block of 16: only the outlier's block is coarse and the MSE falls to 0.031. Then switch the code book to NF4 (0.016), and turn the outlier off." />
+
+With the outlier switched off, the same 64 weights show the effect of the scale alone: one scale
+gives a mean squared error of $0.0106$ for int4, and four block scales give $0.0076$.
+
+## NF4 and QLoRA
+
+### Spend the levels where the weights are
+
+Trained weights are roughly Gaussian: most are near zero and few are in the tails. An evenly
+spaced grid such as int4 spends as many levels on the rare tails as on the crowded centre. Quantize
+1.28 million standard normal weights to int4 with blocks of 64: the central code is used 14.7% of
+the time and each outermost code 1.2%. The histogram under the figure above shows the same
+imbalance.
+
+QLoRA's **4-bit NormalFloat (NF4)** instead places the 16 levels at quantiles of the standard
+normal distribution, so that each level covers roughly the same share of the weights.<Sidenote>T. Dettmers, A. Pagnoni, A. Holtzman and L. Zettlemoyer, "QLoRA: Efficient Finetuning of Quantized LLMs", NeurIPS 2023, Section 3, Eq. 4, which writes each level as the average of two neighbouring quantiles, $q_i = \tfrac12\big(Q_X(\tfrac{i}{2^k+1}) + Q_X(\tfrac{i+1}{2^k+1})\big)$, with $Q_X$ the quantile function of $\mathcal{N}(0, 1)$.</Sidenote>
+To make $0$ exactly representable, the construction is asymmetric: 7 negative levels, zero and 8
+positive levels, all divided by the largest so that they lie in $[-1, 1]$. The released code,
+`create_normal_map` in bitsandbytes, takes the standard normal quantiles at 9 evenly spaced
+probabilities from $0.9677083$ down to $0.5$ for the positive side (dropping the $0.5$, which is
+zero) and at 8 for the negative side, so the outermost level sits at $1.848$ standard deviations
+before normalizing.<Sidenote>The table below is the one hard-coded in bitsandbytes 0.50.2 (`get_4bit_type("nf4")`); regenerating it with `create_normal_map()` and SciPy agrees to $1.1 \times 10^{-7}$. The code describes the offset $0.9677083$ as chosen empirically; it happens to equal the average of $1 - \tfrac{1}{30}$ and $1 - \tfrac{1}{32}$, the probabilities at which a 15- and a 16-level grid would put their outermost quantile.</Sidenote>
+
+| Code | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NF4 level | −1.0000 | −0.6962 | −0.5251 | −0.3949 | −0.2844 | −0.1848 | −0.0911 | 0.0000 |
+| **Code** | **8** | **9** | **10** | **11** | **12** | **13** | **14** | **15** |
+| NF4 level | 0.0796 | 0.1609 | 0.2461 | 0.3379 | 0.4407 | 0.5626 | 0.7230 | 1.0000 |
+
+The levels are 0.08–0.09 apart near zero and 0.28–0.30 apart at the edges, the shape of the normal
+density turned into a grid.
+
+### How much it helps
+
+Quantize the same 1.28 million standard normal weights with one absmax scale per block of 64, as
+QLoRA does, with three 4-bit code books:
+
+| Code book | Mean squared error | Signal-to-noise ratio | Entropy of the codes |
+| --- | ---: | ---: | ---: |
+| int4 (evenly spaced, 15 levels) | 0.01161 | 19.35 dB | 3.50 bits |
+| FP4 (E2M1, bitsandbytes) | 0.01489 | 18.27 dB | 3.71 bits |
+| NF4 | 0.00846 | 20.73 dB | 3.88 bits |
+
+NF4's error is 27% below int4's and 43% below FP4's. The last column explains why. The **entropy
+of the codes** measures how much information the 4 bits actually carry: 4 bits if all 16 codes
+were used equally often, less if some are wasted on rare values. NF4's equal-probability design
+gets closest to 4. Its codes are not perfectly balanced, because each block is scaled by its own
+maximum, which varies from block to block and averages $2.6$ standard deviations rather than the
+$1.85$ the levels were built for.
+
+The advantage holds at every block size, and all three code books lose accuracy as blocks grow,
+because a larger block is more likely to contain a large maximum ($2^{20}$ weights per point):
+
+<LineChart
+	x={() => BLOCK_SIZES.map((b) => Math.log2(b))}
+	series={[
+		{ name: "int4", fn: (t) => blockMse.int4[BLOCK_SIZES.indexOf(2 ** t)] },
+		{ name: "FP4", fn: (t) => blockMse.fp4[BLOCK_SIZES.indexOf(2 ** t)] },
+		{ name: "NF4", fn: (t) => blockMse.nf4[BLOCK_SIZES.indexOf(2 ** t)] },
+	]}
+	title="Quantization error of N(0, 1) weights against block size"
+	xLabel="log₂ block size (4 = 16 weights, 6 = 64, 16 = 65,536)"
+	yLabel="mean squared error"
+	height={280}
+/>
+
+From the information-theory side, the right frame is **rate–distortion**: the fewest bits per
+weight for a given error, discussed in the [information theory
+post](/blog/information-theory-for-deep-learning/). Equal-probability levels maximize the
+entropy of the codes, which is the most information a fixed-length 4-bit code can carry. They do
+not exactly minimize the mean squared error: the quantizer that does, the **Lloyd–Max
+quantizer**, places each level at the mean of the values it receives, and its levels are not
+equal-probability. Follow-up work makes this point about NF4 directly; in practice NF4 is close
+enough, simple, and the same table works for every layer.<Sidenote>D. Yoshida, "NF4 Isn't Information Theoretically Optimal (and that's Good)", arXiv:2306.06965, 2023, cited in the bitsandbytes source next to its alternative "AF4" code book. On the Lloyd–Max conditions (each level at the centroid of its cell, each boundary halfway between levels), see A. Gersho and R. M. Gray, *Vector Quantization and Signal Compression*, Springer, 1992.</Sidenote>
+
+### Double quantization and the memory bill
+
+Block-wise scales are not free. QLoRA uses blocks of 64 weights with an FP32 scale each, which
+adds $32/64 = 0.5$ bits per weight on top of the 4-bit codes, an eighth of the total.
+**Double quantization** quantizes the scales themselves: they are collected in groups of 256,
+their mean is subtracted, and they are stored as FP8 with one FP32 scale per group. The overhead
+becomes
+
+$$
+\frac{8}{64} + \frac{32}{64 \cdot 256} = 0.127 \text{ bits per weight},
+$$
+
+a saving of $0.373$ bits per weight, about 3 GB for a 65-billion-parameter model
+($0.373 \times 65 \times 10^9 / 8 = 3.03 \times 10^9$ bytes).<Sidenote>QLoRA, Section 3 ("Double Quantization"), and Section 1 for the 3 GB figure. The block size of 64 for the weights and of 256 for the second-level scales are also from Section 3.</Sidenote>
+The weights of that model take 130 GB in FP16 and 33.5 GB in NF4 with double quantization.
+
+The rest of QLoRA follows from that budget. The frozen base weights are stored in NF4 and
+dequantized to BF16 block by block just before each matrix multiply (Eq. 5 and the `doubleDequant`
+of Eq. 6 in the paper). Gradients flow through them to small low-rank **LoRA** adapters, which are
+the only trained parameters and are kept in BF16. **Paged optimizers** use NVIDIA unified memory
+to move optimizer state to CPU memory when the GPU runs out and back when the update needs it,
+absorbing the memory spikes of long sequences. Together these let a 65B model be fine-tuned on a
+single 48 GB GPU.
+
+## Summary
+
+- A float is **sign × 1.mantissa × 2^exponent**. Exponent bits buy range, mantissa bits buy
+  precision, and the gap between neighbours (the ULP) doubles with every power of two.
+- **FP16** has precision but little range; **BF16** has FP32's range with 7 mantissa bits, which
+  is why it needs no loss scaling; **FP8** splits into E4M3 for values and E5M2 for gradients.
+- Rounding errors are small per operation but **accumulate** in long sums and **explode** in
+  subtractions of close numbers: accumulate in FP32, sum pairwise or compensated, and rewrite
+  formulas to avoid cancellation; subtract the maximum before exponentiating.
+- Quantization error is roughly $\Delta^2/12$, and the step is set by the largest value sharing a
+  scale, so **block-wise scales** contain the damage of outliers.
+- **NF4** puts 4-bit levels at normal quantiles so each code is used about equally often, giving
+  27% less error than int4 on Gaussian weights; **double quantization** cuts the cost of the
+  block scales from 0.5 to 0.127 bits per weight.
+
+## References
+
+- IEEE, *IEEE Standard for Floating-Point Arithmetic* (IEEE 754-2019).
+- N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002.
+- D. Goldberg, "What Every Computer Scientist Should Know About Floating-Point Arithmetic",
+  *ACM Computing Surveys* 23(1), 1991.
+- P. Micikevicius et al., "Mixed Precision Training", ICLR 2018.
+- P. Micikevicius et al., "FP8 Formats for Deep Learning", arXiv:2209.05433, 2022.
+- T. Dettmers, A. Pagnoni, A. Holtzman and L. Zettlemoyer, "QLoRA: Efficient Finetuning of
+  Quantized LLMs", NeurIPS 2023. [arXiv:2305.14314](https://arxiv.org/abs/2305.14314).
+- bitsandbytes 0.50.2, `bitsandbytes/functional.py` (`create_normal_map`, `get_4bit_type`).
+- D. Yoshida, "NF4 Isn't Information Theoretically Optimal (and that's Good)", arXiv:2306.06965,
+  2023.
+- A. Gersho and R. M. Gray, *Vector Quantization and Signal Compression*, Springer, 1992.

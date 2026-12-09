@@ -1,0 +1,514 @@
+---
+title: "Spectral Graph Theory and Graph Neural Networks: From the Laplacian to GCN and 1-WL"
+description: "How a graph becomes a matrix, why the Laplacian's eigenvectors behave like frequencies, how spectral filters became ChebNet and then GCN, why deep GCNs oversmooth, how GraphSAGE, DiffPool and SEAL build on message passing, and why no message-passing network can beat the Weisfeiler–Leman test. Every idea is worked on one eight-node graph with computed numbers and interactive figures."
+date: 2026-12-09
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import GraphSpectrum from "../../utils/graphs/GraphSpectrum.astro";
+import { degrees, exampleGraph, path4, sixCycle, star4, twoTriangles } from "../../utils/graphs/graphSpectrum";
+import { gnnFamilyEdges, gnnFamilyNodes } from "../../utils/graphs/graphFigures";
+
+## Background
+
+A convolutional network works because an image is a grid: every pixel has the same neighbours
+in the same places, so one small filter can slide over all of it. Molecules, social networks,
+citation graphs, road maps and meshes have no grid. A node may have one neighbour or a thousand,
+and there is no "left" or "up". The question behind the graph neural networks (GNNs) in this post
+is how to define a convolution when the domain is an arbitrary graph.
+
+The answer came from **spectral graph theory**, the study of a graph through the eigenvalues
+and eigenvectors of matrices built from it. One matrix, the graph Laplacian, has eigenvectors
+that behave like Fourier modes: the first is constant, the next vary slowly over the graph, the
+last flip sign across almost every edge. Filtering in that basis is a convolution on the graph.
+Making that filter cheap led, in two steps, to the graph convolutional network (GCN), and the
+GCN's message-passing view led to the networks that followed. The same view also explains the
+two known limits of these networks: they **oversmooth** when made deep, and they cannot tell
+apart graphs that the **Weisfeiler–Leman test** cannot.
+
+The post follows that path on one eight-node graph:
+
+1. **Graphs as matrices**: adjacency, degree and the Laplacian.
+2. **The Laplacian's spectrum**: smoothness, graph frequencies and the Fiedler vector.
+3. **The graph Fourier transform and spectral filters.**
+4. **ChebNet**: polynomial filters that need no eigenvectors.
+5. **GCN**, message passing, and oversmoothing.
+6. **GraphSAGE, DiffPool and SEAL**: sampling, pooling and link prediction.
+7. **Expressive power**: the 1-Weisfeiler–Leman test and GIN.
+
+It assumes the eigendecomposition from the [matrix decompositions post](/blog/matrix-decompositions/).
+The classical Fourier transform and the convolution theorem that this post generalizes are in the
+[Fourier analysis post](/blog/fourier-analysis-and-sampling/).<Sidenote>Every number in this post
+was computed with NumPy (`numpy.linalg.eigh` for the spectra) and checked again against the
+TypeScript behind the interactive figures, which uses its own Jacobi eigen-solver. The two agree
+to about $10^{-15}$.</Sidenote>
+
+## Graphs as matrices
+
+### Adjacency and degree
+
+A **graph** $G = (V, E)$ is a set of $n$ nodes and a set of edges between pairs of them. In this
+post edges are undirected and unweighted. The **adjacency matrix** $A$ is the $n \times n$
+matrix with $A_{ij} = 1$ if nodes $i$ and $j$ are joined and $0$ otherwise; it is symmetric. The
+**degree** $d_i = \sum_j A_{ij}$ counts the neighbours of node $i$, and $D$ is the diagonal matrix
+of degrees.
+
+The running example has eight nodes. Nodes 0–3 form a 4-cycle (0–1–3–2–0). Node 3 is joined by a
+single **bridge** edge to node 4, which sits in a triangle with nodes 5 and 6 and also holds a
+pendant node 7. There are nine edges. The figure prints each node's degree.
+
+<GraphSpectrum mode="signal" signal={degrees(exampleGraph)} caption="The running example: a 4-cycle (left) and a triangle with a pendant node (right), joined by the bridge 3–4. Each node shows its degree: d = (2, 2, 2, 3, 4, 2, 2, 1)." />
+
+A function that assigns a number to every node, $x \in \mathbb{R}^n$, is a **graph signal**. Node
+features in a GNN are graph signals, one per feature channel. The question this post keeps asking
+is how a signal varies across the edges.
+
+### The graph Laplacian
+
+The **graph Laplacian** is $L = D - A$. For the example,
+
+$$
+L =
+\begin{bmatrix}
+ 2 & -1 & -1 &  0 &  0 &  0 &  0 &  0 \\
+-1 &  2 &  0 & -1 &  0 &  0 &  0 &  0 \\
+-1 &  0 &  2 & -1 &  0 &  0 &  0 &  0 \\
+ 0 & -1 & -1 &  3 & -1 &  0 &  0 &  0 \\
+ 0 &  0 &  0 & -1 &  4 & -1 & -1 & -1 \\
+ 0 &  0 &  0 &  0 & -1 &  2 & -1 &  0 \\
+ 0 &  0 &  0 &  0 & -1 & -1 &  2 &  0 \\
+ 0 &  0 &  0 &  0 & -1 &  0 &  0 &  1
+\end{bmatrix}.
+$$
+
+Applied to a signal, $(Lx)_i = d_i x_i - \sum_{j \sim i} x_j = \sum_{j \sim i} (x_i - x_j)$: the
+sum of the differences between a node and its neighbours. That is the graph version of the
+(negative) second derivative, which is where the name comes from. Every row sums to zero, so
+$L \mathbf{1} = 0$: a constant signal has no differences.
+
+Two **normalized Laplacians** rescale by degree so that high-degree nodes do not dominate:
+
+$$
+L_{\text{sym}} = I - D^{-1/2} A D^{-1/2}, \qquad L_{\text{rw}} = I - D^{-1} A.
+$$
+
+They have the same eigenvalues, which always lie in $[0, 2]$. For the example these are
+$0, 0.155, 0.756, 1, 1, 1.5, 1.639, 1.950$. ChebNet and GCN, below, are built on $L_{\text{sym}}$;
+the worked examples use $L$ because its numbers are easier to read.
+
+## The Laplacian's spectrum
+
+### Smoothness as a quadratic form
+
+Multiply $Lx$ by $x^\top$ and group the terms by edge:
+
+$$
+x^\top L x = \sum_{(i, j) \in E} (x_i - x_j)^2.
+$$
+
+This **Dirichlet energy** is small when neighbours carry similar values and large when values
+jump across edges. Two signals on the example make the point. The signal that is $+1$ on the
+cycle (nodes 0–3) and $-1$ on the rest differs across only the bridge, so its energy is
+$(1 - (-1))^2 = 4$. The signal $(1, -1, -1, 1, -1, 1, 1, 1)$ flips sign across eight of the nine
+edges and has energy $8 \times 4 = 32$. Since the energy is a sum of squares, $L$ is positive
+semidefinite: $x^\top L x \ge 0$ for every $x$.
+
+### Eigenvectors are graph frequencies
+
+$L$ is symmetric, so it has an orthonormal basis of eigenvectors $u_0, \dots, u_{n-1}$ with real
+eigenvalues $0 = \lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$. For a unit eigenvector the
+energy is its eigenvalue, $u_k^\top L u_k = \lambda_k$, and the Courant–Fischer theorem says more:
+$u_k$ is the *smoothest* unit signal that is orthogonal to $u_0, \dots, u_{k-1}$. The eigenvectors
+are ordered from smooth to rough, exactly like Fourier modes ordered by frequency.<Sidenote>On a
+cycle graph with $n$ nodes this is literally true: the Laplacian's eigenvectors are the discrete
+sines and cosines, with eigenvalues $2 - 2\cos(2\pi k / n)$, so the graph Fourier transform below
+reduces to the ordinary discrete Fourier transform.</Sidenote>
+
+The example's eigenvalues are
+
+$$
+\lambda = (0,\ 0.319,\ 1,\ 2,\ 2.358,\ 3,\ 4,\ 5.323).
+$$
+
+<GraphSpectrum mode="eigen" k={1} caption="The eigenvectors of L on the example graph. Click through λ₀ to λ₇: λ₀ is constant, λ₁ splits the graph at the bridge, and the last ones alternate across almost every edge (thick lines). uᵀLu always equals the eigenvalue. λ₂, λ₃ and λ₅ live on only a few nodes and are zero elsewhere, so they change sign across few edges or none." />
+
+Read the figure from left to right:
+
+- $u_0 = (0.354, \dots, 0.354)$ is constant, with $\lambda_0 = 0$. The number of zero eigenvalues
+  equals the number of connected components, so a connected graph has exactly one.
+- $u_1 = (0.446, 0.375, 0.375, 0.184, -0.255, -0.375, -0.375, -0.375)$ changes sign across one
+  edge, the bridge.
+- The number of edges whose ends have strictly opposite signs is $0, 1, 0, 0, 5, 1, 7, 8$ for
+  $k = 0, \dots, 7$. Apart from three exceptions it climbs with $k$, and the last two eigenvectors
+  flip sign across almost every edge. The trend is a tendency, not a law: only an upper bound on
+  the number of sign regions is guaranteed.
+- The three exceptions are **localized** eigenvectors that are exactly zero on most nodes.
+  $u_3$ ($\lambda = 2$) is $(+0.707, -0.707)$ on nodes 1 and 2 and $u_5$ ($\lambda = 3$) is the same
+  pattern on nodes 5 and 6: swapping either pair leaves the graph unchanged, and these are the
+  antisymmetric modes of the swaps. $u_2$ ($\lambda = 1$) is $(0.408, 0.408, -0.816)$ on nodes 5, 6
+  and 7 and zero at their hub, node 4, so none of its edges joins a positive and a negative node,
+  although it is far from constant.
+
+### The Fiedler vector and spectral clustering
+
+The second eigenvalue $\lambda_1$ is the **algebraic connectivity**, and $u_1$ is the **Fiedler
+vector**. If a graph has a bottleneck, a signal can be $+$ on one side and $-$ on the other while
+paying energy only on the few edges across the cut, so $\lambda_1$ is small. Here
+$\lambda_1 = 0.319$, much smaller than the next eigenvalue, $1$, because a single bridge holds the
+graph together.<Sidenote>Cheeger's inequality makes this precise for the normalized Laplacian:
+$\lambda_1/2 \le h(G) \le \sqrt{2\lambda_1}$, where $h(G)$ is the graph's conductance (the
+smallest ratio of edges cut to edge-volume of the smaller side). See F. Chung, *Spectral Graph
+Theory*, AMS, 1997.</Sidenote>
+
+**Spectral clustering** uses this. Split the nodes by the sign of $u_1$: the positive entries are
+nodes $\{0, 1, 2, 3\}$ and the negative entries $\{4, 5, 6, 7\}$, the two communities, cut at the
+bridge. With more clusters, one embeds each node as its row of $(u_1, \dots, u_k)$ and runs
+$k$-means on those points. Like [PCA](/blog/principal-component-analysis/), spectral clustering
+keeps the extreme eigenvectors of a matrix; here they are the *smallest*, because the smoothest
+signals vary least inside clusters.
+
+## The graph Fourier transform and spectral filters
+
+### The transform
+
+Collect the eigenvectors as the columns of $U$. Because $U$ is orthonormal, any signal can be
+written in the eigenvector basis:
+
+$$
+\hat{x} = U^\top x, \qquad x = U \hat{x} = \sum_k \hat{x}_k u_k.
+$$
+
+$\hat x_k$ is the **graph Fourier coefficient** of $x$ at frequency $\lambda_k$. The energy
+splits over frequencies, $x^\top L x = \sum_k \lambda_k \hat{x}_k^2$.
+
+Take a noisy two-community signal, $s = (1.2, 0.8, 1.3, 0.9, -0.7, -1.3, -0.8, -1.2)$: roughly $+1$
+on the cycle and $-1$ on the rest. Its coefficients are
+
+$$
+\hat{s} = (0.071,\ 2.903,\ 0.122,\ -0.354,\ -0.303,\ -0.354,\ 0.173,\ 0.142).
+$$
+
+Almost all of the signal is in $u_1$, the community pattern. The rest, spread thinly over the
+high frequencies, is the noise. The energy checks out: $\sum_k \lambda_k \hat s_k^2 = 3.77 = s^\top L s$.
+
+### Filtering
+
+A **spectral filter** rescales each frequency by a response $g(\lambda)$:
+
+$$
+y = U\, g(\Lambda)\, U^\top x, \qquad \hat{y}_k = g(\lambda_k)\, \hat{x}_k.
+$$
+
+This is the graph version of the convolution theorem: convolution in the node domain is
+multiplication in the frequency domain. A **low-pass** filter keeps small $\lambda$ and damps
+large ones. The heat filter $g(\lambda) = e^{-\tau\lambda}$ is one, and $\tau$ sets its strength.
+
+<GraphSpectrum mode="filter" tau={1} caption="The heat filter on the noisy signal s. The bars are the graph Fourier coefficients before (grey) and after (blue) filtering; the dashed line is the response e^(−τλ). At τ = 1 the community coefficient keeps 73% and the noise coefficients almost vanish. The mean, carried by λ₀ = 0, is never changed." />
+
+At $\tau = 1$ the filtered signal is
+
+$$
+y = (0.948,\ 0.784,\ 0.852,\ 0.434,\ -0.508,\ -0.764,\ -0.739,\ -0.807).
+$$
+
+Its energy falls from $3.770$ to $1.429$, and the jagged values inside each community become
+nearly level. The mean stays $0.025$, because $g(0) = 1$ leaves the constant component alone. Push
+$\tau$ to $2$ and the energy drops to $0.751$; push it further and every node tends to the mean.
+
+### Why this does not scale
+
+Spectral filtering needs $U$. Computing it is an $O(n^3)$ eigendecomposition, storing it is
+$O(n^2)$, and every filtering step is a dense $O(n^2)$ product. A graph with a million nodes is
+out of reach. Worse, a filter defined by its values $g(\lambda_k)$ on one graph's eigenvalues does
+not transfer to another graph, whose eigenvectors are different. The next two networks fix both
+problems.
+
+## ChebNet: polynomial filters
+
+### Polynomials of the Laplacian are local
+
+Defferrard, Bresson and Vandergheynst replaced the free response $g(\lambda_k)$ by a polynomial of
+degree $K$. A polynomial in $\Lambda$ is the same polynomial in $L$:
+
+$$
+U \Big( \sum_{k=0}^{K} \theta_k \Lambda^k \Big) U^\top = \sum_{k=0}^{K} \theta_k L^k,
+$$
+
+so the filter can be applied without ever computing $U$. It is also **localized**. $(L^k)_{ij}$ is
+zero unless $j$ can be reached from $i$ in at most $k$ steps, so a degree-$K$ filter only mixes
+nodes within $K$ hops. Check it on row 0 of the example. Node 0's neighbours are 1 and 2, node 3
+is two hops away and node 4 three:
+
+| Power | Non-zero entries of row 0 | Row 0 |
+| --- | --- | --- |
+| $L$ | nodes 0, 1, 2 | $(2, -1, -1, 0, 0, 0, 0, 0)$ |
+| $L^2$ | nodes 0–3 | $(6, -4, -4, 2, 0, 0, 0, 0)$ |
+| $L^3$ | nodes 0–4 | $(20, -16, -16, 14, -2, 0, 0, 0)$ |
+
+### The Chebyshev basis
+
+Plain powers $L^k$ are numerically poor: their entries grow fast and the coefficients become
+ill-conditioned. ChebNet instead uses **Chebyshev polynomials** $T_k$, defined by $T_0(t) = 1$,
+$T_1(t) = t$ and $T_k(t) = 2t\,T_{k-1}(t) - T_{k-2}(t)$. They stay between $-1$ and $1$ on
+$[-1, 1]$, so the Laplacian is first rescaled to $\tilde{L} = 2L/\lambda_{\max} - I$, whose
+eigenvalues lie in $[-1, 1]$. The filter is
+
+$$
+g_\theta(L)\, x = \sum_{k=0}^{K} \theta_k\, T_k(\tilde{L})\, x,
+$$
+
+with learned $\theta_k$. The recurrence computes $T_k(\tilde L) x$ from the previous two vectors
+with one sparse product each, so a whole filter costs $K$ sparse products: $O(K|E|)$ time and no
+eigenvectors.<Sidenote>M. Defferrard, X. Bresson and P. Vandergheynst, "Convolutional Neural
+Networks on Graphs with Fast Localized Spectral Filtering", NeurIPS 2016. The paper builds the
+filters on the normalized Laplacian and also proposes a graph coarsening scheme for pooling.</Sidenote>
+
+How expressive is a low degree? Fit the heat filter $e^{-\lambda}$ from the last section on
+$[0, \lambda_{\max}] = [0, 5.323]$ by Chebyshev interpolation. The largest error over the interval
+is $0.449$ for $K = 1$, $0.152$ for $K = 2$, $0.042$ for $K = 3$ and $0.002$ for $K = 5$.
+
+<LineChart
+	x={() => Array.from({ length: 107 }, (_, i) => (i * 5.323404276086477) / 106)}
+	series={[
+		{ name: "target e^(−λ)", fn: (l) => Math.exp(-l) },
+		{ name: "K = 1", fn: (l) => { const t = (2 * l) / 5.323404276086477 - 1; return 0.234612 - 0.316755 * t; } },
+		{ name: "K = 2", fn: (l) => { const t = (2 * l) / 5.323404276086477 - 1; return 0.258949 - 0.400154 * t + 0.18912 * (2 * t * t - 1); } },
+		{ name: "K = 3", fn: (l) => { const t = (2 * l) / 5.323404276086477 - 1; return 0.26029 - 0.406636 * t + 0.213537 * (2 * t * t - 1) - 0.077426 * (4 * t * t * t - 3 * t); } },
+	]}
+	title="Chebyshev approximations of the heat filter on [0, λmax]"
+	xLabel="eigenvalue λ"
+	yLabel="filter response g(λ)"
+	height={280}
+/>
+
+Applied to the noisy signal $s$, the $K = 2$ filter already lands within $0.028$ of the exact
+filtered values and $K = 5$ within $0.0024$. In a ChebNet the $\theta_k$ are learned rather than
+fitted to a fixed target, but the experiment shows how much a few local hops can express.
+
+## GCN and message passing
+
+### The first-order simplification
+
+Kipf and Welling simplified ChebNet as far as it goes. Take $K = 1$ on $L_{\text{sym}}$,
+approximate $\lambda_{\max} \approx 2$, and tie the two coefficients, $\theta = \theta_0 = -\theta_1$.
+Then $\tilde L = L_{\text{sym}} - I = -D^{-1/2} A D^{-1/2}$ and the filter collapses to
+
+$$
+g_\theta\, x \approx \theta \left(I + D^{-1/2} A D^{-1/2}\right) x.
+$$
+
+The matrix $I + D^{-1/2} A D^{-1/2}$ has eigenvalues in $[0, 2]$; on the example they run from
+$0.05$ to $2$. Stacking many layers multiplies by it repeatedly, and an eigenvalue of 2 doubles a
+component at every layer. The **renormalization trick** adds self-loops first,
+$\hat{A} = A + I$ with degrees $\hat{d}_i = d_i + 1$, and uses
+
+$$
+P = \hat{D}^{-1/2} \hat{A}\, \hat{D}^{-1/2}.
+$$
+
+On the example the eigenvalues of $P$ are $-0.359$ to $1$, all inside $(-1, 1]$. A **GCN layer**
+maps node features $H$ (one row per node) to
+
+$$
+H' = \sigma\left(P H W\right),
+$$
+
+with a learned weight matrix $W$ and a nonlinearity $\sigma$.<Sidenote>T. N. Kipf and M. Welling,
+"Semi-Supervised Classification with Graph Convolutional Networks", ICLR 2017.</Sidenote>
+
+### Message passing
+
+Written per node, a GCN layer is
+
+$$
+h_i' = \sigma\Big( \sum_{j \in N(i) \cup \{i\}} \frac{1}{\sqrt{\hat d_i \hat d_j}}\, W h_j \Big).
+$$
+
+Each node collects a "message" $W h_j$ from itself and each neighbour, weights it by degree, sums
+and applies the nonlinearity. This **message-passing** view needs no spectrum at all. It is how
+every GNN after GCN is described: a choice of message, a permutation-invariant aggregation (sum,
+mean, max) and an update. One layer sees one hop; depth, not the polynomial degree, grows the
+receptive field.
+
+<BoxDiagram nodes={gnnFamilyNodes} edges={gnnFamilyEdges} selected="gcn" grid={{ cellW: 150, cellH: 50, gapX: 40, gapY: 22 }} title="From spectral filters to message-passing networks" />
+
+### Oversmoothing
+
+$P$ is a low-pass filter: its largest eigenvalue is 1, with eigenvector proportional to
+$\sqrt{\hat d}$, and every other component shrinks at each application by the factor $|\mu|$ of its
+eigenvalue. Applying $P$ $k$ times is applying a $k$-layer linear GCN. As $k$ grows, every signal
+collapses onto the top eigenvector: each node's value becomes proportional to $\sqrt{\hat d_i}$,
+whatever the input was. The nodes can no longer be told apart. This is **oversmoothing**, first
+analysed for GCNs as repeated Laplacian smoothing by Li, Han and Wu.<Sidenote>Q. Li, Z. Han and X.-M.
+Wu, "Deeper Insights into Graph Convolutional Networks for Semi-Supervised Learning", AAAI 2018.
+Nonlinearities and learned weights slow the collapse but do not remove the tendency, which is one
+reason most GCNs use only two or three layers.</Sidenote>
+
+<GraphSpectrum mode="smooth" steps={32} caption="Repeated GCN propagation x ← P x on the noisy signal s. Press play: the two communities stay apart for a few steps, then fade together. The trace below is the spread (max − min) of xᵢ / √d̂ᵢ, which would be exactly 0 once every node carries the same information." />
+
+On the example the spread of $x_i / \sqrt{\hat d_i}$ is $1.599$ at $k = 0$, $1.083$ after 2 steps,
+$0.564$ after 8, $0.233$ after 16 and $0.040$ after 32. The decay rate is set by the second-largest
+$|\mu|$ of $P$, here $0.895$: eight more steps multiply the remaining spread by about
+$0.895^8 = 0.41$. A small spectral gap, as in a graph with a bottleneck, means slow mixing; a
+large one means fast oversmoothing.
+
+## Sampling, pooling and link prediction
+
+### GraphSAGE: inductive message passing
+
+A GCN layer multiplies by the whole $P$, so it needs the full graph in memory, and as originally
+trained it produced embeddings only for the nodes it saw. GraphSAGE makes message passing
+**inductive**: it learns *functions* that compute an embedding from a node's features and its
+neighbourhood, so they apply to nodes and whole graphs never seen in training. Each layer does
+
+$$
+h_v' = \sigma\Big( W \cdot \big[\, h_v \,\Vert\, \operatorname{AGG}\{h_u : u \in N(v)\} \,\big] \Big),
+\qquad h_v' \leftarrow h_v' / \lVert h_v' \rVert,
+$$
+
+where $\Vert$ is concatenation and the aggregator is a mean, an LSTM over a random ordering of the
+neighbours, or an element-wise max after a small MLP.<Sidenote>W. L. Hamilton, R. Ying and J.
+Leskovec, "Inductive Representation Learning on Large Graphs", NeurIPS 2017.</Sidenote>
+Concatenating instead of averaging keeps the node's own vector separate from its neighbours',
+which acts like a skip connection.
+
+The second idea is **neighbour sampling**. Each layer aggregates over a fixed-size random sample of
+neighbours, not all of them. With two layers sampling 25 and then 10 neighbours, the cost per node
+is bounded by $25 + 25 \times 10 = 275$ sampled nodes whatever the true degrees are, which makes
+minibatch training on huge graphs possible.
+
+### DiffPool: learned coarsening
+
+Graph classification needs one vector per graph. Summing or averaging node embeddings throws away
+structure, so DiffPool learns a hierarchy. A second GNN outputs a **soft assignment matrix**
+$S \in \mathbb{R}^{n \times c}$, row-wise softmax, that assigns each node to $c$ clusters, and the
+graph is coarsened to
+
+$$
+X' = S^\top Z, \qquad A' = S^\top A S,
+$$
+
+where $Z$ are the node embeddings. Entry $A'_{pq}$ counts the edges between clusters $p$ and $q$
+(weighted by membership), and the diagonal counts edges inside a cluster twice.<Sidenote>R. Ying,
+J. You, C. Morris, X. Ren, W. L. Hamilton and J. Leskovec, "Hierarchical Graph Representation
+Learning with Differentiable Pooling", NeurIPS 2018.</Sidenote>
+
+On the example, a hard assignment by the sign of the Fiedler vector gives
+
+$$
+A' = \begin{bmatrix} 8 & 1 \\ 1 & 8 \end{bmatrix}:
+$$
+
+four edges inside each cluster (counted twice) and one bridge. A soft assignment, the softmax of
+$\pm 6\,u_1$, gives $A' = \begin{bmatrix} 7.586 & 1.298 \\ 1.298 & 7.818 \end{bmatrix}$; its entries
+still sum to $2|E| = 18$, but the bridge nodes are partly shared. Node 3 is the least certain, with
+membership $(0.901, 0.099)$. DiffPool adds two regularizers to keep $S$ meaningful: a
+**link-prediction loss** $\lVert A - S S^\top \rVert_F$ that rewards putting connected nodes in
+the same cluster, and the **entropy** of each row of $S$, which pushes each node towards one
+cluster. Here the row entropies average $0.105$ nats, and node 3's is the largest at $0.322$.
+
+### SEAL: link prediction from subgraphs
+
+To predict whether an edge $(x, y)$ should exist, SEAL extracts the **enclosing subgraph**: all
+nodes within $h$ hops of $x$ or $y$. It labels each node by its distances to $x$ and $y$ and lets
+a GNN classify the subgraph. Its theory shows that many classical link heuristics (common
+neighbours, Adamic–Adar, and even high-order ones such as Katz and PageRank, whose influence decays
+geometrically with distance) are well approximated from a small $h$-hop subgraph. Learning from
+the subgraph lets the network discover the right heuristic instead of picking one by
+hand.<Sidenote>M. Zhang and Y. Chen, "Link Prediction Based on Graph Neural Networks", NeurIPS
+2018.</Sidenote>
+
+## How expressive is message passing?
+
+### The 1-Weisfeiler–Leman test
+
+Two graphs are **isomorphic** if they are the same graph with the nodes renamed. No fast
+algorithm is known for deciding this in general, but a simple test settles most cases. The
+**1-Weisfeiler–Leman (1-WL) test**, also called colour refinement, works like this:
+
+1. Give every node the same colour.
+2. Replace each node's colour by the pair (its colour, the multiset of its neighbours' colours),
+   renamed to a fresh colour.
+3. Repeat until no colour class splits.
+
+If at any round the two graphs have different colour histograms, they are certainly not
+isomorphic. If the histograms stay equal, the test is inconclusive.
+
+On the example graph, round 1 splits the nodes by degree into four classes: $\{7\}$,
+$\{0, 1, 2, 5, 6\}$, $\{3\}$ and $\{4\}$. Round 2 separates node 0 (both neighbours have degree 2)
+from nodes 1 and 2 (one neighbour has degree 3) and from 5 and 6 (one neighbour has degree 4),
+giving six classes. Round 3 splits nothing more, so the colouring is stable.
+
+### Graphs 1-WL cannot tell apart
+
+Two disjoint triangles and a 6-cycle are not isomorphic: one is connected, the other is not. But
+every node in both has degree 2, so step 2 gives every node the pair (colour 0, two neighbours of
+colour 0) forever. The histograms never differ.
+
+<GraphSpectrum mode="wl" graphs={[twoTriangles, sixCycle]} caption="1-WL on two triangles and a 6-cycle. Step through: no round splits any colour class, and both graphs keep the histogram 0×6. The test cannot tell them apart." />
+
+A path on four nodes and a star on four nodes have the same number of nodes and edges, but they
+are told apart in the first round, because their degrees differ.
+
+<GraphSpectrum mode="wl" graphs={[path4, star4]} caption="1-WL on a path and a star. Round 1 already gives different histograms (degrees 1, 2, 2, 1 against 3, 1, 1, 1), so the graphs are not isomorphic." />
+
+### Message-passing networks are at most 1-WL
+
+Compare 1-WL to a message-passing layer. Both compute a node's new state from its old state and
+the multiset of its neighbours' states. Any function a GNN computes on that input can only
+distinguish what 1-WL distinguishes. So if 1-WL gives two nodes the same colour, every
+message-passing GNN gives them the same embedding, and if 1-WL cannot separate two graphs, no such
+GNN can either. Two triangles and a 6-cycle get the same embedding from every GCN, GraphSAGE or
+GIN.<Sidenote>K. Xu, W. Hu, J. Leskovec and S. Jegelka, "How Powerful are Graph Neural Networks?",
+ICLR 2019; and independently C. Morris et al., "Weisfeiler and Leman Go Neural: Higher-Order Graph
+Neural Networks", AAAI 2019, which also proposes networks based on the stronger k-dimensional WL
+test.</Sidenote>
+
+The bound is reached when the aggregation is **injective** on multisets. Mean and max are not: a
+mean cannot tell $\{a, b\}$ from $\{a, a, b, b\}$, and a max cannot tell $\{a, b\}$ from
+$\{a, b, b\}$. A sum followed by a multilayer perceptron can. That is the **Graph Isomorphism
+Network (GIN)** layer,
+
+$$
+h_v' = \operatorname{MLP}\Big( (1 + \epsilon)\, h_v + \sum_{u \in N(v)} h_u \Big),
+$$
+
+which, with a sum readout over the nodes, is as discriminative as 1-WL. GCN's degree-weighted
+average and GraphSAGE's mean and max are strictly weaker. Going beyond 1-WL needs more than
+neighbourhood multisets: higher-order WL tests, node identifiers, or structural features such as
+SEAL's distance labels.
+
+## Summary
+
+- The **graph Laplacian** $L = D - A$ measures roughness: $x^\top L x = \sum_{\text{edges}} (x_i - x_j)^2$,
+  and its eigenvectors are graph frequencies ordered from smooth to rough.
+- The **Fiedler vector** $u_1$ finds the graph's bottleneck; its eigenvalue $\lambda_1$ is small
+  when a few edges hold the graph together, which is the basis of spectral clustering.
+- A **spectral filter** $U g(\Lambda) U^\top$ is a graph convolution. **ChebNet** makes it a
+  polynomial in $L$, which is $K$-hop local and costs $O(K|E|)$; **GCN** keeps one hop with
+  self-loops and renormalization, and becomes **message passing**.
+- Deep GCNs **oversmooth** because $P^k$ is a strong low-pass filter: all signals collapse onto
+  $\sqrt{\hat d}$ at a rate set by the spectral gap.
+- **Message-passing GNNs are at most as powerful as the 1-WL test**; GIN's sum-and-MLP aggregation
+  reaches that bound, and two triangles versus a 6-cycle defeat them all.
+
+## References
+
+- F. R. K. Chung, *Spectral Graph Theory*, CBMS Regional Conference Series in Mathematics 92, AMS, 1997.
+- U. von Luxburg, "A Tutorial on Spectral Clustering", *Statistics and Computing* 17, 2007.
+- W. L. Hamilton, *Graph Representation Learning*, Morgan & Claypool, 2020. [Free draft](https://www.cs.mcgill.ca/~wlh/grl_book/).
+- M. Defferrard, X. Bresson and P. Vandergheynst, "Convolutional Neural Networks on Graphs with
+  Fast Localized Spectral Filtering", NeurIPS 2016.
+- T. N. Kipf and M. Welling, "Semi-Supervised Classification with Graph Convolutional Networks", ICLR 2017.
+- Q. Li, Z. Han and X.-M. Wu, "Deeper Insights into Graph Convolutional Networks for
+  Semi-Supervised Learning", AAAI 2018.
+- W. L. Hamilton, R. Ying and J. Leskovec, "Inductive Representation Learning on Large Graphs", NeurIPS 2017.
+- R. Ying, J. You, C. Morris, X. Ren, W. L. Hamilton and J. Leskovec, "Hierarchical Graph
+  Representation Learning with Differentiable Pooling", NeurIPS 2018.
+- M. Zhang and Y. Chen, "Link Prediction Based on Graph Neural Networks", NeurIPS 2018.
+- K. Xu, W. Hu, J. Leskovec and S. Jegelka, "How Powerful are Graph Neural Networks?", ICLR 2019.
+- C. Morris, M. Ritzert, M. Fey, W. L. Hamilton, J. E. Lenssen, G. Rattan and M. Grohe, "Weisfeiler
+  and Leman Go Neural: Higher-Order Graph Neural Networks", AAAI 2019.

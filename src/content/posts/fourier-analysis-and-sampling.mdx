@@ -1,0 +1,535 @@
+---
+title: "Fourier Analysis and Sampling: Frequencies, Convolutions and Aliasing in Deep Learning"
+description: "Signals as sums of sinusoids, the discrete Fourier transform and the FFT, the convolution theorem, the sampling theorem and aliasing, and where each shows up in deep learning: FFT convolutions in long-sequence models, alias-free StyleGAN3, sinusoidal and rotary positional encodings, Fourier features for coordinate networks, and Autoformer's FFT autocorrelation. Every idea is worked on a small example with computed numbers and interactive figures."
+date: 2026-12-09
+tags: [Math, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import AliasingExplorer from "../../utils/fourier/AliasingExplorer.astro";
+import DftExplorer from "../../utils/fourier/DftExplorer.astro";
+
+export const acf = [1.0, 0.33, -0.345, -0.785, -0.437, 0.387, 0.731, 0.391, -0.445, -0.725, -0.412, 0.4, 0.822, 0.4, -0.412, -0.725, -0.445, 0.391, 0.731, 0.387, -0.437, -0.785, -0.345, 0.33];
+
+## Background
+
+A neural network sees an image as a grid of numbers and a sentence as a list of tokens. Both are
+**signals**: values laid out along space or time. Many questions about them are easier to answer
+in a different coordinate system, where a signal is described not by its values at each position
+but by how much of each **frequency** it contains. The Fourier transform is the change of
+coordinates between the two.
+
+That change of view explains several design choices in well-known papers. Long-sequence models
+compute convolutions with the FFT because a convolution becomes a multiplication in frequency.
+StyleGAN3 removed the "texture sticking" of earlier GANs by treating feature maps as samples of
+continuous signals and keeping their frequencies below the sampling limit. Transformers encode
+positions with sines and cosines of many frequencies, and coordinate networks need the same trick
+to learn fine detail. Autoformer finds the period of a time series from its autocorrelation,
+computed with an FFT.
+
+This post builds the tools in order:
+
+1. **Signals as sums of sinusoids**: Fourier series, complex exponentials as an orthonormal
+   basis, and the Fourier transform.
+2. **The discrete Fourier transform (DFT)** and the fast Fourier transform (FFT), with an
+   8-point example worked in full.
+3. **The convolution theorem**, and why it makes long convolutions cheap.
+4. **Sampling and aliasing**: the Nyquist limit, what happens above it, and how StyleGAN3 avoids
+   it.
+5. **Frequencies in transformers and coordinate networks**: sinusoidal and rotary positional
+   encodings, Fourier features and spectral bias.
+6. **Autocorrelation through the FFT**, as used by Autoformer.
+
+It assumes basic linear algebra (orthonormal bases, from the [matrix decompositions
+post](/blog/matrix-decompositions/)) and complex numbers $e^{i\theta} = \cos\theta + i \sin\theta$.
+The same ideas carry over to signals on graphs, where the eigenvectors of the graph Laplacian
+play the role of sinusoids; the [spectral graph theory post](/blog/spectral-graph-theory-and-gnns/)
+picks up from there.<Sidenote>Every number in this post was computed with NumPy; the figures run
+the same computations in TypeScript (`fourier.ts`), which was checked against `numpy.fft` on the
+examples below.</Sidenote>
+
+## Signals as sums of sinusoids
+
+### Fourier series
+
+A function $f$ that repeats with period $2\pi$ can be written as a sum of sines and cosines whose
+frequencies are whole numbers, its **Fourier series**:
+
+$$
+f(x) = \frac{a_0}{2} + \sum_{n=1}^{\infty} \big( a_n \cos nx + b_n \sin nx \big),
+$$
+
+with coefficients
+
+$$
+a_n = \frac{1}{\pi}\int_{-\pi}^{\pi} f(x) \cos nx \, dx,
+\qquad
+b_n = \frac{1}{\pi}\int_{-\pi}^{\pi} f(x) \sin nx \, dx.
+$$
+
+Each coefficient measures how much the function looks like one sinusoid. The **frequency** $n$
+counts how many full cycles that sinusoid makes per period.
+
+Take the **square wave**: $+1$ on $(0, \pi)$ and $-1$ on $(-\pi, 0)$. It is odd, so every $a_n$
+is zero, and the integrals give $b_n = 4/(n\pi)$ for odd $n$ and $0$ for even $n$:
+
+$$
+f(x) = \frac{4}{\pi}\left( \sin x + \frac{\sin 3x}{3} + \frac{\sin 5x}{5} + \cdots \right).
+$$
+
+The first coefficients are $1.273$, $0.424$, $0.255$ and $0.182$. The **partial sum** $S_N$ keeps
+the terms up to frequency $N$. At the middle of the positive half, $x = \pi/2$, the partial sums
+are $1.273$ ($N = 1$), $0.849$ ($N = 3$), $1.103$ ($N = 5$) and $1.029$ ($N = 21$): they swing
+around the true value $1$ and close in on it.
+
+<LineChart
+	x={() => Array.from({ length: 401 }, (_, i) => -Math.PI + (2 * Math.PI * i) / 400)}
+	series={[
+		{ name: "square wave", fn: (x) => (x > 0 ? 1 : x < 0 ? -1 : 0) },
+		{ name: "S₁ (one term)", fn: (x) => (4 / Math.PI) * Math.sin(x) },
+		{ name: "S₃", fn: (x) => (4 / Math.PI) * (Math.sin(x) + Math.sin(3 * x) / 3) },
+		{ name: "S₉", fn: (x) => (4 / Math.PI) * [1, 3, 5, 7, 9].reduce((s, n) => s + Math.sin(n * x) / n, 0) },
+		{ name: "S₂₁", fn: (x) => (4 / Math.PI) * Array.from({ length: 11 }, (_, k) => 2 * k + 1).reduce((s, n) => s + Math.sin(n * x) / n, 0) },
+	]}
+	title="Partial Fourier sums of a square wave"
+	xLabel="x"
+	yLabel="f(x)"
+	height={300}
+/>
+
+Two things are visible. Away from the jumps the sums converge quickly. Near a jump they keep an
+overshoot: the maximum of $S_N$ is $1.200$ for $N = 3$, $1.182$ for $N = 9$ and $1.179$ for
+$N = 99$. The overshoot moves closer to the jump as $N$ grows but never shrinks below about $9\%$
+of the jump height. This is the **Gibbs phenomenon**, and it is why sharp edges always cost many
+frequencies.<Sidenote>The limit is $\frac{2}{\pi}\int_0^\pi \frac{\sin t}{t}\,dt = 1.179$, an
+overshoot of $0.179$ on a jump of $2$, i.e. $8.95\%$. It is the reason ringing appears around
+sharp edges in images that have been low-pass filtered, and part of the reason StyleGAN3, below,
+designs its filters carefully.</Sidenote>
+
+### Complex exponentials are an orthonormal basis
+
+Sines and cosines are easier to handle as **complex exponentials**,
+$e^{inx} = \cos nx + i \sin nx$. With the inner product
+$\langle f, g \rangle = \frac{1}{2\pi}\int_{-\pi}^{\pi} f(x)\, \overline{g(x)}\, dx$, they are
+orthonormal:
+
+$$
+\langle e^{inx}, e^{imx} \rangle = \frac{1}{2\pi}\int_{-\pi}^{\pi} e^{i(n - m)x}\, dx =
+\begin{cases} 1 & n = m, \\ 0 & n \ne m. \end{cases}
+$$
+
+So the Fourier series is nothing more than expanding a vector in an orthonormal basis, exactly
+like writing a vector in terms of eigenvectors: $f = \sum_n c_n e^{inx}$ with
+$c_n = \langle f, e^{inx} \rangle$, the projection onto each basis vector. Orthonormality also gives
+**Parseval's identity**: the energy of the signal equals the energy of its coefficients,
+$\frac{1}{2\pi}\int |f|^2 = \sum_n |c_n|^2$. Truncating the series to the largest coefficients is
+the best approximation in squared error, for the same reason that truncating an SVD is.
+
+### The Fourier transform
+
+A signal that does not repeat has a continuum of frequencies. The **Fourier transform**
+
+$$
+\hat f(\xi) = \int_{-\infty}^{\infty} f(x)\, e^{-2\pi i \xi x}\, dx,
+\qquad
+f(x) = \int_{-\infty}^{\infty} \hat f(\xi)\, e^{2\pi i \xi x}\, d\xi,
+$$
+
+gives the amount $\hat f(\xi)$ of frequency $\xi$ (in cycles per unit of $x$). One pair is worth
+remembering: a Gaussian $e^{-\pi x^2 / s^2}$ of width $s$ transforms into a Gaussian
+$s\, e^{-\pi s^2 \xi^2}$ of width $1/s$. **Narrow in space means wide in frequency**, and the reverse.
+A sharp edge or a narrow spike needs many frequencies; a smooth, slowly varying signal needs few.
+This trade-off reappears in every section below.
+
+## The discrete Fourier transform
+
+### The DFT matrix
+
+A computer holds $N$ samples $x_0, \dots, x_{N-1}$, not a function. The **discrete Fourier
+transform (DFT)** is the Fourier series of these samples, treated as one period of a repeating
+sequence:
+
+$$
+X_k = \sum_{n=0}^{N-1} x_n\, e^{-2\pi i kn/N},
+\qquad
+x_n = \frac{1}{N}\sum_{k=0}^{N-1} X_k\, e^{2\pi i kn/N}.
+$$
+
+$X_k$ measures frequency $k$, in cycles per window. In matrix form $X = F x$ with
+$F_{kn} = \omega^{kn}$ and $\omega = e^{-2\pi i/N}$. The columns of $F / \sqrt N$ are orthonormal, so
+$F$ is (up to scale) a unitary change of basis and the inverse is $F^{-1} = \bar F / N$.
+
+For a real signal, $X_{N-k} = \overline{X_k}$: frequency $N - k$ is the same sinusoid as frequency
+$k$, running backwards. Only $k = 0, \dots, N/2$ carry information, and the highest, $k = N/2$, is
+the fastest oscillation the samples can show (one sample up, the next down).
+
+### An 8-point example
+
+Take $N = 8$ samples of a constant plus a cosine with one cycle per window plus a sine with three:
+
+$$
+x_n = 1 + \cos\!\left(\frac{2\pi n}{8}\right) + 0.5 \sin\!\left(\frac{2\pi \cdot 3n}{8}\right).
+$$
+
+| n | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| $x_n$ | 2.000 | 2.061 | 0.500 | 0.646 | 0.000 | −0.061 | 1.500 | 1.354 |
+| $X_k$ | 8 | 4 | 0 | −2i | 0 | 2i | 0 | 4 |
+
+Every non-zero $X_k$ can be predicted. Check $X_0 = \sum_n x_n = 8$: the constant $1$ summed over
+eight samples. The cosine splits into two complex exponentials, $\cos\theta = (e^{i\theta} + e^{-i\theta})/2$,
+so it puts $8 / 2 = 4$ into $k = 1$ and its mirror $k = 7$. The sine,
+$0.5 \sin\theta = 0.5\,(e^{i\theta} - e^{-i\theta})/(2i)$, puts $0.5 \cdot 8 / (2i) = -2i$ into
+$k = 3$ and $+2i$ into the mirror $k = 5$. The other bins are exactly zero because the three
+components are orthogonal to every other frequency.
+
+### Building a signal from frequencies
+
+The figure applies the same idea to 64 samples. It takes the DFT, keeps only the frequencies
+$0, 1, \dots, K$ (and their mirrors), and transforms back. Watch how many frequencies each signal
+needs.
+
+<DftExplorer signal="square" keep={3} caption="Top: 64 samples of a signal (dots) and its rebuild from frequencies 0 to K only (orange). Bottom: the magnitude |X_k| / N of each frequency; blue ones are kept. A square wave has only odd frequencies and keeps 90.2% of its energy at K = 3, but its edges need many more. Try the pulse: it is narrow in time, so its spectrum is wide. The two tones need exactly K = 10." />
+
+The square wave keeps $81.1\%$ of its energy with $K = 1$, $90.2\%$ with $K = 3$ and $96.3\%$ with
+$K = 9$. The two-tone signal $\sin(2\pi \cdot 3t) + 0.5\cos(2\pi \cdot 10t)$ has energy only at
+frequencies $3$ and $10$: $80\%$ at $K = 3$ (the sine's share, $1^2 / (1^2 + 0.5^2)$) and $100\%$
+from $K = 10$ on. The narrow pulse spreads its energy over the whole axis, as the Gaussian pair
+predicted.
+
+### The fast Fourier transform
+
+Computing $X = Fx$ directly costs $N^2$ multiplications. The **fast Fourier transform (FFT)**
+splits the sum into even and odd samples:
+
+$$
+X_k = \underbrace{\sum_{m} x_{2m}\, \omega_{N/2}^{km}}_{E_k} + \omega_N^{k} \underbrace{\sum_{m} x_{2m+1}\, \omega_{N/2}^{km}}_{O_k},
+\qquad
+X_{k + N/2} = E_k - \omega_N^k O_k.
+$$
+
+$E$ and $O$ are DFTs of length $N/2$, and each pair $(E_k, O_k)$ gives two outputs with one
+multiplication, a **butterfly**. Recursing $\log_2 N$ times gives $\tfrac{N}{2}\log_2 N$ complex
+multiplications.
+
+| N | direct DFT, N² | FFT, (N/2) log₂ N |
+| ---: | ---: | ---: |
+| 8 | 64 | 12 |
+| 1,024 | 1,048,576 | 5,120 |
+
+At $N = 1024$ the FFT does 205 times less work. The same divide-and-conquer structure, with
+data reused across levels, is why FFTs run near memory bandwidth on GPUs.
+
+## The convolution theorem
+
+### Convolution becomes multiplication
+
+The **circular convolution** of two length-$N$ sequences slides one over the other, wrapping around
+at the ends:
+
+$$
+(h \circledast x)_n = \sum_{m=0}^{N-1} h_m\, x_{(n - m) \bmod N}.
+$$
+
+The **convolution theorem** says that in the Fourier basis this is a pointwise product:
+
+$$
+\mathcal{F}(h \circledast x)_k = H_k\, X_k.
+$$
+
+The reason is that complex exponentials are eigenvectors of every shift: shifting
+$e^{2\pi i kn/N}$ by one sample multiplies it by a constant $e^{-2\pi i k/N}$. A convolution is a
+weighted sum of shifts, so it is diagonal in the Fourier basis, with eigenvalues $H_k$.
+
+Check it on $x = (1, 2, 3, 0)$ and the difference filter $h = (1, -1, 0, 0)$. Directly,
+$y_n = x_n - x_{n-1}$: $y_0 = 1 - 0 = 1$, $y_1 = 2 - 1 = 1$, $y_2 = 3 - 2 = 1$, $y_3 = 0 - 3 = -3$.
+Through the FFT, multiplying the two transforms and transforming back gives the same
+$(1, 1, 1, -3)$. The first entry wrapped around, $x_0 - x_3$; to get an ordinary (linear)
+convolution of lengths $N$ and $M$, pad both with zeros to at least $N + M - 1$ first.
+
+### Long convolutions are cheap in frequency
+
+A convolution with a kernel as long as the signal costs $L^2$ multiply-adds directly. With the
+theorem it costs two forward FFTs, a pointwise product and one inverse FFT, all on sequences
+padded to $2L$. For $L = 8192$:
+
+| method | operations |
+| --- | ---: |
+| direct, $L^2$ | 67,108,864 |
+| three FFTs of length 16,384, plus the product | 360,448 |
+
+That is about 186 times fewer, and the gap grows with $L$. This is why convolutions with long
+kernels are computed in frequency. Structured state-space models such as S4 turn their recurrence
+into a convolution with a kernel as long as the sequence and evaluate it with an
+FFT.<Sidenote>A. Gu, K. Goel and C. Ré, "Efficiently Modeling Long Sequences with Structured State
+Spaces", ICLR 2022. Mamba (A. Gu and T. Dao, 2023) makes the state-space parameters depend on the
+input, which breaks the convolution view, so it uses a parallel scan instead; VMamba, in the
+NeurIPS 2024 list behind this series, inherits that scan.</Sidenote> For the short kernels of most
+CNNs, 3×3 or 5×5, the direct or Winograd algorithms win, because the FFT's padding and complex
+arithmetic cost more than they save.
+
+## Sampling and aliasing
+
+### The sampling theorem
+
+Sampling a continuous signal $f(t)$ at rate $f_s$ (samples per second) keeps only $f(n / f_s)$.
+The **sampling theorem** (Nyquist, Shannon) says this loses nothing if the signal contains no
+frequency at or above half the sampling rate, the **Nyquist frequency** $f_s/2$. The signal is then
+**bandlimited**, and it can be rebuilt exactly by placing a sinc function at every sample:
+
+$$
+f(t) = \sum_n f\!\left(\frac{n}{f_s}\right) \operatorname{sinc}\!\big(f_s t - n\big),
+\qquad
+\operatorname{sinc}(u) = \frac{\sin \pi u}{\pi u}.
+$$
+
+### Aliasing
+
+Above the Nyquist frequency, information is not merely lost: it is disguised. Sample a 7 Hz
+cosine at 10 samples per second. Since $7 = 10 - 3$,
+
+$$
+\cos\!\left(\frac{2\pi \cdot 7 n}{10}\right) = \cos\!\left(2\pi n - \frac{2\pi \cdot 3 n}{10}\right) = \cos\!\left(\frac{2\pi \cdot 3 n}{10}\right),
+$$
+
+so the samples are identical to those of a 3 Hz cosine: $1, -0.309, -0.809, 0.809, 0.309, -1, \dots$
+in both cases. Any reconstruction from the samples returns 3 Hz. The 7 Hz signal has become its
+**alias**. In general a frequency $f$ shows up at $|f - f_s \cdot \operatorname{round}(f / f_s)|$:
+the frequency axis folds back and forth at every multiple of $f_s / 2$.<Sidenote>For a sine the
+alias also flips sign: $\sin(2\pi \cdot 7n/10) = -\sin(2\pi \cdot 3n/10)$, so the samples are
+$0, -0.951, 0.588, \dots$ against $0, 0.951, -0.588, \dots$. The frequency is the same; the phase is
+reversed.</Sidenote>
+
+<AliasingExplorer f={7} fs={10} caption="Top: a 7 Hz cosine (thin line) sampled 10 times per second (dots). The dashed curve is the lowest-frequency cosine through the same dots: 3 Hz. Bottom: the shaded band is what the samples can represent; 7 Hz folds at 5 Hz onto 3 Hz. Lower f below 5 Hz and the dashed curve lands on the signal. Raise fs above 14 and it does too." />
+
+The fix is to remove frequencies above $f_s/2$ **before** sampling, with an **anti-aliasing
+filter** (a low-pass filter). Cameras do this optically; audio converters do it electronically.
+Neural networks usually do not, and they downsample all the time: a stride-2 convolution or a
+max-pool keeps every second sample of feature maps that are full of high frequencies. One visible
+symptom is that CNN outputs can change when the input is shifted by a single pixel. Blurring before
+subsampling, the classical anti-aliasing filter, makes them noticeably more
+shift-invariant.<Sidenote>R. Zhang, "Making Convolutional Networks Shift-Invariant Again", ICML
+2019.</Sidenote>
+
+### StyleGAN3: an alias-free generator
+
+Earlier StyleGAN generators showed **texture sticking**: when the camera panned in an
+interpolation video, fine details such as hair or fur stayed fixed to the pixel grid instead of
+moving with the object. Karras et al. traced this to aliasing. The generator was supposed to build
+an image hierarchically, but it could read absolute pixel positions from unintended sources: the
+image borders, per-pixel noise inputs, positional encodings and, above all, aliasing from
+imperfect upsampling filters and from pointwise nonlinearities.<Sidenote>T. Karras, M. Aittala, S. Laine, E. Härkönen, J. Hellsten, J. Lehtinen
+and T. Aila, "Alias-Free Generative Adversarial Networks", NeurIPS 2021.</Sidenote>
+
+Their fix is to treat every feature map as the samples of a continuous, bandlimited signal, and to
+make every layer an operation on that continuous signal:
+
+- **Upsampling** must not add frequencies the higher rate could represent but the signal did not
+  have, so it uses a proper interpolation (low-pass) filter.
+- **Pointwise nonlinearities** are the hard part. Applying ReLU to a smooth signal produces a kink,
+  and a kink, like the square wave's edge, has energy at arbitrarily high frequencies. On the
+  samples, those frequencies alias. StyleGAN3 therefore applies the nonlinearity at a temporarily
+  higher sampling rate (upsample by 2), low-pass filters the result back to the band the layer may
+  use, then downsamples. This **filtered nonlinearity** keeps the new high frequencies from folding
+  into the band.
+- The filters are carefully designed windowed sinc filters, with cutoffs that grow layer by layer
+  so that coarse layers carry only low frequencies.
+
+The resulting generators are equivariant to sub-pixel translation (and, in a second configuration
+with 1×1 convolutions, to rotation): moving the input coordinates moves the output image smoothly,
+and the textures move with it.
+
+## Frequencies in transformers and coordinate networks
+
+### Sinusoidal positional encodings
+
+Attention is permutation-invariant, so a transformer needs the position of each token added to its
+embedding. The original transformer uses sinusoids of geometrically spaced frequencies:
+
+$$
+\mathrm{PE}(p, 2i) = \sin(\omega_i p), \qquad \mathrm{PE}(p, 2i+1) = \cos(\omega_i p), \qquad
+\omega_i = 10000^{-2i/d}.
+$$
+
+With $d = 64$, the frequencies run from $\omega_0 = 1$ (a wavelength of $2\pi \approx 6.3$
+positions) down to $\omega_{31} = 0.000133$ (a wavelength of about 47,000 positions): the fast ones
+resolve neighbours, the slow ones distinguish far-apart positions.
+
+The point of sinusoids is how they behave under a shift. For each frequency, moving from position
+$p$ to $p + k$ is a rotation by the angle $\omega_i k$:
+
+$$
+\begin{pmatrix} \sin \omega_i (p + k) \\ \cos \omega_i (p + k) \end{pmatrix}
+=
+\begin{pmatrix} \cos \omega_i k & \sin \omega_i k \\ -\sin \omega_i k & \cos \omega_i k \end{pmatrix}
+\begin{pmatrix} \sin \omega_i p \\ \cos \omega_i p \end{pmatrix}.
+$$
+
+The rotation depends only on the offset $k$, not on $p$. So the encoding of $p + k$ is a fixed
+linear function of the encoding of $p$, which Vaswani et al. gave as the reason for the
+choice.<Sidenote>A. Vaswani et al., "Attention Is All You Need", NeurIPS 2017. Their stated
+hypothesis is that for any fixed offset $k$, $\mathrm{PE}_{p+k}$ is a linear function of
+$\mathrm{PE}_p$, which should make attending by relative position easy to learn.</Sidenote> A
+consequence is that the dot product of two encodings depends only on their distance:
+$\mathrm{PE}(p) \cdot \mathrm{PE}(p + k) = \sum_i \cos(\omega_i k)$.
+
+<LineChart
+	x={() => Array.from({ length: 201 }, (_, i) => i)}
+	series={[
+		{ name: "PE(p) · PE(p + k), d = 64", fn: (k) => Array.from({ length: 32 }, (_, i) => Math.cos(k * 10000 ** ((-2 * i) / 64))).reduce((a, b) => a + b, 0) },
+	]}
+	title="Similarity of two sinusoidal encodings depends only on their distance k"
+	xLabel="offset k"
+	yLabel="dot product"
+	height={240}
+/>
+
+With $d = 64$ the dot product is $32$ at $k = 0$, $30.92$ at $k = 1$, $23.50$ at $k = 5$,
+$18.88$ at $k = 20$ and $17.87$ at $k = 100$, whether $p = 3$ or $p = 50$: nearby positions look
+alike and the similarity falls off with distance.
+
+**Rotary positional embeddings (RoPE)** take the rotation literally.<Sidenote>J. Su, Y. Lu, S.
+Pan, A. Murtadha, B. Wen and Y. Liu, "RoFormer: Enhanced Transformer with Rotary Position
+Embedding", 2021.</Sidenote> Instead of adding an encoding, RoPE rotates each pair of coordinates of
+the query at position $m$ by $m\theta_i$ and of the key at position $n$ by $n\theta_i$. A rotation
+preserves dot products, so $\langle R_m q, R_n k \rangle = \langle q, R_{n - m} k \rangle$: the
+attention score sees only the relative position $n - m$. Most current LLMs use RoPE; the [GQA and
+MLA post](/blog/grouped-query-and-multi-head-latent-attention/) shows how DeepSeek decouples it from
+its compressed keys.
+
+### Fourier features and spectral bias
+
+A **coordinate network** maps a coordinate, such as a pixel position $(u, v)$, to a value, such as
+its colour. Fed raw coordinates, an MLP learns a blurry image: networks fit low frequencies first
+and high frequencies very slowly, an effect called **spectral bias**.<Sidenote>N. Rahaman et al.,
+"On the Spectral Bias of Neural Networks", ICML 2019.</Sidenote> Tancik et al. showed that mapping
+the input through random sinusoids first,
+
+$$
+\gamma(v) = \big[\cos(2\pi B v),\ \sin(2\pi B v)\big], \qquad B_{jk} \sim \mathcal{N}(0, \sigma^2),
+$$
+
+lets the same MLP learn fine detail, and explained why with the neural tangent kernel: the mapping
+makes the network's kernel **stationary** (a function of $v - v'$ only) and $\sigma$ sets its
+width.<Sidenote>M. Tancik, P. Srinivasan, B. Mildenhall et al., "Fourier Features Let Networks
+Learn High Frequency Functions in Low Dimensional Domains", NeurIPS 2020. The neural tangent kernel
+gets its own post later in this series.</Sidenote> In one dimension, averaging over the random
+frequencies gives the kernel of the mapping in closed form,
+
+$$
+k(\Delta) = \mathbb{E}_b\big[\cos(2\pi b \Delta)\big] = e^{-2\pi^2 \sigma^2 \Delta^2},
+$$
+
+a Gaussian whose width is $1/\sigma$ in disguise: the Fourier transform of the Gaussian density of
+$b$.
+
+<LineChart
+	x={() => Array.from({ length: 101 }, (_, i) => i * 0.005)}
+	series={[
+		{ name: "σ = 1", fn: (d) => Math.exp(-2 * Math.PI ** 2 * d * d) },
+		{ name: "σ = 4", fn: (d) => Math.exp(-2 * Math.PI ** 2 * 16 * d * d) },
+		{ name: "σ = 16", fn: (d) => Math.exp(-2 * Math.PI ** 2 * 256 * d * d) },
+	]}
+	title="Kernel of a Fourier-feature mapping: larger σ, narrower kernel, finer detail"
+	xLabel="distance Δ between inputs"
+	yLabel="k(Δ)"
+	height={240}
+/>
+
+A wide kernel ($\sigma = 1$; $k = 0.82$ at $\Delta = 0.1$) ties far-apart inputs together and gives
+smooth, blurry fits. A narrow one ($\sigma = 16$; $k \approx 0$ beyond $\Delta = 0.05$) lets nearby
+pixels differ but, if too narrow, overfits with noisy artefacts. A Monte Carlo average over 4,096
+random frequencies matches the formula to two decimals ($0.821$ vs $0.821$ for $\sigma = 1$,
+$\Delta = 0.1$). The same idea, with fixed geometric frequencies instead of random ones, is the
+positional encoding used by NeRF.
+
+## Autocorrelation through the FFT
+
+### The Wiener–Khinchin relation
+
+The **autocorrelation** of a sequence measures how similar it is to a shifted copy of itself:
+
+$$
+R(\tau) = \sum_{t} x_t\, x_{t + \tau}.
+$$
+
+A series with period $P$ has peaks at $\tau = P, 2P, \dots$. Computing $R$ for every lag directly
+costs $L^2$. Autocorrelation is a convolution of $x$ with its own reversal, so the convolution
+theorem applies: in frequency it is $X_k \overline{X_k} = |X_k|^2$, the **power spectrum**. That is
+the **Wiener–Khinchin relation**,
+
+$$
+R = \mathcal{F}^{-1}\big(|\mathcal{F}(x)|^2\big),
+$$
+
+which gives every lag at once in $O(L \log L)$ (circular lags; pad with zeros for linear ones).
+
+### Autoformer's auto-correlation
+
+Autoformer, a long-horizon time-series forecaster, replaces self-attention with this
+computation.<Sidenote>H. Wu, J. Xu, J. Wang and M. Long, "Autoformer: Decomposition Transformers
+with Auto-Correlation for Long-Term Series Forecasting", NeurIPS 2021.</Sidenote> For each series
+it computes $R(\tau)$ between queries and keys with an FFT, keeps the $k = \lfloor c \ln L \rfloor$
+lags with the largest correlation, turns those correlations into weights with a softmax, and
+aggregates copies of the value series rolled by each selected lag. Instead of matching individual
+time steps, it matches whole sub-series one period apart, at $O(L \log L)$ cost.
+
+Here is the core step on a short example: $L = 24$ samples of a period-6 sine with noise
+($\sigma = 0.3$, mean removed). The normalised autocorrelation $R(\tau)/R(0)$, computed with
+the FFT and checked against the direct sum:
+
+<LineChart
+	x={() => Array.from({ length: 24 }, (_, i) => i)}
+	series={[{ name: "R(τ) / R(0)", fn: (t) => acf[Math.round(t)] }]}
+	title="Circular autocorrelation of a noisy period-6 series (L = 24)"
+	xLabel="lag τ"
+	yLabel="R(τ) / R(0)"
+	height={240}
+/>
+
+| lag τ | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| R(τ)/R(0) | 0.330 | −0.345 | −0.785 | −0.437 | 0.387 | 0.731 | 0.391 | −0.445 | −0.725 | −0.412 | 0.400 | 0.822 |
+
+The peaks are at $\tau = 12$ ($0.822$) and $\tau = 6$ ($0.731$), the period and its double; the
+troughs at $3$ and $9$ are half-periods, where the series is out of phase with itself. The curve is
+symmetric about $\tau = 12$ because circular lags $\tau$ and $24 - \tau$ compare the same pairs of
+samples, so $\tau = 18$ ties with $\tau = 6$. With $c = 1$, Autoformer keeps
+$\lfloor \ln 24 \rfloor = 3$ lags: $12$, $6$ and $18$, which are the period and its multiples, and
+the softmax over $0.822$, $0.731$ and $0.731$ weights them $0.354$, $0.323$ and $0.323$.
+
+## Summary
+
+- **A signal is a sum of sinusoids**: complex exponentials form an orthonormal basis, Fourier
+  coefficients are projections onto it, and narrow features need wide spectra (Gibbs, the pulse).
+- **The DFT is a change of basis** that the FFT computes in $O(N \log N)$ by splitting even and
+  odd samples.
+- **Convolution is multiplication in frequency**, because sinusoids are eigenvectors of shifts;
+  long convolutions are therefore computed with FFTs.
+- **Sampling keeps only frequencies below $f_s/2$**; anything above aliases onto a lower frequency.
+  StyleGAN3 removes aliasing by low-pass filtering around upsampling and nonlinearities.
+- **Sinusoids encode position** because a shift is a rotation: sinusoidal and rotary encodings
+  make attention see relative position, and Fourier features let coordinate networks escape
+  spectral bias.
+
+## References
+
+- A. V. Oppenheim and R. W. Schafer, *Discrete-Time Signal Processing*, 3rd ed., Pearson, 2010.
+- E. M. Stein and R. Shakarchi, *Fourier Analysis: An Introduction*, Princeton University Press,
+  2003.
+- A. Gu, K. Goel and C. Ré, "Efficiently Modeling Long Sequences with Structured State Spaces",
+  ICLR 2022.
+- R. Zhang, "Making Convolutional Networks Shift-Invariant Again", ICML 2019.
+- T. Karras, M. Aittala, S. Laine, E. Härkönen, J. Hellsten, J. Lehtinen and T. Aila, "Alias-Free
+  Generative Adversarial Networks", NeurIPS 2021.
+- A. Vaswani et al., "Attention Is All You Need", NeurIPS 2017.
+- J. Su, Y. Lu, S. Pan, A. Murtadha, B. Wen and Y. Liu, "RoFormer: Enhanced Transformer with
+  Rotary Position Embedding", arXiv:2104.09864, 2021.
+- N. Rahaman, A. Baratin, D. Arpit, F. Draxler, M. Lin, F. Hamprecht, Y. Bengio and A. Courville,
+  "On the Spectral Bias of Neural Networks", ICML 2019.
+- M. Tancik, P. P. Srinivasan, B. Mildenhall, S. Fridovich-Keil, N. Raghavan, U. Singhal,
+  R. Ramamoorthi, J. T. Barron and R. Ng, "Fourier Features Let Networks Learn High Frequency
+  Functions in Low Dimensional Domains", NeurIPS 2020.
+- H. Wu, J. Xu, J. Wang and M. Long, "Autoformer: Decomposition Transformers with Auto-Correlation
+  for Long-Term Series Forecasting", NeurIPS 2021.

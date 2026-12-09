@@ -31,13 +31,13 @@ Gaussian processes, μTransfer, A/B testing.
 - [x] **4. Latent-variable models** (`latent-variable-models`):
   EM, variational inference, the reparameterization trick, VAE and VQ-VAE, normalizing flows.
   Unlocks VQ-VAE 1 and 2, Glow, LLaDA.
-- [ ] **5. Fourier analysis and sampling**: Fourier transform, convolution theorem, Nyquist and
+- [x] **5. Fourier analysis and sampling** (`fourier-analysis-and-sampling`): Fourier transform, convolution theorem, Nyquist and
   aliasing, FFT autocorrelation.
   Unlocks positional encodings, Fourier features, StyleGAN3, Autoformer.
-- [ ] **6. Spectral graph theory and GNNs**: graph Laplacian, graph Fourier transform,
+- [x] **6. Spectral graph theory and GNNs** (`spectral-graph-theory-and-gnns`): graph Laplacian, graph Fourier transform,
   ChebNet → GCN, the Weisfeiler–Leman test.
   Unlocks ChebNet, GraphSAGE, DiffPool, SEAL.
-- [ ] **7. Floating point and quantization** *(optional)*: IEEE 754, error analysis, NF4,
+- [x] **7. Floating point and quantization** (`floating-point-and-quantization`): IEEE 754, error analysis, NF4,
   double quantization.
   Unlocks QLoRA, the numerical stability of FlashAttention.
 

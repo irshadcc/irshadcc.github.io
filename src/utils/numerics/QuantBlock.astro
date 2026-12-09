@@ -1,0 +1,155 @@
+---
+// Block-wise absmax quantization of 64 Gaussian weights to a 4-bit code book. Top: each
+// weight (hollow circle) against its index, its dequantized value (filled dot) joined by a
+// short error line, and the code book's levels scaled to each block (faint lines). Bottom: how
+// often each of the code book's levels is used. Controls: code book (int4, FP4, NF4), scale
+// granularity (one scale for all 64 weights, or one per block of 16), and an outlier slider
+// that replaces weight #37 with a large value. Readouts: MSE over the other 63 weights, the
+// signal-to-quantization-noise ratio and the entropy of the code usage in bits (4 = every code
+// equally often). Logic in quantize.ts (checked against NumPy); NF4 and FP4 levels are the
+// bitsandbytes tables. Blocks are 16 here instead of QLoRA's 64 so that they can be seen.
+// Usage in .mdx:
+//   <QuantBlock codebook="nf4" blockSize={16} caption="..." />
+import "../sampling/sampling.css";
+
+interface Props {
+	codebook?: "int4" | "fp4" | "nf4";
+	/** 16 (four blocks) or 64 (one scale for everything). */
+	blockSize?: 16 | 64;
+	/** Starting outlier value for weight #37 (0 = no outlier). */
+	outlier?: number;
+	seed?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	codebook = "nf4",
+	blockSize = 16,
+	outlier = 0,
+	seed = 11,
+	title,
+	caption,
+} = Astro.props;
+---
+
+<figure class="smp-fig qb-fig" data-qb={JSON.stringify({ codebook, blockSize, outlier, seed })}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-legend">
+		<span><i class="dot qb-k-w"></i>weight</span>
+		<span><i class="dot qb-k-q"></i>dequantized value</span>
+		<span><i class="qb-k-lv"></i>levels of the block's code book × its scale</span>
+	</div>
+	<svg class="smp-svg qb-svg" viewBox="0 0 640 380" role="img" aria-label="Weights, their quantized values and code usage"></svg>
+	<div class="smp-controls">
+		<label>code book
+			<select class="qb-cb" aria-label="Code book">
+				<option value="int4" selected={codebook === "int4"}>int4 (uniform)</option>
+				<option value="fp4" selected={codebook === "fp4"}>FP4 (E2M1)</option>
+				<option value="nf4" selected={codebook === "nf4"}>NF4</option>
+			</select>
+		</label>
+		<label>scales
+			<select class="qb-bs" aria-label="Scale granularity">
+				<option value="64" selected={blockSize === 64}>one for all 64 weights</option>
+				<option value="16" selected={blockSize === 16}>one per block of 16</option>
+			</select>
+		</label>
+		<label class="smp-slider">w₃₇ = <strong class="v-out"></strong>
+			<input type="range" class="qb-out" min="0" max="12" step="0.5" value={outlier} aria-label="Outlier value" />
+		</label>
+	</div>
+	<div class="smp-metrics">
+		<div><span>MSE (other 63 weights)</span><strong class="m-mse"></strong></div>
+		<div><span>SQNR</span><strong class="m-snr"></strong></div>
+		<div><span>code entropy</span><strong class="m-h"></strong></div>
+		<div><span>scales</span><strong class="m-s"></strong></div>
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { axes, el, fmt } from "../sampling/plot";
+	import { CODEBOOKS, codeEntropy, gaussians, mse, quantize } from "./quantize";
+
+	const OUT = 37;
+
+	function attach(fig: HTMLElement) {
+		const cfg = JSON.parse(fig.dataset.qb!) as { codebook: string; blockSize: number; outlier: number; seed: number };
+		const svg = fig.querySelector<SVGSVGElement>("svg")!;
+		const cb = fig.querySelector<HTMLSelectElement>(".qb-cb")!;
+		const bs = fig.querySelector<HTMLSelectElement>(".qb-bs")!;
+		const out = fig.querySelector<HTMLInputElement>(".qb-out")!;
+		const base = gaussians(64, cfg.seed);
+		const set = (cls: string, text: string) => {
+			fig.querySelector(cls)!.textContent = text;
+		};
+
+		function draw() {
+			const levels = CODEBOOKS[cb.value];
+			const block = Number(bs.value);
+			const o = Number(out.value);
+			const w = base.slice();
+			if (o > 0) w[OUT] = o;
+			const q = quantize(w, levels, block);
+			svg.replaceChildren();
+			const top = Math.max(3, Math.max(...w.map(Math.abs)) * 1.08);
+			const A = axes(svg, { x: 48, y: 10, w: 572, h: 230 }, [-0.5, 63.5], [-top, top], { xLabel: "weight index", yLabel: "value", xTicks: 8 });
+			// Levels per block.
+			const gl = el("g", { class: "qb-levels" }, svg);
+			q.scales.forEach((s, b) => {
+				const x0 = A.sx(b * block - 0.5);
+				const x1 = A.sx((b + 1) * block - 0.5);
+				for (const l of levels) el("line", { x1: x0, x2: x1, y1: A.sy(l * s), y2: A.sy(l * s), class: "qb-lv" }, gl);
+				if (b > 0) el("line", { x1: x0, x2: x0, y1: A.box.y, y2: A.box.y + A.box.h, class: "qb-sep" }, gl);
+			});
+			const gp = el("g", {}, svg);
+			w.forEach((v, i) => {
+				const cx = A.sx(i);
+				el("line", { x1: cx, x2: cx, y1: A.sy(v), y2: A.sy(q.values[i]), class: "qb-err" }, gp);
+				el("circle", { cx, cy: A.sy(v), r: 3.2, class: i === OUT && o > 0 ? "qb-w out" : "qb-w" }, gp);
+				el("circle", { cx, cy: A.sy(q.values[i]), r: 2.2, class: "qb-q" }, gp);
+			});
+			// Code-usage histogram.
+			const counts = new Array(levels.length).fill(0);
+			for (const c of q.codes) counts[c]++;
+			const hb = { x: 48, y: 296, w: 572, h: 60 };
+			const cmax = Math.max(...counts, 1);
+			const bw = hb.w / levels.length;
+			el("text", { x: hb.x, y: hb.y - 8, class: "smp-note" }, svg, "how often each level is used (left = most negative)");
+			counts.forEach((c, k) => {
+				const h = (c / cmax) * hb.h;
+				el("rect", { x: hb.x + k * bw + 2, y: hb.y + hb.h - h, width: bw - 4, height: h, class: c === 0 ? "qb-bar zero" : "qb-bar" }, svg);
+				el("text", { x: hb.x + (k + 0.5) * bw, y: hb.y + hb.h + 12, class: "smp-tick", "text-anchor": "middle" }, svg, fmt(levels[k], 2));
+			});
+			const skip = o > 0 ? [OUT] : [];
+			const m = mse(q.values, w, skip);
+			const sig = w.reduce((s, v, i) => (skip.includes(i) ? s : s + v * v), 0) / (w.length - skip.length);
+			set(".m-mse", m.toFixed(4));
+			set(".m-snr", `${(10 * Math.log10(sig / m)).toFixed(1)} dB`);
+			set(".m-h", `${codeEntropy(q.codes, levels.length).toFixed(2)} of 4 bits`);
+			set(".m-s", q.scales.map((s) => s.toFixed(2)).join(", "));
+			set(".v-out", o > 0 ? fmt(o, 1) : `off (${fmt(base[OUT], 2)})`);
+		}
+		for (const c of [cb, bs]) c.addEventListener("change", draw);
+		out.addEventListener("input", draw);
+		draw();
+	}
+	document.querySelectorAll<HTMLElement>(".qb-fig").forEach(attach);
+</script>
+
+<style is:global>
+	.qb-fig { --qb-q: #d9822b; }
+	@media (prefers-color-scheme: dark) { .qb-fig { --qb-q: #f0a860; } }
+	.qb-fig .qb-lv { stroke: var(--faint); stroke-width: 0.8; }
+	.qb-fig .qb-sep { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+	.qb-fig .qb-err { stroke: var(--qb-q); stroke-width: 1.2; }
+	.qb-fig .qb-w { fill: var(--bg); stroke: var(--accent); stroke-width: 1.4; }
+	.qb-fig .qb-w.out { stroke: var(--smp-bad); stroke-width: 2; }
+	.qb-fig .qb-q { fill: var(--qb-q); }
+	.qb-fig .qb-bar { fill: var(--accent); opacity: 0.75; }
+	.qb-fig .qb-bar.zero { opacity: 0; }
+	.qb-fig .qb-k-w { background: var(--bg); box-shadow: inset 0 0 0 1.5px var(--accent); }
+	.qb-fig .qb-k-q { background: var(--qb-q); }
+	.qb-fig .qb-k-lv { border-color: var(--faint); }
+</style>

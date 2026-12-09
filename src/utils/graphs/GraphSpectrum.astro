@@ -1,0 +1,446 @@
+---
+// A small graph with a signal on its nodes, in one of four modes (logic in graphSpectrum.ts):
+//   mode="eigen":  nodes coloured by the Laplacian eigenvector u_k chosen with the λ buttons
+//                  (blue > 0, red < 0, stronger = larger); edges whose ends differ in sign are
+//                  drawn thick. Readouts: λ_k, uᵀLu and the number of sign-changing edges.
+//   mode="filter": the heat filter y = U exp(−τΛ) Uᵀ x applied to `signal`; a τ slider, the graph
+//                  coloured by y, and bars of the graph Fourier coefficients before (grey) and
+//                  after (blue) with the filter response exp(−τλ) as a line.
+//   mode="smooth": step-through of repeated GCN propagation x ← D̂^{-1/2}(A + I)D̂^{-1/2} x for
+//                  `steps` steps; a trace of the spread of x_i / √d̂_i shows oversmoothing.
+//   mode="signal": just the graph with `signal` printed on and colouring its nodes (no controls).
+//   mode="wl":     step-through of 1-Weisfeiler–Leman colour refinement on `graphs` (two graphs
+//                  side by side, colours shared), with each graph's colour histogram.
+// Usage in .mdx:
+//   <GraphSpectrum mode="eigen" k={1} />
+//   <GraphSpectrum mode="filter" tau={1} />
+//   <GraphSpectrum mode="smooth" steps={32} />
+//   <GraphSpectrum mode="wl" graphs={[twoTriangles, sixCycle]} />
+import Player from "../sampling/Player.astro";
+import "../sampling/sampling.css";
+import { type GraphSpec, exampleGraph, exampleSignal } from "./graphSpectrum";
+
+interface Props {
+	mode?: "eigen" | "filter" | "smooth" | "wl" | "signal";
+	graph?: GraphSpec;
+	/** Two graphs for mode="wl". */
+	graphs?: GraphSpec[];
+	signal?: number[];
+	/** Starting eigenvector index (eigen mode). */
+	k?: number;
+	/** Starting filter strength (filter mode). */
+	tau?: number;
+	/** Number of propagation steps (smooth mode). */
+	steps?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	mode = "eigen",
+	graph = exampleGraph,
+	graphs = [],
+	signal = exampleSignal,
+	k = 1,
+	tau = 1,
+	steps = 32,
+	title,
+	caption,
+} = Astro.props;
+if (mode === "wl" && graphs.length !== 2)
+	throw new Error("GraphSpectrum: mode='wl' needs graphs={[g1, g2]}");
+if (mode !== "wl" && signal.length !== graph.n)
+	throw new Error("GraphSpectrum: signal length must equal graph.n");
+const data = JSON.stringify({ mode, graph, graphs, signal, k, tau, steps });
+const svgH =
+	mode === "eigen" || mode === "signal" ? 260 : mode === "wl" ? 250 : 430;
+---
+
+<figure class="smp-fig gs-fig" data-gs={data}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-legend">
+		{
+			mode === "wl" ? (
+				<span>node colour = 1-WL colour class (the number inside)</span>
+			) : (
+				<>
+					{mode === "signal" ? (
+						<span>darker node = larger value; the number beside a node is its value</span>
+					) : (
+						<>
+							<span><i class="box gs-k-pos"></i>positive value</span>
+							<span><i class="box gs-k-neg"></i>negative value</span>
+						</>
+					)}
+					{mode === "eigen" && <span><i class="gs-k-cut"></i>edge whose ends differ in sign</span>}
+					{mode === "filter" && <><span><i class="box gs-k-before"></i>x̂ₖ before</span><span><i class="box gs-k-after"></i>ŷₖ after</span><span><i class="gs-k-resp"></i>response e^(−τλ)</span></>}
+				</>
+			)
+		}
+	</div>
+	<svg class="smp-svg gs-svg" viewBox={`0 0 640 ${svgH}`} role="img" aria-label="Graph with a signal on its nodes"></svg>
+	<div class="smp-controls">
+		{mode === "eigen" && <div class="gs-buttons" role="group" aria-label="Choose an eigenvector"></div>}
+		{
+			mode === "filter" && (
+				<label class="smp-slider">τ = <strong class="v-tau" />
+					<input type="range" class="i-tau" min="0" max="3" step="0.05" value={tau} aria-label="Filter strength τ" />
+				</label>
+			)
+		}
+		{(mode === "smooth" || mode === "wl") && <Player />}
+	</div>
+	<div class="smp-metrics"></div>
+	{(mode === "smooth" || mode === "wl") && <p class="smp-narration gs-narration"></p>}
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { el, fmt, bindPlayer } from "../sampling/plot";
+	import {
+		colourHistogram,
+		degrees,
+		dirichlet,
+		type GraphSpec,
+		gcnSmoothing,
+		heatFilter,
+		laplacian,
+		symmetricEigen,
+		wlRefine,
+	} from "./graphSpectrum";
+
+	interface Cfg {
+		mode: "eigen" | "filter" | "smooth" | "wl" | "signal";
+		graph: GraphSpec;
+		graphs: GraphSpec[];
+		signal: number[];
+		k: number;
+		tau: number;
+		steps: number;
+	}
+	const SUB = "₀₁₂₃₄₅₆₇₈₉";
+	const sub = (i: number) => String(i).split("").map((d) => SUB[Number(d)]).join("");
+
+	function attach(fig: HTMLElement) {
+		const cfg = JSON.parse(fig.dataset.gs!) as Cfg;
+		const svg = fig.querySelector<SVGSVGElement>("svg")!;
+		const metrics = fig.querySelector<HTMLElement>(".smp-metrics")!;
+		const narration = fig.querySelector<HTMLElement>(".gs-narration");
+		const g = cfg.graph;
+		const eig = cfg.mode === "wl" ? undefined : symmetricEigen(laplacian(g));
+
+		const setMetrics = (items: [string, string][]) => {
+			metrics.replaceChildren();
+			for (const [k, v] of items) {
+				const d = document.createElement("div");
+				const s = document.createElement("span");
+				s.textContent = k;
+				const b = document.createElement("strong");
+				b.textContent = v;
+				d.append(s, b);
+				metrics.append(d);
+			}
+		};
+
+		/** Draw a graph in a box; values colour nodes (signed) or colours pick a categorical class. */
+		function drawGraph(
+			parent: Element,
+			gr: GraphSpec,
+			box: { x: number; y: number; w: number; h: number },
+			opts: { values?: number[]; scale?: number; classes?: number[]; cut?: boolean; label?: string },
+		) {
+			const gg = el("g", {}, parent);
+			const pad = 22;
+			const px = (i: number) => box.x + pad + gr.pos[i][0] * (box.w - 2 * pad);
+			const py = (i: number) => box.y + pad + gr.pos[i][1] * (box.h - 2 * pad);
+			for (const [i, j] of gr.edges) {
+				const cut = opts.cut && opts.values && opts.values[i] * opts.values[j] < -1e-12;
+				el("line", { x1: px(i), y1: py(i), x2: px(j), y2: py(j), class: cut ? "gs-edge cut" : "gs-edge" }, gg);
+			}
+			for (let i = 0; i < gr.n; i++) {
+				const node = el("g", {}, gg);
+				let cls = "gs-node";
+				let style = "";
+				if (opts.classes) {
+					cls += ` c${opts.classes[i] % 8}`;
+				} else if (opts.values) {
+					const v = opts.values[i];
+					const a = Math.min(1, Math.abs(v) / (opts.scale || 1));
+					cls += Math.abs(v) < 1e-9 ? " zero" : v > 0 ? " pos" : " neg";
+					style = `fill-opacity:${(0.12 + 0.88 * a).toFixed(3)}`;
+				}
+				el("circle", { cx: px(i), cy: py(i), r: 14, class: cls, style }, node);
+				el("text", { x: px(i), y: py(i) + 4, class: "gs-id", "text-anchor": "middle" }, node, opts.classes ? String(opts.classes[i]) : String(i));
+				if (opts.values) {
+					const at = gr.labelAt?.[i] ?? (gr.pos[i][1] > 0.7 ? "above" : "below");
+					const lx = at === "left" ? px(i) - 19 : at === "right" ? px(i) + 19 : px(i);
+					const ly = at === "above" ? py(i) - 20 : at === "below" ? py(i) + 28 : py(i) + 4;
+					const anchor = at === "left" ? "end" : at === "right" ? "start" : "middle";
+					el("text", { x: lx, y: ly, class: "smp-text gs-val", "text-anchor": anchor }, node, fmt(opts.values[i], 2));
+				}
+				const t = el("title", {}, node);
+				t.textContent = opts.values ? `node ${i}: ${fmt(opts.values[i], 3)}` : `node ${i}: colour ${opts.classes?.[i]}`;
+			}
+			if (opts.label) el("text", { x: box.x + box.w / 2, y: box.y + box.h + 4, class: "smp-text", "text-anchor": "middle" }, gg, opts.label);
+		}
+
+		if (cfg.mode === "signal") {
+			drawGraph(svg, g, { x: 10, y: 6, w: 620, h: 246 }, { values: cfg.signal, scale: Math.max(...cfg.signal.map(Math.abs)) });
+			metrics.remove();
+		}
+
+		if (cfg.mode === "eigen" && eig) {
+			const wrap = fig.querySelector<HTMLElement>(".gs-buttons")!;
+			let cur = Math.min(Math.max(cfg.k, 0), g.n - 1);
+			const draw = () => {
+				svg.replaceChildren();
+				const u = eig.vectors[cur];
+				drawGraph(svg, g, { x: 10, y: 6, w: 620, h: 246 }, { values: u, scale: Math.max(...u.map(Math.abs)), cut: true });
+				const cuts = g.edges.filter(([i, j]) => u[i] * u[j] < -1e-12).length;
+				setMetrics([
+					[`eigenvalue λ${sub(cur)}`, fmt(eig.values[cur], 3)],
+					["uᵀLu = Σ edges (uᵢ − uⱼ)²", fmt(dirichlet(g, u), 3)],
+					["edges that change sign", `${cuts} of ${g.edges.length}`],
+				]);
+				for (const b of wrap.querySelectorAll("button")) b.classList.toggle("on", Number(b.dataset.k) === cur);
+			};
+			eig.values.forEach((v, i) => {
+				const b = document.createElement("button");
+				b.type = "button";
+				b.className = "smp-btn";
+				b.dataset.k = String(i);
+				b.textContent = `λ${sub(i)} = ${fmt(v, 2)}`;
+				b.addEventListener("click", () => {
+					cur = i;
+					draw();
+				});
+				wrap.append(b);
+			});
+			draw();
+		}
+
+		if (cfg.mode === "filter" && eig) {
+			const input = fig.querySelector<HTMLInputElement>(".i-tau")!;
+			const scale = Math.max(...cfg.signal.map(Math.abs));
+			const draw = () => {
+				const tau = Number(input.value);
+				const r = heatFilter(eig, cfg.signal, tau);
+				svg.replaceChildren();
+				drawGraph(svg, g, { x: 10, y: 4, w: 620, h: 236 }, { values: r.y, scale });
+				// Spectrum bars.
+				const top = 262;
+				const h = 130;
+				const left = 56;
+				const right = 620;
+				const maxC = Math.max(...r.xh.map(Math.abs), 1e-9);
+				const zeroY = top + h / 2;
+				const yv = (c: number) => zeroY - (c / maxC) * (h / 2);
+				const slot = (right - left) / g.n;
+				const gg = el("g", {}, svg);
+				el("line", { x1: left, x2: right, y1: zeroY, y2: zeroY, class: "gs-axis" }, gg);
+				el("text", { x: left - 6, y: top + 4, class: "smp-tick", "text-anchor": "end" }, gg, fmt(maxC, 2));
+				el("text", { x: left - 6, y: zeroY + 3, class: "smp-tick", "text-anchor": "end" }, gg, "0");
+				el("text", { x: left - 6, y: top + h + 2, class: "smp-tick", "text-anchor": "end" }, gg, fmt(-maxC, 2));
+				const resp: string[] = [];
+				eig.values.forEach((lam, kk) => {
+					const cx = left + slot * (kk + 0.5);
+					const bw = slot * 0.3;
+					const bar = (c: number, x: number, cls: string, tip: string) => {
+						const y0 = Math.min(zeroY, yv(c));
+						const rect = el("rect", { x, y: y0, width: bw, height: Math.max(0.5, Math.abs(yv(c) - zeroY)), class: cls }, gg);
+						const t = el("title", {}, rect);
+						t.textContent = tip;
+					};
+					bar(r.xh[kk], cx - bw - 1, "gs-bar-before", `x̂${sub(kk)} = ${fmt(r.xh[kk], 3)}`);
+					bar(r.yh[kk], cx + 1, "gs-bar-after", `ŷ${sub(kk)} = ${fmt(r.yh[kk], 3)} (× ${fmt(Math.exp(-tau * lam), 3)})`);
+					el("text", { x: cx, y: top + h + 16, class: "smp-tick", "text-anchor": "middle" }, gg, `λ${sub(kk)}=${fmt(lam, 2)}`);
+					resp.push(`${cx},${zeroY - Math.exp(-tau * lam) * (h / 2)}`);
+				});
+				el("polyline", { points: resp.join(" "), class: "gs-resp" }, gg);
+				el("text", { x: right, y: top - 6, class: "smp-note", "text-anchor": "end" }, gg, "graph Fourier coefficients; the dashed line is e^(−τλ), from 1 at the top to 0 on the axis");
+				fig.querySelector(".v-tau")!.textContent = fmt(tau, 2);
+				setMetrics([
+					["xᵀLx before", fmt(dirichlet(g, cfg.signal), 3)],
+					["yᵀLy after", fmt(dirichlet(g, r.y), 3)],
+					["mean of y (kept: λ₀ = 0)", fmt(r.y.reduce((s, v) => s + v, 0) / g.n, 3)],
+				]);
+			};
+			input.addEventListener("input", draw);
+			draw();
+		}
+
+		if (cfg.mode === "smooth") {
+			const xs = gcnSmoothing(g, cfg.signal, cfg.steps);
+			const dh = degrees(g).map((d) => d + 1);
+			const spread = xs.map((x) => {
+				const r = x.map((v, i) => v / Math.sqrt(dh[i]));
+				return Math.max(...r) - Math.min(...r);
+			});
+			const scale = Math.max(...cfg.signal.map(Math.abs));
+			let cur = 0;
+			const draw = () => {
+				svg.replaceChildren();
+				drawGraph(svg, g, { x: 10, y: 4, w: 620, h: 236 }, { values: xs[cur], scale });
+				// Spread trace.
+				const top = 262;
+				const h = 130;
+				const left = 56;
+				const right = 620;
+				const gg = el("g", {}, svg);
+				const X = (k: number) => left + (k / cfg.steps) * (right - left);
+				const Y = (v: number) => top + h - (v / spread[0]) * h;
+				el("line", { x1: left, x2: right, y1: top + h, y2: top + h, class: "gs-axis" }, gg);
+				el("line", { x1: left, x2: left, y1: top, y2: top + h, class: "gs-axis" }, gg);
+				el("text", { x: left - 6, y: top + 4, class: "smp-tick", "text-anchor": "end" }, gg, fmt(spread[0], 2));
+				el("text", { x: left - 6, y: top + h + 3, class: "smp-tick", "text-anchor": "end" }, gg, "0");
+				for (const kk of [0, Math.round(cfg.steps / 4), Math.round(cfg.steps / 2), Math.round((3 * cfg.steps) / 4), cfg.steps]) {
+					el("text", { x: X(kk), y: top + h + 14, class: "smp-tick", "text-anchor": "middle" }, gg, String(kk));
+				}
+				el("text", { x: (left + right) / 2, y: top + h + 28, class: "smp-note", "text-anchor": "middle" }, gg, "propagation steps k");
+				el("text", { x: right, y: top - 6, class: "smp-note", "text-anchor": "end" }, gg, "spread of xᵢ / √d̂ᵢ (max − min): 0 means every node carries the same information");
+				el("polyline", { points: spread.map((v, kk) => `${X(kk)},${Y(v)}`).join(" "), class: "gs-trace-all" }, gg);
+				el("polyline", { points: spread.slice(0, cur + 1).map((v, kk) => `${X(kk)},${Y(v)}`).join(" "), class: "gs-trace" }, gg);
+				el("circle", { cx: X(cur), cy: Y(spread[cur]), r: 4, class: "gs-dot" }, gg);
+				setMetrics([
+					["step k", String(cur)],
+					["x₀ (cycle) vs x₅ (triangle)", `${fmt(xs[cur][0], 3)} vs ${fmt(xs[cur][5], 3)}`],
+					["spread of xᵢ / √d̂ᵢ", fmt(spread[cur], 3)],
+				]);
+				if (narration)
+					narration.textContent =
+						cur === 0
+							? "k = 0: the input signal, positive on the 4-cycle and negative on the triangle side."
+							: `k = ${cur}: each node now averages its ${cur}-hop neighbourhood (weighted by degree). The two sides are ${spread[cur] > 0.3 * spread[0] ? "still clearly apart" : spread[cur] > 0.05 * spread[0] ? "converging" : "almost indistinguishable"}.`;
+			};
+			bindPlayer(
+				fig,
+				(dir) => {
+					const next = cur + dir;
+					if (next < 0 || next > cfg.steps) return false;
+					cur = next;
+					draw();
+					return true;
+				},
+				() => {
+					cur = 0;
+					draw();
+				},
+				250,
+			);
+			draw();
+		}
+
+		if (cfg.mode === "wl") {
+			const rounds = wlRefine(cfg.graphs);
+			let cur = 0;
+			const draw = () => {
+				svg.replaceChildren();
+				const cols = rounds[cur];
+				cfg.graphs.forEach((gr, gi) => {
+					drawGraph(svg, gr, { x: 10 + gi * 315, y: 2, w: 305, h: 220 }, { classes: cols[gi], label: gr.name });
+				});
+				const hists = cols.map(colourHistogram);
+				const same = hists[0] === hists[1];
+				const last = cur === rounds.length - 1;
+				setMetrics([
+					["round", `${cur} of ${rounds.length - 1}`],
+					[`${cfg.graphs[0].name ?? "graph 1"} colours`, hists[0]],
+					[`${cfg.graphs[1].name ?? "graph 2"} colours`, hists[1]],
+				]);
+				if (narration)
+					narration.textContent =
+						cur === 0
+							? "Round 0: every node starts with the same colour."
+							: `Round ${cur}: each node's new colour encodes its old colour and the multiset of its neighbours' colours. ${
+									last
+										? same
+											? "No colour class splits any more, so the colouring is stable. Both graphs have the same histogram, so 1-WL cannot tell them apart."
+											: "No colour class splits any more. The histograms differ, so the graphs are certainly not isomorphic."
+										: same
+											? "The histograms still match."
+											: "The histograms differ, so the graphs are certainly not isomorphic."
+								}`;
+			};
+			bindPlayer(
+				fig,
+				(dir) => {
+					const next = cur + dir;
+					if (next < 0 || next >= rounds.length) return false;
+					cur = next;
+					draw();
+					return true;
+				},
+				() => {
+					cur = 0;
+					draw();
+				},
+				900,
+			);
+			draw();
+		}
+	}
+	document.querySelectorAll<HTMLElement>(".gs-fig").forEach(attach);
+</script>
+
+<style is:global>
+	.gs-fig {
+		--gs-pos: #2f6fb3;
+		--gs-neg: #c4473a;
+		--gs-c0: #d9d4c7;
+		--gs-c1: #8fb8de;
+		--gs-c2: #f2b27a;
+		--gs-c3: #9ccf9a;
+		--gs-c4: #d39bd0;
+		--gs-c5: #f0d36b;
+		--gs-c6: #9ad3cf;
+		--gs-c7: #e89a9a;
+	}
+	@media (prefers-color-scheme: dark) {
+		.gs-fig {
+			--gs-pos: #6aa7e8;
+			--gs-neg: #ec7a6c;
+			--gs-c0: #5a564d;
+			--gs-c1: #3f6f9c;
+			--gs-c2: #a8693a;
+			--gs-c3: #4f8a4d;
+			--gs-c4: #8a4f87;
+			--gs-c5: #9a8530;
+			--gs-c6: #3f8a86;
+			--gs-c7: #9c4f4f;
+		}
+	}
+	.gs-fig .gs-axis {
+		stroke: var(--muted);
+		stroke-width: 0.8;
+	}
+	.gs-fig .gs-edge { stroke: var(--muted); stroke-width: 1.4; }
+	.gs-fig .gs-edge.cut { stroke: var(--text); stroke-width: 3.2; }
+	.gs-fig .gs-node { stroke: var(--text); stroke-width: 1; fill: var(--surface); }
+	.gs-fig .gs-node.pos { fill: var(--gs-pos); }
+	.gs-fig .gs-node.neg { fill: var(--gs-neg); }
+	.gs-fig .gs-node.zero { fill: var(--surface); }
+	.gs-fig .gs-node.c0 { fill: var(--gs-c0); }
+	.gs-fig .gs-node.c1 { fill: var(--gs-c1); }
+	.gs-fig .gs-node.c2 { fill: var(--gs-c2); }
+	.gs-fig .gs-node.c3 { fill: var(--gs-c3); }
+	.gs-fig .gs-node.c4 { fill: var(--gs-c4); }
+	.gs-fig .gs-node.c5 { fill: var(--gs-c5); }
+	.gs-fig .gs-node.c6 { fill: var(--gs-c6); }
+	.gs-fig .gs-node.c7 { fill: var(--gs-c7); }
+	.gs-fig .gs-id { font-size: 11px; font-weight: 600; fill: var(--text); paint-order: stroke; stroke: var(--bg); stroke-width: 2.5px; pointer-events: none; }
+	.gs-fig .gs-val { font-size: 11px; }
+	.gs-fig .gs-bar-before { fill: var(--muted); fill-opacity: 0.55; }
+	.gs-fig .gs-bar-after { fill: var(--gs-pos); }
+	.gs-fig .gs-resp { fill: none; stroke: var(--gs-neg); stroke-width: 1.5; stroke-dasharray: 4 3; }
+	.gs-fig .gs-trace-all { fill: none; stroke: var(--faint); stroke-width: 1.2; }
+	.gs-fig .gs-trace { fill: none; stroke: var(--gs-pos); stroke-width: 2; }
+	.gs-fig .gs-dot { fill: var(--gs-pos); }
+	.gs-fig .gs-buttons { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+	.gs-fig .gs-buttons .smp-btn.on { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+	.gs-fig .gs-k-pos { background: var(--gs-pos); }
+	.gs-fig .gs-k-neg { background: var(--gs-neg); }
+	.gs-fig .gs-k-before { background: var(--muted); opacity: 0.55; }
+	.gs-fig .gs-k-after { background: var(--gs-pos); }
+	.gs-fig .gs-k-cut { border-top: 3px solid var(--text); }
+	.gs-fig .gs-k-resp { border-top: 2px dashed var(--gs-neg); }
+</style>
