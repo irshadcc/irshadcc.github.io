@@ -1,0 +1,800 @@
+---
+title: "Why Rollout and Training Disagree, and How RL-Kernel Makes Them Agree"
+description: "Same weights, same tokens, different log-probabilities: where the train/rollout mismatch in LLM reinforcement learning comes from in vLLM and Megatron, and how RL-Kernel's kernels and collectives remove it bit for bit."
+date: 2026-12-11
+tags: [Distributed training, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import ReductionTree from "../../utils/rl/ReductionTree.astro";
+import {
+	rlStepParticipants,
+	rlStepMessages,
+	rlkArchNodes,
+	rlkArchEdges,
+	ipcParticipants,
+	ipcMessages,
+} from "../../utils/rl/rlMismatchFigures";
+
+## Background
+
+Reinforcement learning (RL) post-training of a large language model runs the same network twice.
+A **rollout engine** such as vLLM generates answers token by token and records the probability it
+gave to every token it sampled. A **training engine** such as Megatron-LM then runs the same
+weights over the same tokens, recomputes those probabilities and takes a gradient step. Algorithms
+like PPO and GRPO ([covered here](/blog/reinforcement-learning-and-llm-alignment/)) compare the
+two numbers through an importance ratio, and before any update that ratio should be exactly 1.
+
+It is not. With identical weights and identical tokens, the two engines return log-probabilities
+that differ, typically in the second or third decimal place. This gap is called the
+**train/rollout mismatch** (also training–inference mismatch). It quietly turns an on-policy
+algorithm into an off-policy one, shifts the clipped objective and has been linked to training
+collapse.<Sidenote>The VeXact study builds a rollout engine with zero mismatch against FSDP and shows that small token-level disagreements alone can collapse training ([arXiv 2605.14220](https://arxiv.org/html/2605.14220)).</Sidenote>
+Corrections such as truncated importance sampling treat the symptom. **RL-Kernel**
+([RL-Align/RL-Kernel](https://github.com/RL-Align/RL-Kernel)) removes the cause: both engines call
+the same kernels and collectives, and the log-probabilities match bit for bit.
+
+This post covers, in order: where the two log-probabilities come from in an RL step; why
+mathematically equal computations give different floating-point results; the exact places in vLLM
+and Megatron where the two engines diverge, with code; a small model that shows how those
+differences compound; and then RL-Kernel itself, its contract, kernels, collectives and engine
+integration. Code links are pinned to RL-Kernel
+[`ea0528a`](https://github.com/RL-Align/RL-Kernel/tree/ea0528a8762eeac6341f072401c0681bbc605f3e),
+vLLM [v0.16.0](https://github.com/vllm-project/vllm/tree/v0.16.0) (the version RL-Kernel's CUDA
+companion patch uses) and vime
+[`f624df3`](https://github.com/vllm-project/vime/tree/f624df3f437c92fffa99ec072a20e088e687f476).
+
+## One RL step, two log-probabilities
+
+**vime** is the orchestrator RL-Kernel integrates with: it drives vLLM for rollout and Megatron
+for training and moves weights between them. Step through one iteration below and watch where
+each log-probability is produced.
+
+<SequenceSteps participants={rlStepParticipants} messages={rlStepMessages} step={6} title="One synchronous RL step in vime" />
+
+The rollout engine samples token $a_t$ after prefix $h_t$ from its policy $\mu$ and records
+
+$$
+\ell^{\mathrm{R}}_t = \log \mu(a_t \mid h_t).
+$$
+
+The training engine rescores the same token with the same weight version:
+
+$$
+\ell^{\mathrm{T}}_t = \log q(a_t \mid h_t).
+$$
+
+Write the gap as $\delta_t = \ell^{\mathrm{T}}_t - \ell^{\mathrm{R}}_t$. The importance ratio is
+
+$$
+\rho_t = \frac{q(a_t \mid h_t)}{\mu(a_t \mid h_t)} = e^{\delta_t},
+$$
+
+and PPO and GRPO use it inside the **clipped objective**
+
+$$
+J_t = \min\!\left(\rho_t \hat A_t,\ \operatorname{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\,\hat A_t\right),
+$$
+
+where $\hat A_t$ is the advantage. In exact arithmetic $q = \mu$ before the first update, so
+$\delta_t = 0$, $\rho_t = 1$ and the clip never triggers. A nonzero $\delta_t$ looks to the
+optimizer exactly like a policy change that never happened.
+
+How large does it need to be to matter? With $\epsilon = 0.2$, the upper clip starts at
+$\delta_t = \log 1.2 = 0.182$ and the lower clip at $\log 0.8 = -0.223$. A typical mismatch of
+$\delta_t = 0.02$ gives $\rho_t = e^{0.02} = 1.0202$: a 2% reweighting of that token's gradient,
+in a direction unrelated to the reward. vime reports the mean absolute gap as
+`train_rollout_logprob_abs_diff`; RL-Kernel's own benchmark measured 0.020 to 0.027 on
+Qwen3-30B-A3B with vime's native path.<Sidenote>Table "Stability and Sanity Signals" in RL-Kernel's [linear_logp announcement](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/blog/2026-07-08-announcing-rl-kernel-linear-logp-for-vime.md): abs_diff 0.02668, 0.02264 and 0.02034 for three batch configurations.</Sidenote>
+The tails are larger, and a token near a clip boundary can flip branches.
+
+The gap enters training in one of two ways, depending on a flag. vime picks the "old" policy
+log-probabilities at
+[`loss.py:1161`](https://github.com/vllm-project/vime/blob/f624df3f437c92fffa99ec072a20e088e687f476/vime/backends/megatron_utils/loss.py#L1161):
+
+```python
+old_log_probs = batch["rollout_log_probs"] if args.use_rollout_logprobs else batch.get("log_probs")
+```
+
+With `--use-rollout-logprobs`, $\ell^{\mathrm{R}}$ goes straight into the ratio and $\delta_t$ is
+the spurious policy shift. Without it, training recomputes the old log-probabilities itself, so the
+ratio starts at 1, but the samples still came from $\mu$, not $q$: the update is silently
+off-policy by $\delta_t$. Either way the gap has to be corrected for or removed. RL-Kernel
+removes it.
+
+## Why the same model gives different numbers
+
+### Floating-point addition is not associative
+
+Every number here is stored in finite precision. **BF16** keeps 8 significant bits; **FP32** keeps
+24 ([floating point in detail](/blog/floating-point-and-quantization/)). Write $\mathrm{fl}(\cdot)$
+for "round to the nearest BF16". Then
+
+$$
+\mathrm{fl}\big(\mathrm{fl}(1 + 2^{-8}) + 2^{-8}\big) = 1,
+\qquad
+\mathrm{fl}\big(1 + \mathrm{fl}(2^{-8} + 2^{-8})\big) = 1 + 2^{-7} = 1.0078125.
+$$
+
+Check the first one: $1 + 2^{-8}$ lies exactly halfway between the BF16 neighbours $1$ and
+$1 + 2^{-7}$, and round-to-nearest-even picks $1$. Adding $2^{-8}$ again rounds back to $1$. In
+the second, $2^{-8} + 2^{-8} = 2^{-7}$ is exact and $1 + 2^{-7}$ is representable. Same three
+numbers, different parentheses, different answer.<Sidenote>Computed with a NumPy emulation of BF16 round-to-nearest-even on the FP32 bit pattern, the same rounding `__float2bfloat16` performs. Every number in this post comes from such scripts; no GPU was used.</Sidenote>
+
+So the weights fix *which* numbers are added. They do not fix *in which order*, *in which
+precision* or *where the result is rounded*. Those choices belong to the kernel, and the two
+engines choose differently.
+
+### A transformer is a stack of reductions
+
+A **reduction** combines many values into one: a sum, a max. Almost every layer of a transformer is
+one, along a different axis:
+
+| Operation | Reduces over | What partitions the reduction |
+| --- | --- | --- |
+| RMSNorm | hidden dimension | threads per block |
+| GEMM (linear layer) | input features $K$ | K tiles, split-K, row-parallel TP |
+| All-reduce / reduce-scatter | ranks | the collective's algorithm |
+| Attention | visible keys | key blocks, split-KV, context parallelism |
+| Log-softmax for $\log p$ | vocabulary | vocabulary shards (TP), kernel tiles |
+
+In exact arithmetic, any partition gives the same sum. In BF16 or FP32, each partition is a
+different parenthesisation, so a different result. And a difference does not stay local: RMSNorm
+and softmax turn one reduced statistic into a scale applied to the whole row, so one changed bit in
+$\sum x_i^2$ rescales the entire hidden vector.
+
+## Where the mismatch occurs in the code
+
+This section walks the forward pass of a dense model like Qwen3 and points at the line in each
+engine where the arithmetic differs. Two kinds of difference show up. Some are **across engines**:
+vLLM and Megatron simply implement the operation differently. Others are **within one engine**:
+vLLM picks a different algorithm depending on how many tokens are in the batch, so the same request
+is computed differently depending on its neighbours.
+
+### RMSNorm: thread count depends on the batch, and two roundings
+
+vLLM's RMSNorm kernel launches one block per token. Each thread sums the squares of a strided
+subset of the row, then the block reduces the partial sums. The block size is chosen from the
+*number of tokens* in the batch
+([`layernorm_kernels.cu:256`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/csrc/layernorm_kernels.cu#L256)):
+
+```cpp
+const int max_block_size = (num_tokens < 256) ? 1024 : 256;
+dim3 block(std::min(hidden_size, max_block_size));
+```
+
+With hidden size 4096 and 1024 threads, each thread sums 4 squares; with 256 threads, 16. The
+partial sums differ, so the tree above them adds different numbers, and the sum of squares for the
+*same* token changes when the batch crosses 256 tokens. A decode step with 64 requests and a prefill
+of 2000 tokens compute the same row differently.
+
+The second difference is where the result is rounded. vLLM's fused residual-add kernel ends with
+([`layernorm_kernels.cu:176`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/csrc/layernorm_kernels.cu#L176)):
+
+```cpp
+float x = (float)residual[blockIdx.x * hidden_size + idx];
+input[blockIdx.x * input_stride + idx] =
+    ((scalar_t)(x * s_variance)) * weight[idx];
+```
+
+`x * s_variance` is rounded to BF16 *before* the multiply by `weight`, and the product is rounded
+again. A kernel that computes `x * rstd * weight` in FP32 and rounds once (RL-Kernel's
+[`rmsnorm_fwd_kernel`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/norm/rmsnorm.cu#L106)
+does) is a different function.
+
+Here is how much each effect matters, for 200 random rows of width 4096 (BF16 inputs with standard
+deviation 2, weights near 1):
+
+| Change | Rows or elements that differ |
+| --- | ---: |
+| FP32 sum of squares, 1024 vs 256 threads | 65 of 200 rows |
+| `rstd` (FP32) after that | 65 of 200 rows |
+| BF16 outputs, 1024 vs 256 threads | 29 of 819,200 elements (1 row) |
+| BF16 outputs, two roundings vs one | 210,852 of 819,200 elements (25.7%) |
+
+Two lessons. The batch-dependent tree changes the FP32 statistic often, but the final BF16 rounding
+hides most of it; only 1 row in 200 changed visibly. The placement of one rounding step changes a
+quarter of all outputs. Both are mismatches; the second is the larger one.<Sidenote>The thread partials and block tree follow the kernel and CUB's warp-shuffle reduction (pairs within a warp, then warp totals in order); the exact CUB order on hardware may differ in detail, which does not change the point. Script: per-thread strided FP32 sums, then the tree.</Sidenote>
+
+### GEMM: kernel heuristics and split-K
+
+A linear layer is a GEMM, $C = AB$ with $A$ of shape $M \times K$. Each output is a dot product of
+length $K$. cuBLAS and cuBLASLt pick a kernel from the problem shape: tile sizes, and whether to use
+**split-K**, which cuts the $K$ loop across several thread blocks and adds their FP32 partial
+sums at the end. $M$ is the number of tokens in the batch, so rollout (small $M$ in decode, large in
+prefill) and training (large packed $M$) generally run different kernels on the same weights.
+
+How often does that change a BF16 output? For 2000 random dot products with $K = 4096$:
+
+| Scheme | BF16 results different from one FP32 pass |
+| --- | ---: |
+| split-K = 4, FP32 partials, round once | 2 of 2000 (0.1%) |
+| row-parallel TP = 4, BF16 partials, NCCL-style ring | 978 of 2000 (48.9%) |
+| row-parallel TP = 4, BF16 partials, vLLM one-stage all-reduce | 797 of 2000 (39.9%) |
+| NCCL ring vs vLLM one-stage (training vs rollout at TP = 4) | 656 of 2000 (32.8%) |
+
+Split-K with FP32 partials rarely changes the final BF16 value: the partials keep 24 bits and only
+the last rounding matters. Rounding each rank's partial to BF16 before the cross-rank sum is what
+makes results diverge, and that is exactly what tensor parallelism does.
+
+### Tensor-parallel all-reduce: an algorithm chosen by message size
+
+In a **row-parallel** layer (attention output projection, MLP down projection) each of the TP
+ranks owns a slice of $K$, computes a partial $C^{(r)}$ in BF16, and an **all-reduce** sums the
+partials ([collectives in detail](/blog/collective-communication/)). The sum over ranks is the last
+level of the same dot product, so its order is part of the result.
+
+vLLM tries several all-reduce implementations in turn
+([`cuda_communicator.py:130`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/vllm/distributed/device_communicators/cuda_communicator.py#L130)):
+NCCL symmetric memory if enabled, then quick reduce (ROCm), then its **custom all-reduce**, then
+torch symmetric memory, then PyNCCL. The custom all-reduce is used while the message is smaller
+than a per-GPU limit (32 MiB at TP = 4 on Hopper,
+[`all_reduce_utils.py:33`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/vllm/distributed/device_communicators/all_reduce_utils.py#L33)),
+and inside it a second size test picks the algorithm
+([`custom_all_reduce.cuh:592`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/csrc/custom_all_reduce.cuh#L592)):
+
+```cpp
+if ((world_size_ <= 4 && bytes < 512 * 1024) ||
+    (world_size_ <= 8 && bytes < 256 * 1024)) {
+  KL(ngpus, cross_device_reduce_1stage);
+} else {
+  KL(ngpus, cross_device_reduce_2stage);
+}
+```
+
+One hidden vector of 4096 BF16 values is 8 KiB, so at TP = 4 a batch below 64 tokens uses the
+one-stage kernel and a larger one the two-stage kernel; past the custom limit, NCCL takes over.
+The one-stage kernel reads all peers and accumulates in FP32 in rank order
+([`packed_reduce`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/csrc/custom_all_reduce.cuh#L288)):
+
+```cpp
+A tmp = upcast(ptrs[0][idx]);
+for (int i = 1; i < ngpus; i++) packed_assign_add(tmp, upcast(ptrs[i][idx]));
+return downcast<P>(tmp);
+```
+
+The two-stage kernel starts each chunk's sum at its owning rank, a different order. In practice this
+makes no difference: four or eight BF16 values added in FP32 are almost always exact, and in our
+2000 samples the one-stage and two-stage orders never disagreed. What differs is what Megatron does.
+Its row-parallel layers hand the BF16 partials to NCCL (an all-reduce, or a reduce-scatter with
+sequence parallelism), and NCCL picks ring, tree or, on NVSwitch systems, in-switch NVLS reduction
+by size and topology. In the ring, each hop adds one rank's partial and stores the running sum in
+BF16 before passing it on, in an order that depends on where the chunk starts in the ring. That is
+the 656-in-2000 disagreement in the table above, which models the ring.
+
+The figure below makes this concrete for one dot product, cut into eight 32-product chunks over
+four ranks. Switch between the two engines and compare the results in the table.
+
+<ReductionTree modes={["megatron-ring", "vllm-1stage", "rlk-tp4"]} initial="megatron-ring" title="One dot product summed by the training engine, the rollout engine and RL-Kernel" />
+
+The ring gives $-1.578125$, vLLM gives $-1.5859375$, the exact sum is $-1.58868$. The two engines
+are one BF16 step apart (at magnitude 1.5 a step is $2^{-7} = 0.0078$). The RL-Kernel tab gives yet
+another value, $-1.59375$, further from the exact sum than either: its tree rounds to BF16 at every
+node. RL-Kernel is not more accurate. It is *the same on both sides*, which is the property RL needs.
+
+### Attention: prefill in training, decode with a KV cache in rollout
+
+Attention reduces over keys with an **online softmax**: process the keys block by block, keeping a
+running max $m$, a running sum $l = \sum e^{s_i - m}$ and a running output, and rescale when the
+max grows ([FlashAttention in detail](/blog/flash-attention/)). The block boundaries and the order
+of the rescaling are part of the result.
+
+The two engines reach the same token's attention by different routes. Training runs one causal
+pass over the packed sequence: the query for position $t$ sits in a tile with many other queries
+and visits the key blocks up to $t$. Rollout computed that same row during *decode*: one new query against the paged
+KV cache ([paged attention](/blog/kv-cache-and-paged-attention/)), batched with whatever other
+requests were running. vLLM's FlashAttention backend may also split the key range into several
+chunks processed in parallel and merged afterwards (**split-KV**). How many is decided per step
+([`flash_attn.py:368`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/vllm/v1/attention/backends/flash_attn.py#L368)):
+
+```python
+max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
+if (self.use_full_cuda_graph and self.max_cudagraph_size is not None
+        and num_actual_tokens <= self.max_cudagraph_size):
+    max_num_splits = self.max_num_splits
+if vllm_is_batch_invariant():
+    max_num_splits = 1
+```
+
+Outside CUDA graphs FA3 chooses the split count from the batch shape. Each split produces a partial
+$(m_j, l_j, o_j)$ and the merge $l = \sum_j e^{m_j - m} l_j$ is another reduction with its own
+order. Training's packed forward does not go through this decode split-KV path at all. Note the last line: vLLM's **batch-invariant mode**
+pins `num_splits = 1` and swaps RMSNorm for a batch-invariant version. That makes vLLM agree with
+*itself* across batch sizes. It does not make vLLM agree with Megatron, which uses different
+kernels altogether.
+
+### Log-probabilities: all-gather and full softmax vs vocab-parallel merge
+
+The output layer is **vocab-parallel**: each TP rank holds logits for a slice of the vocabulary.
+The two engines then compute $\log p(a) = z_a - \log\sum_v e^{z_v}$ differently.
+
+vLLM gathers the full logit row onto one rank
+([`logits_processor.py:74`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/vllm/model_executor/layers/logits_processor.py#L74))
+and calls PyTorch's log-softmax over all 151,936 entries
+([`sampler.py:206`](https://github.com/vllm-project/vllm/blob/89a77b10846fd96273cce78d86d2556ea582d26e/vllm/v1/sample/sampler.py#L206)):
+
+```python
+def compute_logprobs(logits: torch.Tensor) -> torch.Tensor:
+    return logits.log_softmax(dim=-1, dtype=torch.float32)
+```
+
+vime's training side keeps the shards and merges statistics across ranks
+([`ppo_utils.py:382`](https://github.com/vllm-project/vime/blob/f624df3f437c92fffa99ec072a20e088e687f476/vime/utils/ppo_utils.py#L382)):
+
+```python
+logits_max = logits.max(dim=-1, keepdim=True).values
+_maybe_all_reduce(logits_max, dist.ReduceOp.MAX, process_group)
+...
+exp_logits = normalized_logits.exp_()
+sum_exp_logits = exp_logits.sum(dim=-1, keepdim=True)
+_maybe_all_reduce(sum_exp_logits, dist.ReduceOp.SUM, process_group)
+```
+
+The max is exact under any order. The sum of exponentials is not: one engine sums 151,936 values in
+one kernel, the other sums four shards of 37,984 and adds the four results with NCCL. Over 50
+random logit rows (BF16, standard deviation 3), the FP32 sum of exponentials differed in 23 rows; after
+the logarithm, $\log\sum e^{z}$ differed in only 2 rows, by one FP32 step. The logarithm compresses
+the error, so the softmax merge alone is a small effect.
+
+The larger effect is upstream. Both engines produce the logits with a BF16 GEMM, and BF16 is
+coarse: between 8 and 16 adjacent BF16 values are $2^{-4} = 0.0625$ apart. If the hidden state
+reaching the output layer differs by a few bits (it will, after the layers above), the target logit
+$z_a$ can land on a neighbouring BF16 value, and $\delta_t$ moves by 0.0625 in one step.
+
+### How small differences compound
+
+None of the differences above is large on its own. They compound because each layer's output is
+rounded to BF16 and fed to the next layer's reductions. To see this end to end, here is a toy model:
+a 12-layer residual MLP (hidden 256, MLP 512, vocabulary 4096, TP = 4) run on 256 tokens by two
+"engines" that share weights and differ only in the two effects measured above: a
+Megatron-like engine (RMSNorm rounded once, ring all-reduce in BF16) and a vLLM-like engine
+(RMSNorm rounded twice, one-stage FP32 all-reduce).
+
+| Measure | Value |
+| --- | ---: |
+| tokens with $\delta_t \ne 0$ | 256 of 256 |
+| mean $\lvert\delta_t\rvert$ | 0.038 |
+| max $\lvert\delta_t\rvert$ | 0.136 |
+| range of $\rho_t$ | 0.876 to 1.146 |
+| final hidden-state elements that differ | 51,207 of 65,536 (78%) |
+
+Distribution of $\lvert\delta_t\rvert$:
+
+| $\lvert\delta_t\rvert$ | tokens |
+| --- | ---: |
+| below 0.001 | 8 |
+| 0.001 to 0.003 | 7 |
+| 0.003 to 0.01 | 35 |
+| 0.01 to 0.03 | 75 |
+| 0.03 to 0.1 | 121 |
+| 0.1 and above | 10 |
+
+Now switch on one difference at a time, starting from the Megatron-like engine:
+
+| Only this differs | tokens with $\delta_t \ne 0$ | mean $\lvert\delta_t\rvert$ | max $\lvert\delta_t\rvert$ |
+| --- | ---: | ---: | ---: |
+| RMSNorm rounding | 256 | 0.039 | 0.145 |
+| all-reduce order | 256 | 0.033 | 0.163 |
+
+Either difference *alone* produces the full mismatch. Once one bit differs in layer 1, the BF16
+chain spreads it through every later layer, so fixing one kernel while leaving another unaligned
+does not shrink the gap. This is the central engineering fact behind RL-Kernel: alignment must
+cover every reduction on the path, or it buys almost nothing.<Sidenote>The toy is a scaled-down stand-in, not Qwen3: no attention, and every GEMM other than the row-parallel one uses the same FP32 order in both engines. Its mean $\lvert\delta\rvert$ of 0.038 happens to sit near the 0.02 to 0.027 measured on real runs, but the agreement should not be read as a calibration.</Sidenote>
+
+### Triggers versus causes
+
+Batch size, sequence length, prefill versus decode, CUDA graphs and `torch.compile` all correlate
+with mismatch, but they are **triggers**, not causes. The cause is always a concrete change in the
+reduction: a different tree, partition or rounding point. A batch crossing 256 tokens changes
+RMSNorm's thread count. A batch crossing 64 tokens at TP = 4 changes vLLM's all-reduce kernel. A
+CUDA graph pads the batch to a capture size, which changes $M$ and can change the GEMM kernel.
+`torch.compile` can fuse RMSNorm into a generated Triton kernel with its own reduction. RL-Kernel's
+blog states the method well: trace a trigger to the reduction it changes before blaming a kernel.
+
+## How RL-Kernel removes the mismatch
+
+### The idea: one numerical contract for both engines
+
+RL-Kernel does not make either engine "more correct". It makes them **compute the same function**.
+Its v0.1.0 write-up formalises this as a **numerical execution contract**: for every node of the
+computation, both engines must agree on
+
+$$
+C_v = (D_v,\ \Pi_v,\ T_v,\ P_v,\ R_v,\ A_v),
+$$
+
+where $D_v$ is the set of inputs each output depends on (its reduction domain), $\Pi_v$ how that
+domain is partitioned, $T_v$ the order in which partial results are merged, $P_v$ the precision of
+inputs, products, accumulators and outputs, $R_v$ where rounding happens, and $A_v$ the primitive
+functions used (`exp`, `log`, `rsqrt`, SiLU, fused multiply-add). If $C_v^{\mathrm{T}}$ and
+$C_v^{\mathrm{R}}$ differ in any field, that field is a candidate root cause.
+
+The work splits cleanly between two projects. vime aligns the **timeline**: which tokens, which
+weight version, which rollout record feed each update. RL-Kernel aligns the **arithmetic**:
+partitions, merge trees and rounding points. Without the first, even deterministic kernels compare
+different weights; without the second, the same weights still give different bits.
+
+### Architecture and repository
+
+RL-Kernel sits between the engines and the hardware. Click a box for what it does and where it
+lives.
+
+<BoxDiagram nodes={rlkArchNodes} edges={rlkArchEdges} selected="ops" title="RL-Kernel between vime's engines and the hardware" />
+
+The repository follows that layering
+([layout guide](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/architecture/repository-layout.md)):
+
+| Path | Owns |
+| --- | --- |
+| `rl_engine/ops/` | hardware-independent operator entry points (attention, gemm, norm, logprob, ...) |
+| `rl_engine/contracts/` | numerical contracts: `AttentionContract`, `LogprobContract`, split-KV and sharding specs |
+| `rl_engine/runtime/` | the `KernelRegistry`: contract-aware dispatch, strict vs diagnostic policy, provenance |
+| `rl_engine/backends/{cuda,rocm,ascend}/` | per-device implementations; `backends/shared/triton` for kernels valid everywhere |
+| `rl_engine/distributed/` | deterministic collectives and canonical context-parallel algorithms |
+| `rl_engine/integrations/engines/` | adapters: `rollout/vllm`, `train/megatron` |
+| `rl_engine/reference/` | PyTorch FP32 references used to validate the kernels |
+| `csrc/{cuda,rocm,ascend}/` | native kernels, grouped by operator family |
+
+One rule runs through the code: **fail closed**. When an engine asks for an operator, the registry
+checks the backend's declared capabilities against the contract (role, dtype, TP/CP layout,
+split-KV policy, vocabulary range) and refuses with a reason instead of falling back to a
+non-deterministic path. A silent fallback would make a "zero mismatch" result meaningless.
+
+### det_gemm: a K-reduction tree that tensor parallelism cannot change
+
+The GEMM kernel is the heart of the design
+([`det_gemm_kernel.cu`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/gemm/det_gemm_kernel.cu#L1)).
+Its header states the contract:
+
+```cpp
+//   SM90 path : TMA load + mma.sync (m16n8k16), FP32 accum, single-CTA-per-tile,
+//               fixed K order, NO split-K -> batch-invariant.
+// K is reduced with a mid-split tree. A contiguous half-K GEMM is one child,
+// so simulated TP=2 (a+b) matches TP=1. TP=8 left-fold does not.
+```
+
+Two properties are built in.
+
+**Batch invariance.** One thread block computes each output tile over the whole of $K$; there is no
+split-K. The accumulation order for an output element therefore depends on $K$ alone, never on
+$M$, so a token gets the same result in a decode batch of 3 and a training batch of 4096.
+
+**TP invariance.** $K$ is reduced as a **mid-split tree**: split the range $[0, K)$ at its midpoint,
+recursively, until a range is at most 32 wide. Each 32-wide **leaf** is a dot product accumulated
+in FP32 and rounded to BF16; every internal node adds its two children in BF16. The scalar
+reference version
+([`k_tree_naive`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/gemm/det_gemm_kernel.cu#L96))
+walks the tree with an explicit stack:
+
+```cpp
+while (true) {
+  if (hi - lo > K_TREE_LEAF) {                // split at the midpoint
+    const int mid = lo + (hi - lo) / 2;
+    stack[sp++] = KTreePending{mid, hi, 0, zero};
+    hi = mid;
+    continue;
+  }
+  float acc = 0.0f;                           // 32-wide FP32 leaf
+  for (int k = lo; k < hi; ++k, ++a, b += N)
+    acc += __bfloat162float(*a) * __bfloat162float(*b);
+  value = __float2bfloat16(acc);
+  ...                                         // pop: value = bf16_add(left, value)
+}
+```
+
+Why this gives TP invariance: in a row-parallel layer with TP = 2, rank 0 owns $K$ indices
+$[0, K/2)$ and rank 1 owns $[K/2, K)$. Rank 0's own mid-split tree over $[0, K/2)$ is *exactly* the
+left subtree of the full tree, and rank 1's is the right subtree. If the all-reduce then adds them
+as $r_0 + r_1$ in BF16, it evaluates exactly the root node. At TP = 4 the ranks own the four
+quarter-subtrees and the all-reduce must compute $(r_0 + r_1) + (r_2 + r_3)$; at TP = 8,
+$((r_0+r_1)+(r_2+r_3)) + ((r_4+r_5)+(r_6+r_7))$. The kernel and the collective together evaluate one
+tree, and only *which GPU computes which node* changes with TP. Step through the four TP degrees:
+
+<ReductionTree modes={["rlk-tp1", "rlk-tp2", "rlk-tp4", "rlk-tp8"]} initial="rlk-tp2" title="The same mid-split tree at TP = 1, 2, 4 and 8" />
+
+Every tab gives $-1.59375$ (BF16 bits `0xbfcc`). In the 2000-sample test above, the tree at
+TP = 2, 4 and 8 matched TP = 1 in all 2000 outputs. A ring or a left fold
+($((r_0 + r_1) + r_2) + r_3$) would not: that is what "TP=8 left-fold does not" in the header warns
+about.<Sidenote>Midpoint splitting keeps leaves between 16 and 32 wide. For K = 4096 every leaf is exactly 32 wide; for K = 14336 they are 28 wide, so the scalar kernel and the SM90 kernel (whose leaf is one 32-wide K tile) agree bit for bit only when $K / 2^n$ stays a multiple of 32. Each is batch-invariant on its own, and both sides of an RL run must use the same one.</Sidenote>
+
+The fast SM90 kernel computes the same tree without recursion. It loads 128×32 tiles of $A$ and
+64×32 tiles of $B$ with TMA, multiplies them with `mma.sync.m16n8k16` into FP32 accumulators, rounds
+the finished 32-wide leaf to BF16 and merges it into a small per-thread stack. How many merges
+leaf $k$ triggers is computed by descending the same midpoint tree
+([`mid_tree_merge_count`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/gemm/det_gemm_kernel.cu#L275)):
+
+```cpp
+__device__ __forceinline__ int mid_tree_merge_count(int leaf, int n) {
+  int lo = 0, hi = n, count = 0;
+  while (hi - lo > 1) {
+    const int mid = lo + (hi - lo) / 2;
+    if (leaf < mid) { hi = mid; count = 0; }
+    else            { lo = mid; ++count;   }
+  }
+  return count;
+}
+```
+
+A leaf that is the right child at the bottom $c$ levels completes $c$ subtrees, so it pops and adds
+$c$ times (`__hadd2` on BF16 pairs). Ten stack levels cover any $K$ up to 32,768 per rank, the
+training contract's limit. On Hopper, RL-Kernel can alternatively run cuBLASLt with a
+one-byte workspace (`CUBLASLT_WORKSPACE_SIZE=1`), which leaves cuBLASLt no room for split-K; the
+FFN then computes each canonical TP chunk separately and adds the chunks with the same pairwise
+tree
+([`_qwen3_ffn_canonical_columns`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/backends/cuda/ffn/ffn.py#L137)).
+
+### Deterministic collectives: a fixed tree over CUDA IPC
+
+The all-reduce must evaluate the top of the tree exactly. NCCL cannot promise that: it guarantees
+the mathematical sum, not an operand order, and the order changes with algorithm (ring, tree),
+protocol and message size. RL-Kernel therefore never lets NCCL do arithmetic in the strict path. On a
+single node it uses its own collective,
+[`DeterministicCollective`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/distributed/algorithms/collectives.py#L152),
+whose docstring states the contract:
+
+> TP sizes 1, 2, 4, and 8 use nested prefixes of the same balanced tree. A reduction is cross-TP
+> bitwise invariant when every rank input is the corresponding contiguous subtree root of one
+> canonical finest-grained reduction.
+
+The arithmetic is a hard-coded tree
+([`fixed_tree_reduce`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/collectives/deterministic_collective.cu#L662)):
+
+```cpp
+const T sum01 = ordered_add(rank0[index], rank1[index]);
+if constexpr (WorldSize == 2) return sum01;
+const T sum23 = ordered_add(rank2[index], rank3[index]);
+const T sum03 = ordered_add(sum01, sum23);
+if constexpr (WorldSize == 4) return sum03;
+const T sum45 = ordered_add(rank4[index], rank5[index]);
+const T sum67 = ordered_add(rank6[index], rank7[index]);
+const T sum47 = ordered_add(sum45, sum67);
+return ordered_add(sum03, sum47);
+```
+
+`ordered_add` is `__hadd` for BF16 and inline PTX `add.rn.f32` for FP32, so the compiler cannot
+contract or reorder it. Every rank evaluates the same expression in the same order and gets the same
+bits, at every message size.
+
+The data movement uses **CUDA IPC**: each rank allocates a staging buffer once, exchanges handles,
+and maps every peer's buffer into its address space. A call then follows the protocol below, with
+sequence counters in GPU memory instead of host synchronisation.
+
+<SequenceSteps participants={ipcParticipants} messages={ipcMessages} step={4} title="One deterministic all-reduce over CUDA IPC" />
+
+The flags use system-scope release stores and acquire loads, so a peer that sees the new sequence
+number also sees the staged bytes. Three refinements keep it fast enough. Messages up to 256 KiB
+fuse the wait, copy and publish into one single-block launch, because they are launch-bound. Medium
+messages up to 4 MiB are reduced once on rank 0 and the result pushed to the others, which avoids
+every rank reading every peer. And a row-parallel GEMM can write its output *directly* into the IPC
+staging buffer (`qwen3_ffn_packed_inference_to_staging`), saving the copy. The custom ops are
+registered with `torch.library` so `torch.compile` and CUDA graphs capture them as opaque mutations
+rather than tracing through them.
+
+On ROCm the same contract runs over HIP IPC, with a routing policy measured on MI300X
+([design note](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/architecture/rocm-deterministic-collectives.md)):
+
+| All-reduce size | Path |
+| --- | --- |
+| up to 768 KiB | direct IPC, fixed tree |
+| 768 KiB to 2.125 MiB | RCCL moves rank-major bytes; the tree runs locally |
+| 2.125 MiB and above | IPC reduce-scatter with the fixed tree, then RCCL all-gather of reduced shards |
+
+RCCL appears only where it moves bytes; all-gather is exact under any order, so it is safe.
+vLLM's QuickReduce, custom all-reduce and AITER all-reduce are explicitly excluded from the strict
+path because their reduction order is not the fixed balanced tree. Multi-node or unsupported
+topologies fail closed.
+
+### RMSNorm and SwiGLU: row-local arithmetic with fixed rounding points
+
+RMSNorm needs no cross-rank communication, only a fixed in-block order and a fixed rounding point.
+RL-Kernel's CUDA kernel
+([`rmsnorm.cu:106`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/norm/rmsnorm.cu#L106))
+uses one block per row, chooses the thread count from the hidden size only, reduces with a
+shared-memory tree that halves the stride each step, and stores once:
+
+```cpp
+float row_rstd = rsqrtf(sum / static_cast<float>(H) + eps);
+...
+float out = xv * row_rstd * wv;            // FP32, one rounding at the store
+store_from_float<scalar_t>(y_row + col, out);
+```
+
+In the Qwen3 strict path the engines go one step further and share a single PyTorch definition. On
+the rollout side, `_patch_qwen3_strict_model` replaces vLLM's RMSNorm with a `torch.library` custom
+op
+([`rms_norm.py:36`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/reference/norm/rms_norm.py#L36))
+whose purpose is in its docstring, "Preserve PyTorch eager RMSNorm arithmetic across graph
+compilation": wrapped as an opaque op, vLLM's `torch.compile` cannot fuse it into a generated Triton
+kernel with a different reduction. The residual add is an explicit BF16 `x + residual`, followed by
+`torch.nn.functional.rms_norm`. On the training side, Megatron's Transformer Engine hides the norm
+inside a fused `LayerNormLinear`; the adapter
+([`_fused_rms_norm_input`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/integrations/engines/train/megatron/operators.py#L69))
+pulls the norm weight out, checks it is a bias-free RMSNorm without zero-centred gamma, and applies
+the same function.
+
+The MLP's activation is elementwise, so it has no reduction, but it still has rounding boundaries.
+The strict path fixes them: the gate and up projections come out of one packed `det_gemm` in BF16
+(materialised), and the kernel computes SiLU in FP32 with the accurate `expf`, not a fast-math
+approximation
+([`activation.cu:20`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/csrc/cuda/activation/activation.cu#L20)):
+
+```cpp
+__device__ __forceinline__ float silu_f32(float x) {
+  const float s = 1.0f / (1.0f + expf(-x));
+  return x * s;
+}
+// swiglu_packed_forward_kernel:
+y[idx] = static_cast<scalar_t>(silu_f32(gv) * uv);
+```
+
+Keeping the GEMM accumulator in FP32 and fusing it into the activation would be faster, but it would
+move the rounding point. What matters is that both engines put it in the same place.
+
+### Attention: one core, no hidden splits
+
+On CUDA both engines call one shared core,
+[`StrictFlashAttention4Core`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/backends/cuda/attention/flash_attn.py#L65),
+which wraps FlashAttention 4's CuTe kernels with every knob that affects the reduction pinned:
+
+```python
+backend_id = "flash_attention_4.cute"
+merge_order = "global_block_index"
+accum_dtype = "fp32"
+downcast_at = "final_write"
+num_splits = 1
+deterministic_backward = True
+```
+
+Training calls the dense entry point; rollout calls the paged one with the same knobs and the page
+table. Split-KV is part of the attention contract rather than a backend detail: a strict run may
+disable it or fix a logical chunk size, and both engines must export the plan they actually ran. The
+binding step compares the two plans and rejects the run if they differ
+([`attention_binding.py`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/integrations/common/attention_binding.py#L754)).
+
+ROCm shows how far "same kernel" must go. AITER's attention reduction order depends on the shape of
+the launch, and RL-Kernel measured raw AITER output on MI300X differing by up to $1.5625\times10^{-2}$
+between a batch and its rows submitted singly, and by up to $7.8125\times10^{-3}$ between TP
+degrees. The strict ROCm provider
+([`providers/attention.py`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/integrations/orchestrators/vime/providers/attention.py#L1))
+therefore launches exactly one logical batch row and one KV group (a KV head and the query heads that
+share it) per call, with the AITER/CK schedule pinned. A row's result then cannot
+depend on how many rows or heads its caller held. The cost is stated in the code: "roughly 3x
+forward time". Context-parallel merges of the per-rank $(o, \mathrm{lse})$ go through the
+deterministic transport's fixed rank tree, never through a second merge order.
+
+### Log-probabilities: fixed vocabulary tiles
+
+The vocab-parallel log-softmax has the same TP problem as the GEMM: if each rank reduces its own
+shard, the grouping of the sum depends on the number of shards. RL-Kernel decouples the two
+([`vocab_parallel_logp.py`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/reference/logprob/vocab_parallel_logp.py#L194)):
+
+1. Split the padded vocabulary into a fixed number of **tiles**, 64 by default
+   (`DEFAULT_NUM_VOCAB_TILES`). For Qwen3's 151,936 entries each tile has 2374.
+2. Each rank computes an FP32 $(m_t, s_t)$, the max and sum of exponentials, for the tiles it owns,
+   each from a contiguous `[n, tile]` tensor, so the reduction shape is the same on any rank.
+3. An `all_gather` collects all 64 partials on every rank. It moves bytes and does no arithmetic.
+4. Every rank merges the tiles in global tile order over a fixed `[n, 64]` shape
+   ([`_merge_tile_partials`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/reference/logprob/vocab_parallel_logp.py#L355)):
+   $M = \max_t m_t$, $\ \mathrm{LSE} = M + \log\sum_t s_t\, e^{m_t - M}$.
+5. The target logit is copied from the rank that owns it, never summed, and
+   $\log p = z_a - \mathrm{LSE}$.
+
+The TP degree only decides which rank computes which tile. Shard boundaries must be tile-aligned:
+151,936 / 8 = 18,992 = 8 tiles, so TP = 1, 2, 4 and 8 all qualify. In the 50-row test above the
+tiled LSE was identical at TP = 1, 2, 4 and 8 in every row. The code is explicit that the tile
+count is part of the numerical identity: it is checked across ranks in a preflight `all_gather`
+before any collective runs.
+
+On the rollout side vLLM still samples tokens with its own sampler; only the *recorded* log-probability
+changes.
+[`VllmLogpOperator`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/integrations/engines/rollout/vllm/operators.py#L1404)
+captures the raw local logit shard before the sampler's in-place transforms, computes the selected
+log-probability with the same contract as training, and writes it into every column of vLLM's
+logprob tensor that holds the sampled token. A separate fused `linear_logp` operator computes
+$\log\mathrm{softmax}(hW^\top)[a]$ directly from hidden states $h$ and the LM-head weight $W$, so the
+full `[tokens, vocab]` logit matrix is never exposed to the framework; RL-Kernel reports the
+operator's forward+backward time falling from 33.96 ms to 18.50 ms (1.84×) and its peak reserved
+memory by 5.6 GB on Qwen3-30B-A3B.
+
+### Plugging into the engines
+
+Neither engine is forked. The vLLM side is patched at start-up
+([`_patch_qwen3_strict_model`](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/rl_engine/integrations/engines/rollout/vllm/runtime.py#L1071)):
+it wraps `RMSNorm`, `UnquantizedLinearMethod.apply`, `RowParallelLinear` and `Qwen3Attention` so the
+marked projections run on `det_gemm`, and binds the MLP's TP group and IPC collective *before*
+`torch.compile` captures the graph. The Megatron side replaces the MLP, attention and logprob calls
+with adapters. Both sides then ask for the same semantic operator:
+
+```python
+# rollout/vllm/operators.py, VllmFFNOperator.__init__
+SemanticOperatorHandle(target="rollout", semantic_op="ffn", backend_id=self.backend_id)
+# train/megatron/operators.py, MegatronFFNOperator.__init__
+SemanticOperatorHandle(target="training", semantic_op="ffn", backend_id=self.backend_id)
+# both classes: backend_id = FFN_BACKEND_ID = "rlkernel.ffn.qwen3.deterministic.v1"
+```
+
+The adapters translate tensor layouts (vLLM's fused `gate_up_proj` versus Megatron's `linear_fc1`,
+sequence-parallel versus not) and nothing else. Rollout and training TP sizes are independent: when
+rollout uses fewer GPUs than the **canonical TP** (`RL_KERNEL_STRICT_CANONICAL_TP`), each rollout
+rank computes `canonical_tp // tp_world` K-chunks and adds them with the same tree, so it reproduces
+what the larger TP would have computed.
+
+### Proving it: provenance and the ablation matrix
+
+A config file that enables RL-Kernel does not prove RL-Kernel ran, and seeing NCCL in a log does
+not say which payloads used a fixed tree. RL-Kernel therefore checks in layers:
+
+1. A **comparability gate** confirms both sides hold the same checkpoint and weight version, the
+   same prefix and target tokens, positions, masks, logical KV and vocabulary range. Samples that
+   fail are marked incomparable instead of being blamed on a kernel.
+2. Fixed-input tests check that each path repeats itself bit for bit.
+3. Cross-engine checks feed the same operator input to both sides.
+4. Selected-token log-probabilities are compared online, every step, under the same weight version.
+5. Every operator records its **provenance**: backend, device, fallback status, graph route.
+
+To find the first divergence, each operator can be switched independently on each side, giving a
+2×2 matrix: production/production (native vime), production/RL-Kernel, RL-Kernel/production, and
+RL-Kernel/RL-Kernel (strict). Changing one field of the contract at a time and finding the first
+nonzero difference locates a root cause far faster than staring at the final log-probability.
+
+The published result: Qwen3-8B in BF16 with Megatron at TP 4 / CP 2 and two vLLM engines at TP 4,
+200 GRPO steps, on 8× H100 and on 8× MI300X. On the strict path `mismatch_count = 0` and
+`max_abs_diff = 0` at every step on both platforms; native vime had mismatches at every
+step.<Sidenote>Configuration and figures from RL-Kernel's [v0.1.0 write-up](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/blog/2026-09-18-rl-kernel-amd-vime-qwen3-8b-train-rollout-bitwise-consistency.md) and the [vLLM blog post](https://vllm.ai/blog/2026-09-14-rl-kernel-v0-1-0-train-rollout-bitwise-consistency). The same repository reports zero mismatched tokens over 100 steps for DeepSeek-V4-Flash and V4.1-Flash with verl.</Sidenote>
+
+## Costs and limits
+
+Determinism is not free, and the project is open about where it pays:
+
+- **Kernels.** The scalar `det_gemm` fallback is slow by design; the SM90 tensor-core kernel and the
+  cuBLASLt no-split-K path recover most of the speed. BF16 rounding at every tree node costs a
+  little accuracy relative to one long FP32 accumulation (the tree in the figure is the furthest of
+  the three from the exact sum).
+- **Attention on ROCm.** One launch per row and KV group costs about 3× forward time for attention.
+- **Collectives.** The IPC path trades NCCL's bandwidth-optimal algorithms for a fixed tree;
+  large reductions move more data than a native ring. The strict collectives support one node and
+  TP sizes 1, 2, 4 and 8.
+- **End to end.** For the ROCm Qwen3-8B configuration, a three-step check measured 58.29 s per
+  step against 57.40 s native (+1.55%), with zero log-probability mismatches. The project notes that timing depends on generated
+  lengths, so treat this as one data point.
+- **Backward.** Rollout has no backward pass, so forward parity says nothing about gradient
+  reproducibility. Backward introduces new reductions (for example $dW = \sum_t dY_t X_t^\top$ over
+  tokens) and needs its own deterministic contract; RL-Kernel treats it separately.
+- **Coverage.** The strict end-to-end path covers Qwen3-8B dense with vime, and DeepSeek-V4/V4.1
+  Flash (LoRA) with verl. Other models, MoE expert routing and multi-node collectives are work in
+  progress.
+
+Zero mismatch also does not make RL fully on-policy when rollout runs **asynchronously**: the
+learner then trains on samples from older weights, which importance sampling must still correct.
+What zero mismatch removes is the part of the ratio that changes *without* any weight change, so
+that correction measures the real policy lag and nothing else.
+
+## Summary
+
+- Rollout and training engines run the same weights with different kernels, batch shapes, parallel
+  layouts and rounding points. In BF16 each of these changes the result, and the log-probability gap
+  $\delta_t$ enters PPO/GRPO as a spurious ratio $\rho_t = e^{\delta_t}$.
+- The mismatch comes from concrete code paths: vLLM's RMSNorm thread count depends on the batch and
+  rounds twice; GEMM kernels and split-KV are chosen from the shape; vLLM's all-reduce algorithm
+  depends on message size while Megatron's NCCL ring rounds to BF16 every hop; the two engines merge
+  the vocabulary softmax differently.
+- One differing bit anywhere grows through the BF16 layer chain into the full gap, so aligning a
+  single kernel achieves almost nothing.
+- RL-Kernel makes both engines evaluate one reduction tree per operation: a mid-split K tree in
+  `det_gemm` whose top levels are evaluated by a fixed-tree IPC all-reduce, fixed vocabulary tiles
+  for log-probabilities, FlashAttention with `num_splits = 1`, row-local RMSNorm with one rounding.
+  TP size only changes which GPU computes which node.
+- Strict contracts, fail-closed dispatch and per-step provenance are what make "zero mismatch" a
+  verifiable claim; the price is a few percent end to end and some accuracy relative to FP32
+  accumulation.
+
+## References
+
+- RL-Kernel source at [`ea0528a`](https://github.com/RL-Align/RL-Kernel/tree/ea0528a8762eeac6341f072401c0681bbc605f3e), including the [v0.1.0 write-up](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/blog/2026-09-18-rl-kernel-amd-vime-qwen3-8b-train-rollout-bitwise-consistency.md), the [det_gemm](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/operators/det-gemm.md) and [batch-invariant logprob](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/operators/batch-invariant-logp.md) operator pages, and the [ROCm collectives design](https://github.com/RL-Align/RL-Kernel/blob/ea0528a8762eeac6341f072401c0681bbc605f3e/docs/architecture/rocm-deterministic-collectives.md).
+- RL-Kernel, vime and AMD teams, [vime × RL-Kernel × AMD: Bitwise Train–Rollout Consistency on ROCm](https://vllm.ai/blog/2026-09-14-rl-kernel-v0-1-0-train-rollout-bitwise-consistency), vLLM blog, September 2026.
+- vLLM [v0.16.0](https://github.com/vllm-project/vllm/tree/89a77b10846fd96273cce78d86d2556ea582d26e): `csrc/layernorm_kernels.cu`, `csrc/custom_all_reduce.cuh`, `vllm/distributed/device_communicators/cuda_communicator.py`, `vllm/v1/attention/backends/flash_attn.py`, `vllm/v1/sample/sampler.py`.
+- vime at [`f624df3`](https://github.com/vllm-project/vime/tree/f624df3f437c92fffa99ec072a20e088e687f476): `vime/utils/ppo_utils.py`, `vime/backends/megatron_utils/loss.py`.
+- [Diagnosing Training Inference Mismatch in LLM Reinforcement Learning via a Zero-Mismatch Reference](https://arxiv.org/html/2605.14220) (VeXact), arXiv 2605.14220.
+- SkyRL team, [IsoExec: Unified Execution to Eliminate Trainer-Inference Mismatch in SkyRL](https://vllm.ai/blog/2026-08-21-isoexec), and [Zero Mismatch, Simple Async RL](https://vllm.ai/blog/2026-11-06-zero-mismatch-async-rl), vLLM blog: related approaches to the same problem.
