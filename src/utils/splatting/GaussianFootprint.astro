@@ -1,0 +1,220 @@
+---
+// One 3D Gaussian projected to the screen, as preprocessCUDA does it: Σ = R S Sᵀ Rᵀ from the scale
+// and rotation sliders, Σ' = J W Σ Wᵀ Jᵀ + 0.3 I (EWA projection plus the low-pass term), its
+// 1σ / 2σ / 3σ ellipses, the square of half-width r = ceil(3 √λ_max), and the 16 × 16 tiles that
+// square touches (shaded, with the 64-bit sort key each tile gets). Every pixel is tinted by the α
+// it would receive (opacity × exp(power), cut below 1/255); hover a pixel for the arithmetic.
+// The camera is at the origin looking down +z (x right, y down), on a scaled-down 64 × 48 image
+// with focal length 48 px. Logic in splatting.ts.
+// Usage in .mdx:
+//   <GaussianFootprint />
+//   <GaussianFootprint scale={[0.3, 0.3, 0.3]} angle={0} title="An isotropic Gaussian" />
+import "../sampling/sampling.css";
+import "./splatting.css";
+
+interface Props {
+	mean?: [number, number, number];
+	scale?: [number, number, number];
+	/** Rotation about the camera's z axis, degrees. */
+	angle?: number;
+	/** Then about x, degrees (turns the thin z axis towards the camera). */
+	tilt?: number;
+	opacity?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	mean = [0.25, -0.1, 3],
+	scale = [0.25, 0.08, 0.05],
+	angle = 30,
+	tilt = 0,
+	opacity = 0.8,
+	title,
+	caption,
+} = Astro.props;
+const sliders = [
+	{
+		k: "sx",
+		label: "s<sub>x</sub>",
+		min: 0.01,
+		max: 0.6,
+		step: 0.01,
+		v: scale[0],
+	},
+	{
+		k: "sy",
+		label: "s<sub>y</sub>",
+		min: 0.01,
+		max: 0.6,
+		step: 0.01,
+		v: scale[1],
+	},
+	{
+		k: "sz",
+		label: "s<sub>z</sub>",
+		min: 0.01,
+		max: 0.6,
+		step: 0.01,
+		v: scale[2],
+	},
+	{ k: "ang", label: "rotate z", min: 0, max: 180, step: 1, v: angle },
+	{ k: "tilt", label: "tilt x", min: 0, max: 90, step: 1, v: tilt },
+	{ k: "x", label: "x", min: -1.2, max: 1.2, step: 0.01, v: mean[0] },
+	{ k: "y", label: "y", min: -0.9, max: 0.9, step: 0.01, v: mean[1] },
+	{ k: "z", label: "depth z", min: 1, max: 8, step: 0.05, v: mean[2] },
+	{ k: "o", label: "opacity", min: 0.05, max: 1, step: 0.01, v: opacity },
+];
+---
+
+<figure class="smp-fig gs-foot">
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-legend">
+		<span><i class="box gs-k-alpha"></i>α at each pixel</span>
+		<span><i class="gs-k-ell"></i>1σ, 2σ, 3σ ellipses of Σ'</span>
+		<span><i class="gs-k-rad"></i>square of half-width r</span>
+		<span><i class="box gs-k-tile"></i>tiles touched</span>
+	</div>
+	<svg class="smp-svg gs-foot-svg" viewBox="0 0 460 350" role="img" aria-label="A projected Gaussian on a 64 by 48 pixel image split into 16 by 16 tiles"></svg>
+	<p class="gs-readout">Hover a pixel to see its α.</p>
+	<div class="smp-controls gs-sliders">
+		{
+			sliders.map((s) => (
+				<label class="smp-slider">
+					<span set:html={s.label} /> = <strong class={`v-${s.k}`} />
+					<input type="range" class={`i-${s.k}`} min={s.min} max={s.max} step={s.step} value={s.v} aria-label={s.k} />
+				</label>
+			))
+		}
+	</div>
+	<div class="gs-mats"></div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { el, fmt } from "../sampling/plot";
+	import { BLOCK, alphaAt, covariance3D, footprint, power, quatZX, type Mat3 } from "./splatting";
+
+	const W = 64;
+	const H = 48;
+	const F = 48;
+	const PX = 7;
+	const OX = 4;
+	const OY = 4;
+	const I3: Mat3 = [
+		[1, 0, 0],
+		[0, 1, 0],
+		[0, 0, 1],
+	];
+
+	function f32hex(v: number): string {
+		const b = new DataView(new ArrayBuffer(4));
+		b.setFloat32(0, v);
+		return b.getUint32(0).toString(16).padStart(8, "0");
+	}
+
+	function mat(name: string, rows: number[][], d = 4): string {
+		const body = rows.map((r) => `<tr>${r.map((v) => `<td>${fmt(v, d)}</td>`).join("")}</tr>`).join("");
+		return `<div class="gs-mat"><span>${name}</span><table>${body}</table></div>`;
+	}
+
+	function attach(fig: HTMLElement) {
+		const svg = fig.querySelector("svg")!;
+		const read = fig.querySelector<HTMLElement>(".gs-readout")!;
+		const mats = fig.querySelector<HTMLElement>(".gs-mats")!;
+		const get = (k: string) => Number(fig.querySelector<HTMLInputElement>(`.i-${k}`)!.value);
+
+		function draw() {
+			for (const k of ["sx", "sy", "sz", "ang", "tilt", "x", "y", "z", "o"])
+				fig.querySelector(`.v-${k}`)!.textContent = fmt(get(k), k === "ang" || k === "tilt" ? 0 : 2);
+			const scale: [number, number, number] = [get("sx"), get("sy"), get("sz")];
+			const cov = covariance3D(scale, quatZX(get("ang"), get("tilt")));
+			const f = footprint([get("x"), get("y"), get("z")], cov, I3, [0, 0, 0], W, H, F, F);
+			const o = get("o");
+			svg.replaceChildren();
+			const sx = (x: number) => OX + (x + 0.5) * PX;
+			const sy = (y: number) => OY + (y + 0.5) * PX;
+			el("rect", { x: OX, y: OY, width: W * PX, height: H * PX, class: "gs-screen" }, svg);
+			if (f) {
+				for (let ty = f.rectMin[1]; ty < f.rectMax[1]; ty++)
+					for (let tx = f.rectMin[0]; tx < f.rectMax[0]; tx++)
+						el("rect", { x: OX + tx * BLOCK * PX, y: OY + ty * BLOCK * PX, width: BLOCK * PX, height: BLOCK * PX, class: "gs-tile-on" }, svg);
+			}
+			const cells = el("g", {}, svg);
+			for (let y = 0; y < H; y++)
+				for (let x = 0; x < W; x++) {
+					const a = f ? alphaAt(o, power(f, x, y)) : 0;
+					el("rect", { x: OX + x * PX, y: OY + y * PX, width: PX, height: PX, class: "gs-px", "fill-opacity": a.toFixed(3), "data-x": x, "data-y": y }, cells);
+				}
+			for (let x = 0; x <= W; x += BLOCK) el("line", { x1: OX + x * PX, x2: OX + x * PX, y1: OY, y2: OY + H * PX, class: "gs-tile-line" }, svg);
+			for (let y = 0; y <= H; y += BLOCK) el("line", { x1: OX, x2: OX + W * PX, y1: OY + y * PX, y2: OY + y * PX, class: "gs-tile-line" }, svg);
+			for (let ty = 0; ty < H / BLOCK; ty++)
+				for (let tx = 0; tx < W / BLOCK; tx++)
+					el("text", { x: OX + tx * BLOCK * PX + 4, y: OY + ty * BLOCK * PX + 11, class: "gs-tile-id" }, svg, `tile ${ty * (W / BLOCK) + tx}`);
+			if (!f) {
+				read.textContent = "Behind the near plane (z ≤ 0.2): culled.";
+				mats.innerHTML = "";
+				return;
+			}
+			// ellipses from the eigen-decomposition of Σ'
+			const [a, b, c] = f.covH;
+			const th = 0.5 * Math.atan2(2 * b, a - c);
+			for (const k of [1, 2, 3]) {
+				el("ellipse", {
+					cx: sx(f.pix[0]),
+					cy: sy(f.pix[1]),
+					rx: k * Math.sqrt(f.lambda[0]) * PX,
+					ry: k * Math.sqrt(Math.max(f.lambda[1], 0)) * PX,
+					transform: `rotate(${(th * 180) / Math.PI} ${sx(f.pix[0])} ${sy(f.pix[1])})`,
+					class: "gs-ell",
+				}, svg);
+			}
+			// the ±r box, clipped to the screen
+			const bx0 = Math.max(OX, sx(f.pix[0] - f.radius));
+			const by0 = Math.max(OY, sy(f.pix[1] - f.radius));
+			const bx1 = Math.min(OX + W * PX, sx(f.pix[0] + f.radius));
+			const by1 = Math.min(OY + H * PX, sy(f.pix[1] + f.radius));
+			if (bx1 > bx0 && by1 > by0) el("rect", { x: bx0, y: by0, width: bx1 - bx0, height: by1 - by0, class: "gs-rad" }, svg);
+			el("circle", { cx: sx(f.pix[0]), cy: sy(f.pix[1]), r: 3, class: "gs-mean" }, svg);
+
+			const gx = W / BLOCK;
+			const keys: string[] = [];
+			for (let ty = f.rectMin[1]; ty < f.rectMax[1]; ty++)
+				for (let tx = f.rectMin[0]; tx < f.rectMax[0]; tx++) keys.push(`0x${(ty * gx + tx).toString(16)}_${f32hex(f.depth)}`);
+			mats.innerHTML =
+				mat("Σ (world)", cov) +
+				mat("J", f.J) +
+				mat("Σ' + 0.3 I", [
+					[f.covH[0], f.covH[1]],
+					[f.covH[1], f.covH[2]],
+				], 3) +
+				mat("conic = Σ'⁻¹", [
+					[f.conic[0], f.conic[1]],
+					[f.conic[1], f.conic[2]],
+				]) +
+				`<div class="gs-facts"><div>mean on screen <strong>(${fmt(f.pix[0], 1)}, ${fmt(f.pix[1], 1)})</strong> px</div>` +
+				`<div>λ₁, λ₂ <strong>${fmt(f.lambda[0], 2)}, ${fmt(f.lambda[1], 2)}</strong> px²</div>` +
+				`<div>r = ⌈3√λ₁⌉ <strong>${f.radius}</strong> px</div>` +
+				`<div>tiles x ${f.rectMin[0]}..${f.rectMax[0] - 1}, y ${f.rectMin[1]}..${f.rectMax[1] - 1} <strong>${f.tiles} tile${f.tiles === 1 ? "" : "s"}</strong></div>` +
+				`<div class="gs-keys">sort keys (tile | depth bits): ${keys.slice(0, 8).join(" ")}${keys.length > 8 ? " …" : ""}</div></div>`;
+
+			cells.onmousemove = (ev) => {
+				const t = ev.target as SVGElement;
+				if (!t.dataset.x) return;
+				const x = Number(t.dataset.x);
+				const y = Number(t.dataset.y);
+				const pw = power(f, x, y);
+				const al = alphaAt(o, pw);
+				read.textContent =
+					`pixel (${x}, ${y}): d = (${fmt(f.pix[0] - x, 2)}, ${fmt(f.pix[1] - y, 2)}), power = ${fmt(pw, 3)}, ` +
+					`α = min(0.99, ${fmt(o, 2)} × e^${fmt(pw, 2)}) = ${fmt(Math.min(0.99, o * Math.exp(pw)), 4)}` +
+					(al === 0 ? " → below 1/255, skipped" : "");
+			};
+		}
+
+		fig.querySelectorAll("input").forEach((i) => i.addEventListener("input", draw));
+		draw();
+	}
+
+	document.querySelectorAll<HTMLElement>(".gs-foot").forEach(attach);
+</script>

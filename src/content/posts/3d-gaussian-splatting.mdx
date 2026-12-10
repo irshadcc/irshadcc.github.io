@@ -1,0 +1,675 @@
+---
+title: "3D Gaussian Splatting: From a Phone Video to a 3D Scene"
+description: "How a walk-around .mp4 becomes a real-time 3D scene: frame sampling and COLMAP structure from motion, the Gaussian model and its parameters, the tile-based differentiable rasteriser, the training loop with its loss and densification, and the .ply it writes, read from the reference code and worked on small examples with interactive figures."
+date: 2026-12-10
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import GaussianFootprint from "../../utils/splatting/GaussianFootprint.astro";
+import CompositeSteps from "../../utils/splatting/CompositeSteps.astro";
+import SplatTraining from "../../utils/splatting/SplatTraining.astro";
+import { pipelineNodes, pipelineEdges, compositeExample } from "../../utils/splatting/splattingFigures";
+import { expLr, SH_C0 } from "../../utils/splatting/splatting";
+
+## Background
+
+Walk around a statue with your phone, filming. The video is a few hundred flat pictures, each
+taken from a slightly different place. A person watching it understands the statue in 3D; the
+file does not. **Novel view synthesis** is the problem of turning such a set of photos into
+something you can look at from *any* viewpoint, including ones the camera never visited.
+
+Until 2023 the best answers were **neural radiance fields** (NeRF): a neural network that maps a
+3D point and a viewing direction to a colour and a density, rendered by marching rays through
+it. They look excellent but are slow, since every pixel needs hundreds of network calls. **3D
+Gaussian Splatting** (3DGS) keeps the same idea of a radiance field and the same rendering
+formula, but replaces the network with millions of small, coloured, semi-transparent 3D
+ellipsoids ("Gaussians"). These can be projected straight onto the screen, sorted and blended
+like a sprite engine. The result trains in tens of minutes and renders at 30 frames per second
+or more at 1080p.<Sidenote>B. Kerbl, G. Kopanas, T. Leimkühler and G. Drettakis, [3D Gaussian
+Splatting for Real-Time Radiance Field Rendering](https://arxiv.org/abs/2308.04079), ACM
+Transactions on Graphics 42(4), SIGGRAPH 2023. The abstract states the ≥ 30 fps at 1080p
+target.</Sidenote> Nothing in it is a neural network: it is plain gradient descent on the
+parameters of the ellipsoids, through a renderer that can be differentiated.
+
+This post follows one video all the way to a 3D scene, reading the reference implementation
+([graphdeco-inria/gaussian-splatting](https://github.com/graphdeco-inria/gaussian-splatting/tree/54c035f7834b564019656c3e3fcc3646292f727d)
+at commit `54c035f`, with its CUDA rasteriser
+[diff-gaussian-rasterization](https://github.com/graphdeco-inria/diff-gaussian-rasterization/tree/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0)
+at `9c5c202`). In order:
+
+1. **Data preprocessing**: from `.mp4` to frames, and from frames to camera poses and a sparse
+   point cloud with COLMAP. This is also where the "labels" come from.
+2. **The model**: what one Gaussian is, which numbers describe it and why they are stored the
+   way they are.
+3. **Rendering**: projecting a Gaussian to the screen, sorting by tile and depth, and blending a
+   pixel front to back. This is the forward pass.
+4. **Training**: the loss, the optimiser, and adaptive density control (clone, split, prune),
+   replayed on a small scene you can orbit in the browser.
+5. **Output**: the `.ply` file, how it is evaluated, and what goes wrong in practice.
+
+<BoxDiagram nodes={pipelineNodes} edges={pipelineEdges} selected="sparse" title="From video.mp4 to point_cloud.ply" hint="Click a box to see what that stage does." />
+
+Preprocessing runs once: `ffmpeg` and COLMAP, the top row and the two right-hand boxes of the
+bottom row. The rest of the bottom row, read right to left, is the 3DGS code itself. Click a box
+for what it reads and writes.
+
+## From a video to posed images
+
+The training code never sees a video. It needs a folder of images, and for every image the
+camera that took it: where it was, which way it pointed, and its focal length. Recovering those
+cameras from the images alone is the job of **structure from motion** (SfM).
+
+### Sampling frames with ffmpeg
+
+A phone records 30 frames per second. Neighbouring frames are almost the same picture, so
+keeping all of them adds cost and little information. A common recipe keeps a few frames per
+second:
+
+```bash
+mkdir -p scene/input
+ffmpeg -i video.mp4 -vf fps=3 -qscale:v 1 scene/input/%04d.jpg
+```
+
+`-vf fps=3` resamples the stream to 3 frames per second and `-qscale:v 1` keeps JPEG quality
+at its highest. A 30-second clip at 30 fps has 900 frames; this keeps 90 of them, named
+`0001.jpg` to `0090.jpg`.<Sidenote>Checked on a 30-second, 30 fps test clip made with ffmpeg's
+`testsrc`: 900 frames in, 90 files out.</Sidenote> The reason to cut hard is the next step:
+COLMAP's exhaustive matcher compares every pair of images, $n(n-1)/2$ of them. That is 4,005
+pairs for 90 images but 404,550 for all 900.
+
+Three properties of the frames matter more than their number. **Overlap**: each part of the
+scene should appear in many frames from different angles, because 3D positions come from
+parallax. **Sharpness**: motion blur destroys the keypoints SfM relies on, so slow, steady
+movement beats a fast sweep (tools often drop the blurriest frames by a sharpness score).
+**A static scene with fixed exposure**: people walking through, or auto-exposure changing the
+brightness between frames, break the assumption that one 3D scene explains every photo.
+
+### Structure from motion with COLMAP
+
+The repository's
+[`convert.py`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/convert.py)
+expects the images in `<scene>/input` and runs four COLMAP commands:
+
+```bash
+python convert.py -s scene          # add --resize for images_2/4/8 copies
+# which runs, in order:
+colmap feature_extractor  --database_path scene/distorted/database.db --image_path scene/input \
+       --ImageReader.single_camera 1 --ImageReader.camera_model OPENCV --SiftExtraction.use_gpu 1
+colmap exhaustive_matcher --database_path scene/distorted/database.db --SiftMatching.use_gpu 1
+colmap mapper             --database_path scene/distorted/database.db --image_path scene/input \
+       --output_path scene/distorted/sparse --Mapper.ba_global_function_tolerance=0.000001
+colmap image_undistorter  --image_path scene/input --input_path scene/distorted/sparse/0 \
+       --output_path scene --output_type COLMAP
+```
+
+What each step does:
+
+- **Feature extraction** finds **SIFT keypoints**: small, distinctive image patches (corners,
+  blobs of texture), each with a 128-number descriptor that stays similar when the patch is
+  seen from a slightly different angle. `single_camera 1` tells COLMAP that all frames come from
+  one camera with one set of intrinsics, which is true for a video.
+- **Matching** pairs up keypoints with similar descriptors between images, then keeps only
+  matches consistent with one rigid two-view geometry (RANSAC).
+- **Mapping** is the SfM itself. It starts from a well-matched pair, estimates the relative
+  pose, and **triangulates** matched keypoints into 3D points. It then adds images one at a
+  time, and runs **bundle adjustment**: a least-squares fit of every camera and every point at
+  once, minimising the **reprojection error**
+  $$
+  \sum_{i,j} \left\lVert \pi\!\left(K,\ R_i,\ \mathbf{t}_i,\ \mathbf{X}_j\right) - \mathbf{x}_{ij} \right\rVert^2,
+  $$
+  where $\mathbf{X}_j$ is a 3D point, $\mathbf{x}_{ij}$ the pixel where image $i$ saw it, and
+  $\pi$ the camera projection with intrinsics $K$ (focal length, principal point, lens
+  distortion) and pose $(R_i, \mathbf{t}_i)$.<Sidenote>J. L. Schönberger and J.-M. Frahm,
+  [Structure-from-Motion Revisited](https://openaccess.thecvf.com/content_cvpr_2016/html/Schonberger_Structure-From-Motion_Revisited_CVPR_2016_paper.html),
+  CVPR 2016. `convert.py` lowers the global bundle adjustment tolerance from COLMAP's default
+  to $10^{-6}$; its comment says the default is "unnecessarily large".</Sidenote>
+- **Undistortion** resamples every image as if it had been taken by an ideal **pinhole
+  camera**, with no lens distortion. The rasteriser only implements the pinhole model:
+  [`readColmapCameras`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/scene/dataset_readers.py#L88-L98)
+  asserts that the camera model is `PINHOLE` or `SIMPLE_PINHOLE`.
+
+A pinhole camera maps a point $\mathbf{p} = (x, y, z)$ in its own coordinates (x right, y down,
+z forward, COLMAP's convention) to the pixel
+$$
+u = f_x \frac{x}{z} + c_x, \qquad v = f_y \frac{y}{z} + c_y .
+$$
+A world point $\mathbf{X}$ is first moved into camera coordinates by $\mathbf{p} = R\mathbf{X} + \mathbf{t}$.
+Everything later in the post uses only these two formulas.
+
+### What the dataset looks like
+
+After `convert.py`, the scene folder is a standard COLMAP dataset:
+
+| File | Contents | Read by |
+| --- | --- | --- |
+| `images/0001.jpg …` | undistorted frames | `loadCam` → `Camera.original_image` |
+| `sparse/0/cameras.bin` | intrinsics: model `PINHOLE`, width, height, $f_x$, $f_y$, $c_x$, $c_y$ | `read_intrinsics_binary` |
+| `sparse/0/images.bin` | per image: rotation quaternion `qvec`, translation `tvec`, file name | `read_extrinsics_binary` |
+| `sparse/0/points3D.bin` | sparse points: xyz, RGB, reprojection error, which images saw them | `read_points3D_binary` → `points3D.ply` |
+
+This is where the **labels** are. 3DGS is trained without any 3D ground truth: no depth, no
+meshes, no point labels. One training example is a pair *(camera, photo)*: render the scene
+from that camera, and the photo taken from there is the target, pixel by pixel. The 3D
+structure is whatever makes all those renders match all those photos at once. Two things
+follow. The poses are themselves estimates from SfM, so a badly registered frame is a wrong
+label that training cannot fix. And with `--eval`, every 8th image (sorted by name) is held out
+as a **test view**, never trained on, to measure how well the scene generalises to new
+viewpoints.<Sidenote>`llffhold = 8` in
+[`readColmapSceneInfo`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/scene/dataset_readers.py#L179-L201),
+the split used by Mip-NeRF 360. Without `--eval` all images are trained on.</Sidenote>
+
+Two more preprocessing steps happen when the data is loaded. Images wider than 1,600 pixels
+are downscaled to 1,600 unless `-r` says otherwise (`loadCam`). And `getNerfppNorm` computes
+the **scene extent**: 1.1 times the largest distance of a camera centre from the mean centre.
+The extent sets the scale of the position learning rate and the size thresholds of
+densification, so the same hyperparameters work for a tabletop and a building.
+
+## The model: a cloud of 3D Gaussians
+
+### Parameters of one Gaussian
+
+A **3D Gaussian** here is a fuzzy ellipsoid with a centre $\boldsymbol\mu$ and a covariance
+matrix $\Sigma$. Its "amount" at a point $\mathbf{x}$ is
+$$
+G(\mathbf{x}) = \exp\!\left(-\tfrac12 (\mathbf{x}-\boldsymbol\mu)^\top \Sigma^{-1} (\mathbf{x}-\boldsymbol\mu)\right),
+$$
+1 at the centre and falling off smoothly, faster along the ellipsoid's short axes. Each
+Gaussian also has an **opacity** $o$ (how much it blocks what is behind it, at its centre) and
+a view-dependent **colour**. Everything the model learns is stored in six tensors of
+[`GaussianModel`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/scene/gaussian_model.py):
+
+| Tensor | Shape | Activation | Meaning | Adam learning rate |
+| --- | --- | --- | --- | ---: |
+| `_xyz` | $N \times 3$ | none | centre $\boldsymbol\mu$ | $1.6 \times 10^{-4}$ × extent, decaying |
+| `_features_dc` | $N \times 1 \times 3$ | $+0.5$, clamp at 0 | SH degree 0 (base colour) | 0.0025 |
+| `_features_rest` | $N \times 15 \times 3$ | — | SH degrees 1–3 | 0.000125 |
+| `_opacity` | $N \times 1$ | sigmoid | opacity $o$ | 0.025 |
+| `_scaling` | $N \times 3$ | exp | standard deviations $s_x, s_y, s_z$ | 0.005 |
+| `_rotation` | $N \times 4$ | normalise | rotation quaternion | 0.001 |
+
+The **activations** are there so that gradient descent can move each raw number anywhere on
+the real line while the value it stands for stays valid: `exp` keeps scales positive, `sigmoid`
+keeps opacity in $(0, 1)$, and normalising keeps the quaternion a pure rotation. Each tensor has
+its own learning rate because they live on very different scales: a position step is measured
+in scene units, an opacity step in logits.<Sidenote>From `OptimizationParams` in
+[`arguments/__init__.py`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/arguments/__init__.py#L74-L100)
+and `training_setup`. The higher SH degrees get `feature_lr / 20`.</Sidenote>
+
+### Covariance from scale and rotation
+
+A covariance matrix must be symmetric and **positive semi-definite** (no negative variance in
+any direction). Optimising its six entries directly would let a gradient step break that. 3DGS
+instead stores a scale vector and a rotation, and builds
+$$
+\Sigma = R\,S\,S^\top R^\top, \qquad S = \operatorname{diag}(s_x, s_y, s_z),
+$$
+which is positive semi-definite for any values. Read it as: take a unit sphere, stretch it by
+$s_x, s_y, s_z$ along the axes, then rotate it by $R$. The rotation comes from the quaternion
+$q = (w, x, y, z)$ in the usual way
+([`build_rotation`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/utils/general_utils.py#L78-L99);
+the CUDA `computeCov3D` does the same).
+
+**Worked example.** Take $s = (0.25, 0.08, 0.05)$, a flat, elongated splat, rotated
+$30°$ about the $z$ axis: $q = (\cos 15°, 0, 0, \sin 15°) = (0.9659, 0, 0, 0.2588)$. Then
+$$
+R = \begin{pmatrix} 0.866 & -0.5 & 0 \\ 0.5 & 0.866 & 0 \\ 0 & 0 & 1 \end{pmatrix},\qquad
+\Sigma = \begin{pmatrix} 0.0485 & 0.0243 & 0 \\ 0.0243 & 0.0204 & 0 \\ 0 & 0 & 0.0025 \end{pmatrix}.
+$$
+Check one entry: $\Sigma_{11} = 0.866^2 \cdot 0.25^2 + 0.5^2 \cdot 0.08^2 = 0.75 \cdot 0.0625 + 0.25 \cdot 0.0064 = 0.0485$.
+The off-diagonal $0.0243$ is the tilt: the long axis now points 30° up from $x$. This Gaussian
+reappears in the rendering section, where it is projected to the screen.
+
+### Colour from spherical harmonics
+
+A shiny surface looks different from different sides, so colour cannot be one RGB triple. 3DGS
+stores colour as a function on the sphere of viewing directions, written in **spherical
+harmonics** (SH): the sphere's analogue of a Fourier series. Degree 0 is one constant; degree 1
+adds three terms linear in the direction; degrees 2 and 3 add 5 and 7 more. Up to degree 3
+that is $1 + 3 + 5 + 7 = 16$ coefficients per colour channel, 48 numbers per Gaussian. The
+renderer evaluates them for the unit direction $\mathbf{d}$ from the camera centre to the
+Gaussian (`computeColorFromSH`):
+$$
+c(\mathbf{d}) = \max\!\Big(0,\ C_0 k_0 - C_1 d_y k_1 + C_1 d_z k_2 - C_1 d_x k_3 + \dots + 0.5\Big),
+$$
+with $C_0 = 0.28209$ and $C_1 = 0.48860$.
+
+**Worked example.** A point that SfM found with colour 0.8 (in one channel) starts with
+$k_0 = (0.8 - 0.5)/C_0 = 1.0635$ (that is `RGB2SH`) and all other coefficients zero, so it looks
+0.8 from everywhere. If training sets $k_2 = 0.4$, the colour becomes $0.8 + 0.1954\,d_z$: 0.995
+seen along $+z$, 0.605 along $-z$, and still 0.8 side-on.
+
+<LineChart
+	x={() => Array.from({ length: 91 }, (_, i) => i * 2)}
+	series={[
+		{ name: "degree 0 only (k₀ = 1.0635)", fn: () => SH_C0 * 1.0634723 + 0.5 },
+		{ name: "plus k₂ = 0.4 (degree 1)", fn: (a) => SH_C0 * 1.0634723 + 0.4886025119029199 * 0.4 * Math.cos((a * Math.PI) / 180) + 0.5 },
+	]}
+	title="One channel of a Gaussian's colour against viewing angle"
+	xLabel="angle between viewing direction and +z (degrees)"
+	yLabel="colour"
+	height={240}
+/>
+
+Training does not use all degrees from the start. `active_sh_degree` begins at 0 and rises by
+one every 1,000 steps (`oneupSHdegree`), reaching 3 at step 3,000. Early on, the Gaussians are
+still moving to the right places; letting them explain errors with view-dependent colour
+instead would bake geometry mistakes into the colour.
+
+### Initialisation from the SfM points
+
+[`create_from_pcd`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/scene/gaussian_model.py#L149-L176)
+turns every COLMAP point into one Gaussian:
+
+```python
+fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().cuda()
+fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda())
+...
+dist2 = torch.clamp_min(distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()), 0.0000001)
+scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 3)
+rots = torch.zeros((fused_point_cloud.shape[0], 4), device="cuda")
+rots[:, 0] = 1
+opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
+```
+
+So every Gaussian starts as a **sphere** (all three scales equal, identity rotation) whose
+radius is the root of `dist2`, the mean squared distance to its 3 nearest neighbours
+(`distCUDA2` from the `simple-knn` submodule). Neighbouring spheres therefore just touch, covering the surface without gaps.
+Opacity starts at 0.1, faint enough that wrong points can be faded out. Note the logs: `_scaling`
+holds $\log s$ and `_opacity` holds $\operatorname{logit}(o)$, so the activations above turn
+them back.
+
+## Rendering: from Gaussians to pixels
+
+Rendering one image takes three steps, each a CUDA kernel or a library call in
+`rasterizer_impl.cu`: **preprocess** every Gaussian (project it to the screen), **sort** the
+(tile, Gaussian) pairs, and **blend** each pixel. All of it is differentiable, which is what
+makes training possible.
+
+### Projecting a Gaussian
+
+A Gaussian seen through a camera is, to a good approximation, a 2D Gaussian on the screen. Its
+centre is just the projected centre. Its 2D covariance comes from **EWA splatting**: linearise
+the projection at the centre, and push $\Sigma$ through the linear map,
+$$
+\Sigma' = J\,W\,\Sigma\,W^\top J^\top, \qquad
+J = \begin{pmatrix} f_x/z & 0 & -f_x x / z^2 \\ 0 & f_y / z & -f_y y / z^2 \end{pmatrix},
+$$
+where $W$ is the camera's rotation and $(x, y, z)$ the centre in camera coordinates. $J$ is the
+**Jacobian** of the pinhole formulas: how far the pixel moves when the point moves a little in
+$x$, $y$ or $z$.<Sidenote>M. Zwicker, H. Pfister, J. van Baar and M. Gross, *EWA Volume
+Splatting* (IEEE Visualization 2001) and *EWA Splatting* (TVCG 2002). The code cites "equations 29
+and 31". It clamps $x/z$ and $y/z$ to 1.3 × the half field of view before building $J$, so
+Gaussians far off screen do not get absurd footprints.</Sidenote>
+[`computeCov2D`](https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0/cuda_rasterizer/forward.cu#L74-L109)
+then adds $0.3$ px² to the diagonal, a low-pass filter that keeps every splat at least about a
+pixel wide, and `preprocessCUDA` derives what the later kernels need:
+
+- the **conic**, $\Sigma'^{-1}$, stored as three numbers $(a, b, c)$;
+- the eigenvalues $\lambda_{1,2}$ of $\Sigma'$, and a **radius** $r = \lceil 3\sqrt{\lambda_1}\rceil$
+  pixels, which covers the ellipse out to three standard deviations;
+- the depth $z$ for sorting, and the colour from SH for this camera.
+
+Gaussians closer than $z = 0.2$ are culled.
+
+**Worked example.** Put the Gaussian from the covariance example at $\boldsymbol\mu = (0.25, -0.1, 3)$
+in front of a camera at the origin with identity rotation, on a scaled-down $64 \times 48$
+image with $f_x = f_y = 48$ px. The centre lands at pixel
+$(48 \cdot 0.25/3 + 31.5,\ 48 \cdot (-0.1)/3 + 23.5) = (35.5,\ 21.9)$. The Jacobian is
+$$
+J = \begin{pmatrix} 16 & 0 & -1.333 \\ 0 & 16 & 0.533 \end{pmatrix}, \qquad
+\Sigma' + 0.3I = \begin{pmatrix} 12.714 & 6.217 \\ 6.217 & 5.530 \end{pmatrix} \text{ px}^2 .
+$$
+Check one entry: $\Sigma'_{11} = 16^2 \cdot 0.0485 + 1.333^2 \cdot 0.0025 + 0.3 = 12.41 + 0.004 + 0.3 = 12.71$.
+Its eigenvalues are 16.30 and 1.94, so the ellipse is about $\sqrt{16.30} = 4.04$ px by
+$1.39$ px (one standard deviation), and $r = \lceil 3 \cdot 4.04 \rceil = 13$ px. The conic is
+$(0.1747, -0.1964, 0.4017)$.
+
+The figure starts with exactly this Gaussian. The blue shading is the $\alpha$ each pixel would
+get; the dashed square is the $\pm r$ box; the shaded tiles are the ones it is sent to (next
+section). Drag the sliders: depth $z$ shrinks the footprint as $1/z$, *tilt x* turns the thin
+$s_z$ axis to face the camera, and the matrices below update.
+
+<GaussianFootprint />
+
+### Tiles and the global sort
+
+Blending needs, for every pixel, the Gaussians that cover it in front-to-back order. Sorting per
+pixel would be far too slow. Instead the screen is cut into **tiles** of $16 \times 16$ pixels
+(`BLOCK_X = BLOCK_Y = 16`), and the work is:
+
+1. `getRect` turns the $\pm r$ box into a range of tiles. Our example spans x tiles 1–2 and y
+   tiles 0–2 of the $4 \times 3$ grid: **6 tiles**.
+2. `duplicateWithKeys` writes one entry per (tile, Gaussian) pair. The value is the Gaussian's
+   index; the 64-bit **key** has the tile index in its high 32 bits and the depth's float bits
+   in the low 32. For our Gaussian, $z = 3.0$ is `0x40400000` as a float, so its entry in tile 1
+   has key `0x1_40400000` and in tile 6, `0x6_40400000`.
+3. One **radix sort** (`cub::DeviceRadixSort::SortPairs`) of all keys orders the list by tile,
+   and within a tile by depth. This works because positive IEEE floats sort the same way as
+   their bit patterns read as unsigned integers.
+4. `identifyTileRanges` finds where each tile's run starts and ends in the sorted list.
+
+One global sort replaces millions of per-pixel sorts. The price is that the order is per tile,
+not per pixel, and by centre depth only, so two Gaussians that cross each other blend in a
+slightly wrong order. In practice the Gaussians are small enough that this is rarely visible.
+
+### Alpha blending at a pixel
+
+[`renderCUDA`](https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0/cuda_rasterizer/forward.cu#L273-L397)
+runs one thread block per tile and one thread per pixel. The block loads its tile's sorted
+Gaussians into shared memory 256 at a time, and each thread walks the list, nearest first:
+
+```cpp
+float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+if (power > 0.0f) continue;
+float alpha = min(0.99f, con_o.w * exp(power));      // con_o.w is the opacity
+if (alpha < 1.0f / 255.0f) continue;
+float test_T = T * (1 - alpha);
+if (test_T < 0.0001f) { done = true; continue; }
+for (int ch = 0; ch < CHANNELS; ch++)
+    C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
+T = test_T;
+```
+
+Here $d$ is the offset from the pixel to the Gaussian's centre, so `power` is
+$-\tfrac12 d^\top \Sigma'^{-1} d$, and $\alpha_i = \min(0.99,\ o_i\, e^{\text{power}})$. The
+variable `T` is the **transmittance**: the fraction of light from behind that still gets through
+everything in front. The loop computes
+$$
+C = \sum_i c_i\, \alpha_i \prod_{j \lt i} (1 - \alpha_j) \;+\; T_{\text{final}} \cdot c_{\text{bg}} .
+$$
+This is the same formula NeRF uses to integrate along a ray, with $\alpha_i$ coming from a
+Gaussian instead of from density times step length. The three cut-offs make it fast and stable:
+$\alpha$ is capped at 0.99 so $1-\alpha$ never reaches 0 (the backward pass divides by it);
+Gaussians contributing less than 1/255 are skipped; and once $T$ would drop below $10^{-4}$ the
+pixel is opaque and the thread stops. In our example Gaussian, pixel $(35, 22)$ is 0.5 px from
+the centre and gets $\alpha = 0.8 \cdot e^{-0.034} = 0.774$; pixel $(40, 20)$ gets 0.012; pixel
+$(31, 28)$ gets $3.5 \times 10^{-7}$ and is skipped.
+
+**Worked example.** Five Gaussians overlap one pixel. For each we know its depth, opacity and
+squared distance $d^2 = d^\top \Sigma'^{-1} d$ from the pixel. Step through the blend:
+
+<CompositeSteps gaussians={compositeExample} title="Blending one pixel, nearest Gaussian first" />
+
+Check the first two rows by hand. A has $\alpha = 0.6\,e^{-0.25} = 0.4673$ and takes that share
+of the pixel, leaving $T = 0.5327$. B has $\alpha = 0.9\,e^{-0.6} = 0.4939$ but only gets
+$0.4939 \times 0.5327 = 0.2631$, because A is in front. C is far from the pixel
+($\alpha = 0.0003$) and is skipped. After D and E, $T = 0.00026$: the background (black here)
+contributes almost nothing, and the pixel is $(0.521, 0.350, 0.344)$.
+
+### The backward pass
+
+Training needs the derivative of the loss with respect to every Gaussian's parameters. PyTorch
+cannot trace through a CUDA kernel, so the rasteriser ships a hand-written backward pass
+(`backward.cu`). It walks each pixel's list in reverse, back to front. The forward pass saved
+only the final $T$ and the index of the last contributor per pixel; the backward pass recovers
+each earlier $T$ by division, `T = T / (1.f - alpha)`, which is why $\alpha$ must stay below 1.
+Going backwards also gives, for free, the colour of everything behind Gaussian $i$, which the
+gradient of $\alpha_i$ needs:
+$$
+\frac{\partial C}{\partial \alpha_i} = T_i \left(c_i - B_i\right),
+$$
+where $T_i$ is the transmittance in front of $i$ and $B_i$ is the colour that the Gaussians
+behind $i$ (and the background) would show through it. Raising $\alpha_i$ helps exactly when
+$c_i$ is closer to the target than what is behind it. From $\partial L/\partial \alpha_i$ the
+chain rule continues to the opacity, the conic, the 2D mean, and through $\Sigma'$ and $J$ to
+the scale, rotation and 3D position, with `atomicAdd` because many pixels touch one
+Gaussian.<Sidenote>Backpropagation through such hand-written pieces is the same reverse-mode
+chain rule as in [Backpropagation](/blog/backpropagation/); here the "graph" is a sorted list
+per pixel.</Sidenote> One by-product matters later: the gradient with respect to each Gaussian's
+**2D screen position**, which densification uses to find under-fitted regions.
+
+## Training
+
+### The loss: comparing a render with a photo
+
+For a training camera, the loss compares the render $\hat I$ with that camera's photo $I$ (the
+label):
+$$
+\mathcal{L} = (1 - \lambda)\, \lVert \hat I - I \rVert_1 + \lambda\, \big(1 - \operatorname{SSIM}(\hat I, I)\big),
+\qquad \lambda = 0.2 .
+$$
+The **L1** term is the mean absolute difference per pixel and channel. **SSIM** (structural
+similarity) compares local means, variances and covariance in $11 \times 11$ Gaussian windows,
+so it rewards matching edges and texture rather than only average colour; `1 - SSIM` is often
+called D-SSIM. Both are cheap and differentiable. There is no regulariser by default; optional
+extras (depth supervision from a monocular depth network, per-image exposure) are off unless
+enabled.
+
+### One training step
+
+The loop in
+[`train.py`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/train.py#L73-L190),
+with the viewer and logging removed:
+
+```python
+for iteration in range(first_iter, opt.iterations + 1):          # 30,000 by default
+    gaussians.update_learning_rate(iteration)                     # position LR schedule
+    if iteration % 1000 == 0:
+        gaussians.oneupSHdegree()                                 # 0 → 1 → 2 → 3
+    if not viewpoint_stack:                                       # one random view per step,
+        viewpoint_stack = scene.getTrainCameras().copy()          # each view once per epoch
+    viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
+
+    render_pkg = render(viewpoint_cam, gaussians, pipe, bg)
+    image = render_pkg["render"]
+    gt_image = viewpoint_cam.original_image.cuda()                # the label
+    Ll1 = l1_loss(image, gt_image)
+    loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
+    loss.backward()
+
+    with torch.no_grad():
+        if iteration < opt.densify_until_iter:                    # 15,000
+            gaussians.max_radii2D[vis] = torch.max(gaussians.max_radii2D[vis], radii[vis])
+            gaussians.add_densification_stats(viewspace_point_tensor, vis)
+            if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
+                size_threshold = 20 if iteration > opt.opacity_reset_interval else None
+                gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii)
+            if iteration % opt.opacity_reset_interval == 0:       # every 3,000
+                gaussians.reset_opacity()
+        gaussians.optimizer.step()
+        gaussians.optimizer.zero_grad(set_to_none=True)
+```
+
+The **batch size is one image**. Each step renders one full image and updates every Gaussian it
+touched. 30,000 steps on a scene of 200 photos is about 150 passes over the data.
+
+### Optimiser and learning-rate schedule
+
+All six tensors share one **Adam** optimiser (with `eps=1e-15`), one parameter group each with
+the learning rates from the table above (Adam itself is covered in
+[Gradient Descent](/blog/gradient-descent/)). Only the position's rate changes over time:
+`get_expon_lr_func` interpolates it log-linearly from $1.6 \times 10^{-4}$ to
+$1.6 \times 10^{-6}$ (both times the scene extent) over 30,000 steps:
+$$
+\eta(t) = \exp\!\big((1-\tfrac{t}{T})\ln \eta_0 + \tfrac{t}{T} \ln \eta_T\big).
+$$
+At step 7,000 that is $5.46 \times 10^{-5}$, and at 15,000, $1.6 \times 10^{-5}$. Large early
+steps let Gaussians travel to the surfaces; small late steps let them settle without jitter.
+
+<LineChart
+	x={() => Array.from({ length: 101 }, (_, i) => i * 300)}
+	series={[{ name: "position learning rate", fn: (s) => expLr(s, 1.6e-4, 1.6e-6, 30000) * 1e5 }]}
+	title="Position learning rate ÷ scene extent, in units of 10⁻⁵"
+	xLabel="training step"
+	yLabel="η(t) / extent × 10⁵"
+	height={240}
+/>
+
+### Adaptive density control: clone, split, prune
+
+The SfM cloud is sparse: textureless walls and sky have few or no points, and fine detail needs
+far more Gaussians than SfM found. Gradient descent can move, resize and recolour Gaussians but
+cannot create them. **Adaptive density control** does that, every 100 steps from step 500 to
+15,000 (144 rounds).
+
+The signal is the screen-space gradient. For every Gaussian visible in a step,
+`add_densification_stats` adds the norm of $\partial\mathcal{L}/\partial \boldsymbol\mu_{2D}$
+(in normalised device coordinates) to `xyz_gradient_accum` and counts the view in `denom`. A
+large average means the loss keeps pulling the Gaussian around on screen: its region is not
+reconstructed well. Gaussians with an average at or above `densify_grad_threshold` = 0.0002
+are densified, in one of two ways depending on their size, measured against
+`percent_dense` × extent = 1% of the scene extent:
+
+- **Clone** (`densify_and_clone`) if the Gaussian is small, its largest scale at most 1% of the
+  extent. The region is **under-reconstructed**: geometry is missing, so copy the Gaussian
+  unchanged and let the two copies move apart under the next gradients.
+- **Split** (`densify_and_split`) if it is larger. One big Gaussian is
+  **over-reconstructing** a region with detail. Replace it with $N = 2$ Gaussians whose centres
+  are sampled from the original Gaussian itself and whose scales are divided by $0.8N = 1.6$:
+
+```python
+stds = self.get_scaling[selected_pts_mask].repeat(N,1)
+samples = torch.normal(mean=torch.zeros((stds.size(0), 3), device="cuda"), std=stds)
+rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
+new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
+```
+
+Then **pruning** removes Gaussians whose opacity fell below 0.005 (they contribute nothing), and
+after step 3,000 also those with a screen radius over 20 px or a world scale over 10% of the
+extent (they are usually smeared "floaters" covering for bad geometry).
+
+**Opacity reset.** Every 3,000 steps (3,000 to 12,000), `reset_opacity` clamps every opacity to
+at most 0.01, and zeroes its Adam moments. Gaussians that are really needed regain their opacity
+within a few hundred steps, because the loss demands it; the ones that were only propping up a
+wrong solution stay faint and are pruned at the next round. Floaters near the cameras are the
+typical victims.
+
+Concretely, with an extent of 5 (a room), the size boundary is $0.01 \times 5 = 0.05$: a
+Gaussian with largest scale 0.03 and average gradient 0.0003 is cloned; one with largest scale
+0.2 is split into two with largest scale $0.2 / 1.6 = 0.125$; one wider than $0.1 \times 5 = 0.5$
+is pruned after step 3,000. Each cloned or split Gaussian joins the optimiser with fresh, zero
+Adam moments (`cat_tensors_to_optimizer`), so it starts without the momentum of its parent.
+
+### A toy scene, trained end to end
+
+The figure below is a real (small) training run. A toy scene, a checkered disc with a red box
+and two spheres, was ray-traced from **24 cameras on an orbit**, one every 15°: our stand-in for
+the frames of a walk-around video. Frames 0, 8 and 16 were held out as test views
+(`llffhold = 8`) and the other 21 were trained on. The training script is a PyTorch
+re-implementation of the steps above: one random view per step, $0.8\,\text{L1} + 0.2\,(1 - \text{SSIM})$,
+Adam with the paper's learning rates, the EWA projection with the $+0.3$ term, front-to-back
+blending with the same cut-offs, clone, split, prune and opacity reset. It is scaled down: 64 × 64
+images, 3,000 steps, densification every 100 steps from 100 to 1,500, one opacity reset at step
+1,000, and a gradient threshold of 0.0015 (the paper's 0.0002 grew too many Gaussians at this
+resolution).<Sidenote>Skipped for the toy: COLMAP (poses are known exactly; the initial cloud is
+400 points sampled from the surfaces with positional noise of 0.01 scene units and slightly noisy
+colours, to imitate SfM) and SH degrees above 0 (the scene is diffuse, so colour does not depend on view). Trained
+with PyTorch 2.15 on a CPU, sorting (pixel, depth) pairs like the tile lists. The browser
+re-renders the saved Gaussians with its own port of the blending loop; its test-view PSNR agrees
+with the PyTorch renderer's to within 0.25 dB at every snapshot, and its ray tracer reproduces
+the training frames exactly.</Sidenote>
+
+Pick a snapshot, then drag the orbit angle. On a multiple of 15° you see a training frame (or one
+of the three test frames); in between, a view no camera ever took, with its ground truth
+ray-traced on the spot so you can judge it. *Scale ×* shrinks every Gaussian, as the SIBR
+viewer's scaling modifier does, to show how the image is built from individual splats.
+
+<SplatTraining title="3DGS on a toy scene: 24 orbit frames, 3,000 steps" />
+
+What to look for:
+
+- **Step 0** is the "SfM" initialisation: 400 faint spheres. The centres panel shows how sparse
+  it is. Test PSNR is 12.6 dB.
+- **Steps 300–1,000**: densification at work. Splits dominate early (1,666 splits against 246
+  clones over the run), because the initial spheres are large compared with the detail. The count
+  climbs from 400 to 2,121 and test PSNR to 22 dB by step 600.
+- **Step 1,000 (reset)**: every opacity has just been clamped to 0.01 and the image is nearly
+  black (8.3 dB). One hundred steps later it is back to 24.3 dB, and 35 Gaussians that did not
+  recover their opacity are pruned at step 1,100.
+- **Step 3,000**: 2,244 Gaussians (400 + 246 + 1,666 − 68 pruned). Training views reach 27.5 dB
+  and test views 25.8 dB. The gap is the generalisation error. Drag to a novel angle and
+  compare the two images to see where it comes from.
+
+## Output
+
+### The .ply file
+
+Training writes into `output/<run>/` (a random name unless `-m` is given): `cfg_args` (the
+arguments), `cameras.json` (every camera's pose and intrinsics), `input.ply` (the SfM cloud),
+and at steps 7,000 and 30,000 `point_cloud/iteration_<k>/point_cloud.ply`. That last file *is*
+the 3D scene. `save_ply` writes one vertex per Gaussian, with **62 float32 properties**, the raw
+(pre-activation) values:
+
+| Properties | Count | Stored as |
+| --- | ---: | --- |
+| `x, y, z` | 3 | centre |
+| `nx, ny, nz` | 3 | always 0 (kept for viewer compatibility) |
+| `f_dc_0..2` | 3 | SH degree 0 per channel |
+| `f_rest_0..44` | 45 | SH degrees 1–3, all coefficients of R, then G, then B |
+| `opacity` | 1 | logit of $o$ |
+| `scale_0..2` | 3 | $\log s$ |
+| `rot_0..3` | 4 | quaternion $(w, x, y, z)$, not normalised |
+| **total** | **62** | 248 bytes per Gaussian |
+
+A scene with one million Gaussians is therefore about 248 MB. To use the file, apply the same
+activations as `GaussianModel`: `exp` to the scales, `sigmoid` to the opacity, normalise the
+quaternion, evaluate SH for the view direction and add 0.5. Most splat viewers read this layout directly.
+
+The file is not a mesh: there are no faces and no well-defined surface, just overlapping
+translucent blobs. Getting a mesh out needs extra work, such as methods that flatten Gaussians
+onto surfaces (SuGaR, 2D Gaussian Splatting) before extracting one.
+
+### Evaluation
+
+`render.py -m output/<run>` renders every train and test camera into
+`<run>/{train,test}/ours_<iter>/renders` next to the matching `gt` images, and `metrics.py`
+compares them with three metrics, averaged over the test views:
+
+- **PSNR** (peak signal-to-noise ratio), $20 \log_{10}\!\big(1/\sqrt{\text{MSE}}\big)$ for images in
+  $[0, 1]$. Higher is better; each +6 dB halves the RMS error.
+- **SSIM**, the same structural similarity as in the loss.
+- **LPIPS** with VGG features: a learned perceptual distance, lower is better.
+
+Only the test views measure what we care about, how the scene looks from somewhere new. A
+training-view PSNR far above the test-view PSNR means the Gaussians have memorised the photos,
+for instance as floaters that only look right from the cameras they were fitted to.
+
+## Practical considerations
+
+- **Capture decides quality.** Most failures are in the video, not the optimiser: motion blur,
+  too little parallax (turning on the spot instead of walking around), reflective or
+  textureless surfaces that SIFT cannot match, moving people, and changing exposure. If COLMAP
+  registers only part of the frames, the rest of the scene has no labels.
+- **Memory grows with the Gaussian count**, which grows during densification. The README asks for
+  24 GB of VRAM for paper-quality training; raising `--densify_grad_threshold` or
+  `--densification_interval`, or lowering `--densify_until_iter`, trades quality for memory.
+  `--data_device cpu` keeps the images in host memory.
+- **Floaters** are blobs in mid-air that make training views right and novel views wrong. The
+  opacity reset and the size-based pruning exist to remove them; held-out test views are how you
+  notice them.
+- **Optional features** in the current code, all off by default: `--antialiasing` (the
+  Mip-Splatting EWA filter, which also turns on the opacity compensation visible in
+  `preprocessCUDA`), `--train_test_exp` (one learned 3 × 4 colour transform per image for
+  exposure changes), `-d <depths>` (an inverse-depth loss against monocular depth maps from
+  Depth Anything V2), and `--optimizer_type sparse_adam` (updates only the visible Gaussians,
+  2.7× faster training according to the README).
+
+## Summary
+
+- A video becomes training data in two steps: sample a few frames per second with `ffmpeg`, then
+  run COLMAP to get one pinhole camera per frame and a sparse coloured point cloud. The photos
+  are the labels; there is no 3D ground truth.
+- The scene is a set of 3D Gaussians, each with a centre, a scale and a rotation (giving
+  $\Sigma = R S S^\top R^\top$), an opacity and 48 SH colour coefficients: 59 learned numbers,
+  stored raw behind `exp`, `sigmoid` and normalisation.
+- Rendering projects each Gaussian to a 2D ellipse with $J W \Sigma W^\top J^\top$, sorts
+  (tile, depth) keys once for the whole image, and blends each pixel front to back with
+  $C = \sum_i c_i \alpha_i \prod_{j \lt i}(1-\alpha_j)$, all differentiable.
+- Training renders one random training view per step, minimises $0.8\,\text{L1} + 0.2\,\text{D-SSIM}$
+  with Adam, and every 100 steps clones small and splits large Gaussians with large screen-space
+  gradients, prunes transparent or huge ones, and resets opacity every 3,000 steps.
+- The output is a `.ply` of 62 floats per Gaussian; quality is judged on held-out views with PSNR,
+  SSIM and LPIPS.
+
+## References
+
+- B. Kerbl, G. Kopanas, T. Leimkühler, G. Drettakis. [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://arxiv.org/abs/2308.04079). ACM TOG 42(4), SIGGRAPH 2023.
+- Reference implementation: [graphdeco-inria/gaussian-splatting @ 54c035f](https://github.com/graphdeco-inria/gaussian-splatting/tree/54c035f7834b564019656c3e3fcc3646292f727d) (`convert.py`, `train.py`, `scene/`, `gaussian_renderer/`, `utils/`).
+- CUDA rasteriser: [graphdeco-inria/diff-gaussian-rasterization @ 9c5c202](https://github.com/graphdeco-inria/diff-gaussian-rasterization/tree/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0) (`cuda_rasterizer/forward.cu`, `backward.cu`, `rasterizer_impl.cu`).
+- J. L. Schönberger, J.-M. Frahm. [Structure-from-Motion Revisited](https://openaccess.thecvf.com/content_cvpr_2016/html/Schonberger_Structure-From-Motion_Revisited_CVPR_2016_paper.html). CVPR 2016 (COLMAP).
+- M. Zwicker, H. Pfister, J. van Baar, M. Gross. EWA Volume Splatting (IEEE Visualization 2001) and EWA Splatting (IEEE TVCG 2002).
+- B. Mildenhall et al. [NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis](https://arxiv.org/abs/2003.08934). ECCV 2020.

@@ -1,0 +1,178 @@
+---
+// A scaled-down 3D Gaussian Splatting run, replayed in the browser. A ray-traced toy scene (a
+// checkered disc, a box and two spheres) was "filmed" by 24 cameras on an orbit, every 15°; frames
+// 0, 8 and 16 were held out as test views (llffhold = 8) and the other 21 trained on, for 3,000
+// steps, with the reference implementation's loss, learning rates, densification and opacity
+// reset (toy3dgs.py, outside the repo). Pick a snapshot and an orbit angle: the figure ray-traces
+// the ground truth for that angle (so novel views between frames can be checked too), renders the
+// snapshot's Gaussians with the same front-to-back blending as renderCUDA, plots their centres,
+// and reports this view's PSNR. Below, the training loss and the Gaussian count, with the
+// densification steps and the opacity reset marked.
+// Data in toySplatData.ts; logic in splatting.ts.
+// Usage in .mdx:
+//   <SplatTraining />
+//   <SplatTraining snapshot={0} angle={45} />
+import Player from "../sampling/Player.astro";
+import "../sampling/sampling.css";
+import "./splatting.css";
+import { toySnaps } from "./toySplatData";
+
+interface Props {
+	/** Index into the snapshots (default: the last). */
+	snapshot?: number;
+	angle?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	snapshot = toySnaps.length - 1,
+	angle = 45,
+	title,
+	caption,
+} = Astro.props;
+---
+
+<figure class="smp-fig gs-train" data-snap={snapshot} data-angle={angle}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="gs-chips">
+		<span class="gs-chips-label">after step</span>
+		{
+			toySnaps.map((s, i) => (
+				<button type="button" class="gs-chip" data-i={i}>
+					{s.iter}
+					{s.iter === 1000 ? " (reset)" : ""}
+				</button>
+			))
+		}
+	</div>
+	<div class="gs-views">
+		<div><canvas class="c-gt" width="64" height="64"></canvas><span class="gs-cap l-gt">ground truth</span></div>
+		<div><canvas class="c-render" width="64" height="64"></canvas><span class="gs-cap">render</span></div>
+		<div><canvas class="c-pts" width="64" height="64"></canvas><span class="gs-cap">Gaussian centres</span></div>
+	</div>
+	<div class="smp-controls">
+		<Player />
+		<label class="smp-slider">orbit angle = <strong class="v-ang"></strong>
+			<input type="range" class="i-ang" min="0" max="359" step="1" value={angle} aria-label="Orbit angle" />
+		</label>
+		<label class="smp-slider">scale × <strong class="v-mod"></strong>
+			<input type="range" class="i-mod" min="0.1" max="1" step="0.05" value="1" aria-label="Scale modifier" />
+		</label>
+	</div>
+	<div class="smp-metrics">
+		<div><span>view</span><strong class="m-view"></strong></div>
+		<div><span>Gaussians</span><strong class="m-n"></strong></div>
+		<div><span>PSNR of this view</span><strong class="m-psnr"></strong></div>
+		<div><span>mean PSNR train / test views</span><strong class="m-split"></strong></div>
+	</div>
+	<svg class="smp-svg gs-curve" viewBox="0 0 640 210" role="img" aria-label="Training loss and number of Gaussians against step"></svg>
+	<div class="smp-legend">
+		<span><i class="k-p"></i>loss (moving average)</span>
+		<span><i class="gs-k-count"></i>number of Gaussians (right axis)</span>
+		<span><i class="gs-k-dens"></i>densify and prune</span>
+		<span><i class="gs-k-reset"></i>opacity reset</span>
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { axes, bindPlayer, el, fmt } from "../sampling/plot";
+	import { decodeSnapshot, orbitCamera, psnr, renderSplats, traceScene } from "./splatting";
+	import { TOY_HI, TOY_LO, toyMeta, toySnaps } from "./toySplatData";
+
+	const { W, H, focal, frames, test } = toyMeta;
+	const cache = new Map<number, number[]>();
+	const snap = (i: number) => {
+		let g = cache.get(i);
+		if (!g) {
+			g = decodeSnapshot(toySnaps[i].data, TOY_LO, TOY_HI);
+			cache.set(i, g);
+		}
+		return g;
+	};
+
+	function attach(fig: HTMLElement) {
+		let si = Number(fig.dataset.snap);
+		const angIn = fig.querySelector<HTMLInputElement>(".i-ang")!;
+		const modIn = fig.querySelector<HTMLInputElement>(".i-mod")!;
+		const chips = [...fig.querySelectorAll<HTMLButtonElement>(".gs-chip")];
+		const ctx = (c: string) => fig.querySelector<HTMLCanvasElement>(c)!.getContext("2d")!;
+		const [cg, cr, cp] = [ctx(".c-gt"), ctx(".c-render"), ctx(".c-pts")];
+		const curve = fig.querySelector<SVGSVGElement>(".gs-curve")!;
+
+		function drawCurve() {
+			curve.replaceChildren();
+			const log = toyMeta.log;
+			const maxN = 2500;
+			const A = axes(curve, { x: 52, y: 10, w: 530, h: 160 }, [0, toyMeta.iters], [0, 0.22], { xLabel: "training step", yLabel: "loss", yTicks: 4 });
+			for (const e of toyMeta.events) {
+				const x = A.sx(e.iter);
+				el("line", { x1: x, x2: x, y1: A.box.y, y2: A.box.y + A.box.h, class: "reset" in e ? "gs-reset-line" : "gs-dens-line" }, curve);
+			}
+			const sN = (n: number) => A.box.y + A.box.h - (n / maxN) * A.box.h;
+			for (let n = 0; n <= maxN; n += 500)
+				el("text", { x: A.box.x + A.box.w + 5, y: sN(n) + 3.5, class: "smp-tick" }, curve, String(n));
+			el("path", { d: `M${log.map((p) => `${A.sx(p[0]).toFixed(1)},${A.sy(p[1]).toFixed(1)}`).join("L")}`, class: "smp-p" }, curve);
+			el("path", { d: `M${A.sx(0)},${sN(toySnaps[0].n)}L${log.map((p) => `${A.sx(p[0]).toFixed(1)},${sN(p[2]).toFixed(1)}`).join("L")}`, class: "gs-count" }, curve);
+			const it = toySnaps[si].iter;
+			el("line", { x1: A.sx(it), x2: A.sx(it), y1: A.box.y, y2: A.box.y + A.box.h, class: "gs-cur-line" }, curve);
+			el("text", { x: it > toyMeta.iters * 0.8 ? A.sx(it) - 4 : A.sx(it) + 4, "text-anchor": it > toyMeta.iters * 0.8 ? "end" : "start", y: A.box.y + 12, class: "smp-text" }, curve, `step ${it}`);
+		}
+
+		function draw() {
+			const ang = Number(angIn.value);
+			const mod = Number(modIn.value);
+			fig.querySelector(".v-ang")!.textContent = `${ang}°`;
+			fig.querySelector(".v-mod")!.textContent = fmt(mod, 2);
+			const cam = orbitCamera(ang);
+			const gt = cg.createImageData(W, H);
+			traceScene(cam, W, H, focal, gt.data);
+			cg.putImageData(gt, 0, 0);
+			const g = snap(si);
+			const im = cr.createImageData(W, H);
+			renderSplats(g, cam, W, H, focal, im.data, false, mod);
+			cr.putImageData(im, 0, 0);
+			const pts = cp.createImageData(W, H);
+			renderSplats(g, cam, W, H, focal, pts.data, true);
+			cp.putImageData(pts, 0, 0);
+			const frame = (ang * frames) / 360;
+			const isFrame = Number.isInteger(frame);
+			fig.querySelector(".m-view")!.textContent = isFrame
+				? `frame ${frame}: ${test.includes(frame) ? "held-out test view" : "training view"}`
+				: "novel view (between frames)";
+			fig.querySelector(".l-gt")!.textContent = isFrame ? `ground truth, frame ${frame}` : "ground truth (never seen)";
+			fig.querySelector(".m-n")!.textContent = toySnaps[si].n.toLocaleString("en-US");
+			fig.querySelector(".m-psnr")!.textContent = mod === 1 ? `${fmt(psnr(im.data, gt.data), 2)} dB` : "— (scale < 1)";
+			fig.querySelector(".m-split")!.textContent = `${fmt(toySnaps[si].trainPsnr, 1)} / ${fmt(toySnaps[si].testPsnr, 1)} dB`;
+			chips.forEach((c, i) => c.classList.toggle("on", i === si));
+		}
+
+		chips.forEach((c) =>
+			c.addEventListener("click", () => {
+				si = Number(c.dataset.i);
+				draw();
+				drawCurve();
+			}),
+		);
+		angIn.addEventListener("input", draw);
+		modIn.addEventListener("input", draw);
+		bindPlayer(
+			fig,
+			(dir) => {
+				angIn.value = String((Number(angIn.value) + 5 * dir + 360) % 360);
+				draw();
+				return true;
+			},
+			() => {
+				angIn.value = "0";
+				draw();
+			},
+			90,
+		);
+		draw();
+		drawCurve();
+	}
+
+	document.querySelectorAll<HTMLElement>(".gs-train").forEach(attach);
+</script>
