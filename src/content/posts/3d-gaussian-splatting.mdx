@@ -1,13 +1,16 @@
 ---
 title: "3D Gaussian Splatting: From a Phone Video to a 3D Scene"
-description: "How a walk-around .mp4 becomes a real-time 3D scene: frame sampling and COLMAP structure from motion, the Gaussian model and its parameters, the tile-based differentiable rasteriser, the training loop with its loss and densification, and the .ply it writes, read from the reference code and worked on small examples with interactive figures."
+description: "How a walk-around .mp4 becomes a real-time 3D scene, with all the mathematics built up from scratch: vectors, rotations, quaternions and Gaussians; the pinhole camera, triangulation and bundle adjustment; projecting covariances, volume rendering and spherical harmonics; the gradients, losses and Adam. Read from the reference code and worked on small examples with interactive figures."
 date: 2026-12-10
+updated: 2026-12-11
 tags: [Machine learning, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
 import LineChart from "../../utils/charts/LineChart.astro";
 import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import Gaussian2D from "../../utils/probtheory/Gaussian2D.astro";
+import CameraGeometry from "../../utils/splatting/CameraGeometry.astro";
 import GaussianFootprint from "../../utils/splatting/GaussianFootprint.astro";
 import CompositeSteps from "../../utils/splatting/CompositeSteps.astro";
 import SplatTraining from "../../utils/splatting/SplatTraining.astro";
@@ -38,14 +41,22 @@ This post follows one video all the way to a 3D scene, reading the reference imp
 ([graphdeco-inria/gaussian-splatting](https://github.com/graphdeco-inria/gaussian-splatting/tree/54c035f7834b564019656c3e3fcc3646292f727d)
 at commit `54c035f`, with its CUDA rasteriser
 [diff-gaussian-rasterization](https://github.com/graphdeco-inria/diff-gaussian-rasterization/tree/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0)
-at `9c5c202`). In order:
+at `9c5c202`). No background in geometry, probability or optimisation is assumed: every piece of
+mathematics is introduced where it is needed, with a small worked example whose numbers were
+computed by a script.<Sidenote>The scripts mirror the CUDA code line by line (NumPy and
+PyTorch 2.15), and the interactive figures run TypeScript ports that reproduce the same
+numbers.</Sidenote> In order:
 
-1. **Data preprocessing**: from `.mp4` to frames, and from frames to camera poses and a sparse
-   point cloud with COLMAP. This is also where the "labels" come from.
+0. **The mathematical toolkit**: vectors and matrices, eigenvalues and ellipses, rotations and
+   quaternions, the Gaussian distribution, and derivatives. Skip any part you already know.
+1. **Data preprocessing**: from `.mp4` to frames, the pinhole camera model, and from frames to
+   camera poses and a sparse point cloud with COLMAP (epipolar geometry, triangulation, bundle
+   adjustment). This is also where the "labels" come from.
 2. **The model**: what one Gaussian is, which numbers describe it and why they are stored the
    way they are.
 3. **Rendering**: projecting a Gaussian to the screen, sorting by tile and depth, and blending a
-   pixel front to back. This is the forward pass.
+   pixel front to back, derived from the physics of light passing through fog (volume rendering).
+   This is the forward pass; then its derivatives, the backward pass.
 4. **Training**: the loss, the optimiser, and adaptive density control (clone, split, prune),
    replayed on a small scene you can orbit in the browser.
 5. **Output**: the `.ply` file, how it is evaluated, and what goes wrong in practice.
@@ -55,6 +66,219 @@ at `9c5c202`). In order:
 Preprocessing runs once: `ffmpeg` and COLMAP, the top row and the two right-hand boxes of the
 bottom row. The rest of the bottom row, read right to left, is the 3DGS code itself. Click a box
 for what it reads and writes.
+
+## The mathematical toolkit
+
+3DGS uses a small set of ideas over and over. This section builds each from scratch, with the
+numbers that will reappear later. Every later section points back here.
+
+### Vectors and matrices
+
+A **vector** is an ordered list of numbers, written in bold: $\mathbf{a} = (1, 2, 2)$. In this post
+a 3-vector is usually a point or a direction in space, with coordinates $(x, y, z)$. Vectors add
+entry by entry, and multiplying by a number scales every entry.
+
+The **dot product** of two vectors multiplies matching entries and adds them up:
+$\mathbf{a} \cdot \mathbf{b} = a_1 b_1 + a_2 b_2 + a_3 b_3$. Its geometric meaning is
+$\mathbf{a} \cdot \mathbf{b} = \lVert \mathbf{a} \rVert\, \lVert \mathbf{b} \rVert \cos\theta$,
+where $\lVert \mathbf{a} \rVert = \sqrt{\mathbf{a} \cdot \mathbf{a}}$ is the **length** (norm) and
+$\theta$ the angle between the two. With $\mathbf{a} = (1, 2, 2)$ and $\mathbf{b} = (3, 0, 4)$:
+$\mathbf{a} \cdot \mathbf{b} = 3 + 0 + 8 = 11$, $\lVert \mathbf{a} \rVert = 3$,
+$\lVert \mathbf{b} \rVert = 5$, so $\cos\theta = 11/15$ and $\theta = 42.8°$. A **unit vector** has
+length 1; dividing a vector by its length **normalises** it.
+
+A **matrix** is a grid of numbers; an $m \times n$ matrix has $m$ rows and $n$ columns. Multiplying
+a matrix by a vector, $A\mathbf{v}$, takes the dot product of each row with $\mathbf{v}$:
+$$
+\begin{pmatrix} 2 & 1 \\ 0 & 1 \end{pmatrix} \begin{pmatrix} 1 \\ 1 \end{pmatrix}
+= \begin{pmatrix} 2\cdot 1 + 1 \cdot 1 \\ 0 \cdot 1 + 1 \cdot 1 \end{pmatrix}
+= \begin{pmatrix} 3 \\ 1 \end{pmatrix}.
+$$
+So a matrix is a **linear map**: it moves every point of space to a new place, keeping straight
+lines straight and the origin fixed. Multiplying two matrices, $AB$, gives the map "first $B$,
+then $A$"; entry $(i, j)$ of $AB$ is the dot product of row $i$ of $A$ with column $j$ of $B$. Order
+matters: $AB \ne BA$ in general.
+
+A few more words used throughout:
+
+- The **transpose** $A^\top$ swaps rows and columns: $(A^\top)_{ij} = A_{ji}$. Two rules:
+  $(AB)^\top = B^\top A^\top$, and $\mathbf{a} \cdot \mathbf{b} = \mathbf{a}^\top \mathbf{b}$ when
+  vectors are treated as one-column matrices. A matrix with $A^\top = A$ is **symmetric**.
+- The **identity** $I$ has 1s on the diagonal and 0s elsewhere; $I\mathbf{v} = \mathbf{v}$.
+- The **inverse** $A^{-1}$ undoes $A$: $A^{-1}A = I$. For a $2 \times 2$ matrix there is a formula,
+  $$
+  \begin{pmatrix} a & b \\ c & d \end{pmatrix}^{-1} = \frac{1}{ad - bc} \begin{pmatrix} d & -b \\ -c & a \end{pmatrix},
+  $$
+  which the rasteriser uses for every Gaussian.
+- The **determinant** $\det A$ ($ad - bc$ for $2 \times 2$) is the factor by which $A$ scales areas
+  (volumes in 3D). The matrix above has $\det = 2 \cdot 1 - 1 \cdot 0 = 2$: it doubles every area.
+  $\det A = 0$ means $A$ squashes space flat and has no inverse.
+
+### Eigenvalues, symmetric matrices and ellipses
+
+Most vectors change direction when a matrix is applied to them. An **eigenvector** of $A$ is one
+that does not: $A\mathbf{u} = \lambda \mathbf{u}$, where the number $\lambda$, its **eigenvalue**,
+says how much it is stretched. For a symmetric $2 \times 2$ matrix
+$\begin{pmatrix} a & b \\ b & c \end{pmatrix}$, the condition $\det(A - \lambda I) = 0$ is the
+quadratic $\lambda^2 - (a + c)\lambda + (ac - b^2) = 0$, whose two roots are
+$$
+\lambda_{1,2} = m \pm \sqrt{m^2 - \det A}, \qquad m = \tfrac{a + c}{2},
+$$
+and the first eigenvector points at angle $\theta = \tfrac12 \operatorname{atan2}(2b,\ a - c)$ from
+the $x$ axis. This is exactly how `preprocessCUDA` sizes a splat on screen.
+
+**Worked example.** The rendering section will produce the matrix
+$A = \begin{pmatrix} 12.714 & 6.217 \\ 6.217 & 5.530 \end{pmatrix}$. Then $m = 9.122$,
+$\det A = 31.651$, so $\lambda_1 = 9.122 + \sqrt{83.21 - 31.65} = 16.302$ and $\lambda_2 = 1.942$.
+The angle is $\theta = 29.99°$, so $\mathbf{u}_1 = (0.866, 0.500)$. Check:
+$A\mathbf{u}_1 = (12.714 \cdot 0.866 + 6.217 \cdot 0.5,\ 6.217 \cdot 0.866 + 5.530 \cdot 0.5) = (14.119, 8.149)$,
+and $16.302 \cdot (0.866, 0.500) = (14.119, 8.149)$.
+
+Two facts about symmetric matrices carry the rest of the post:
+
+- **Spectral theorem.** A symmetric matrix always has a full set of eigenvectors at right angles
+  to each other, so it can be written $A = U \Lambda U^\top$: $U$ has the unit eigenvectors as
+  columns (a rotation) and $\Lambda$ is diagonal with the eigenvalues. Every symmetric matrix is
+  "rotate, stretch along the axes, rotate back".
+- **Positive definite.** $A$ is **positive definite** if $\mathbf{x}^\top A \mathbf{x} > 0$ for every
+  $\mathbf{x} \ne 0$, equivalently all eigenvalues are positive (**semi-definite**: $\ge 0$). Then
+  the set of points with $\mathbf{x}^\top A^{-1} \mathbf{x} = 1$ is an **ellipse** (ellipsoid in 3D)
+  whose axes point along the eigenvectors, with half-lengths $\sqrt{\lambda_1}$ and
+  $\sqrt{\lambda_2}$. For the matrix above: half-axes 4.04 and 1.39, tilted 30°.
+
+### Rotations and quaternions
+
+A **rotation** turns space about the origin without stretching it. In 2D, rotating by $\theta$
+sends $(1, 0)$ to $(\cos\theta, \sin\theta)$ and $(0, 1)$ to $(-\sin\theta, \cos\theta)$, so its
+matrix has those as columns:
+$$
+R(\theta) = \begin{pmatrix} \cos\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{pmatrix},
+\qquad R(30°) \begin{pmatrix} 1 \\ 0 \end{pmatrix} = \begin{pmatrix} 0.866 \\ 0.5 \end{pmatrix}.
+$$
+Every rotation matrix, in any dimension, satisfies $R^\top R = I$ (lengths and angles are kept, so
+$R^{-1} = R^\top$) and $\det R = 1$ (no mirror flip). A 3D rotation about the $z$ axis is the 2D one
+with a third row and column $(0, 0, 1)$ left alone.
+
+Storing a 3D rotation as 9 matrix entries is wasteful and fragile: after a gradient step the
+entries no longer satisfy $R^\top R = I$. A **quaternion** stores it in 4 numbers,
+$q = (w, x, y, z)$. A rotation by angle $\theta$ about a unit axis $\mathbf{n}$ is
+$$
+q = \big(\cos\tfrac{\theta}{2},\ \sin\tfrac{\theta}{2}\, n_x,\ \sin\tfrac{\theta}{2}\, n_y,\ \sin\tfrac{\theta}{2}\, n_z\big),
+$$
+a **unit quaternion** ($w^2 + x^2 + y^2 + z^2 = 1$). Quaternions have their own multiplication
+rule,<Sidenote>Write $q = (w, \mathbf{v})$. Then $(w_1, \mathbf{v}_1)(w_2, \mathbf{v}_2) = (w_1 w_2 - \mathbf{v}_1 \cdot \mathbf{v}_2,\ w_1 \mathbf{v}_2 + w_2 \mathbf{v}_1 + \mathbf{v}_1 \times \mathbf{v}_2)$, where $\times$ is the cross product. A point $\mathbf{p}$ is rotated by $(0, \mathbf{p}') = q\,(0, \mathbf{p})\,\bar q$ with $\bar q = (w, -\mathbf{v})$.</Sidenote>
+and working out "rotate a point with $q$" gives the matrix that `build_rotation` (Python) and
+`computeCov3D` (CUDA) both build:
+$$
+R(q) = \begin{pmatrix}
+1 - 2(y^2 + z^2) & 2(xy - wz) & 2(xz + wy) \\
+2(xy + wz) & 1 - 2(x^2 + z^2) & 2(yz - wx) \\
+2(xz - wy) & 2(yz + wx) & 1 - 2(x^2 + y^2)
+\end{pmatrix}.
+$$
+
+**Worked example.** $30°$ about $z$: $q = (\cos 15°, 0, 0, \sin 15°) = (0.9659, 0, 0, 0.2588)$.
+Then $1 - 2z^2 = 1 - 2 \cdot 0.0670 = 0.866 = \cos 30°$ and $2(xy - wz) = -2 \cdot 0.9659 \cdot 0.2588 = -0.5 = -\sin 30°$:
+the 2D rotation above, as expected.
+
+Two details matter for training. First, the formula is only a rotation for a *unit* quaternion.
+Plug in $q = (1, 1, 0, 0)$ unnormalised and the "rotation" has determinant 5; normalised to
+$(0.707, 0.707, 0, 0)$ it is a clean $90°$ turn about $x$. This is why `get_rotation` normalises
+the stored quaternion before every use: gradient descent is free to change its length, and the
+length is simply ignored. Second, $q$ and $-q$ give the same rotation, so there is no "wrong
+sign" to worry about.
+
+### Probability and the Gaussian
+
+A **random variable** is a quantity whose value is uncertain, described by a **probability
+density** $p(x)$: the chance of landing in a small interval around $x$ is about $p(x)$ times the
+width, and the total area under $p$ is 1. Its **mean** $\mu$ is the average value and its
+**variance** $\sigma^2$ the average squared distance from the mean; $\sigma$, the **standard
+deviation**, is a typical distance.
+
+The **Gaussian** (normal) density with mean $\mu$ and standard deviation $\sigma$ is the bell curve
+$$
+p(x) = \frac{1}{\sqrt{2\pi\sigma^2}} \exp\!\left(-\frac{(x - \mu)^2}{2\sigma^2}\right).
+$$
+The fraction $1/\sqrt{2\pi\sigma^2}$ only makes the area 1; the shape is in the exponential. About
+68.3% of the probability lies within $1\sigma$ of the mean, 95.4% within $2\sigma$ and 99.7% within
+$3\sigma$.
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => -6 + i * 0.1)}
+	series={[0.5, 1, 2].map((s) => ({
+		name: `σ = ${s}`,
+		fn: (x) => Math.exp((-x * x) / (2 * s * s)) / Math.sqrt(2 * Math.PI * s * s),
+	}))}
+	title="Gaussian densities with mean 0"
+	xLabel="x"
+	yLabel="p(x)"
+	height={220}
+/>
+
+In $d$ dimensions, the mean is a vector $\boldsymbol\mu$ and the spread is a $d \times d$
+**covariance matrix** $\Sigma$. Its diagonal entries are the variances of each coordinate; the
+off-diagonal entry $\Sigma_{12}$ is the **covariance** of coordinates 1 and 2, positive when they
+tend to be large together. $\Sigma$ is always symmetric and positive semi-definite. The density is
+$$
+p(\mathbf{x}) = \frac{1}{\sqrt{(2\pi)^d \det \Sigma}} \exp\!\left(-\tfrac12 (\mathbf{x} - \boldsymbol\mu)^\top \Sigma^{-1} (\mathbf{x} - \boldsymbol\mu)\right).
+$$
+The quantity $\Delta^2 = (\mathbf{x} - \boldsymbol\mu)^\top \Sigma^{-1} (\mathbf{x} - \boldsymbol\mu)$ is
+the squared **Mahalanobis distance**: distance from the mean measured in standard deviations,
+along whichever direction $\mathbf{x}$ lies. Points with equal $\Delta$ form the ellipses of the
+previous section, with axes along $\Sigma$'s eigenvectors and half-lengths $\Delta\sqrt{\lambda_i}$.
+In 2D, the ellipse $\Delta = k$ holds $1 - e^{-k^2/2}$ of the probability: 39.3% for $k = 1$, 86.5%
+for $k = 2$ and 98.9% for $k = 3$ (in 3D: 19.9%, 73.9%, 97.1%).
+
+Drag the sliders: $\sigma_1, \sigma_2$ set the diagonal, $\rho$ the correlation
+($\Sigma_{12} = \rho\,\sigma_1\sigma_2$). The ellipses are $\Delta = 1$ and $2$; the arrows are the
+eigenvectors, scaled by $\sqrt{\lambda}$.
+
+<Gaussian2D s1={1.5} s2={0.8} rho={0.6} a={1.5} title="A 2D Gaussian: samples, Δ = 1 and 2 ellipses, eigenvectors" />
+
+3DGS uses the Gaussian *shape* without the normalising fraction: its Gaussians have height 1 at
+the centre, and a separate opacity sets how strong they are. Three properties of Gaussians do all
+the work later:
+
+1. **A linear map of a Gaussian is a Gaussian.** If $\mathbf{y} = A\mathbf{x} + \mathbf{b}$ and
+   $\mathbf{x}$ has mean $\boldsymbol\mu$ and covariance $\Sigma$, then $\mathbf{y}$ has mean
+   $A\boldsymbol\mu + \mathbf{b}$ and covariance $A \Sigma A^\top$. Proof in one line: the
+   covariance is the average of $(\mathbf{y} - \bar{\mathbf{y}})(\mathbf{y} - \bar{\mathbf{y}})^\top
+   = A(\mathbf{x} - \boldsymbol\mu)(\mathbf{x} - \boldsymbol\mu)^\top A^\top$, and averaging passes
+   through the constant $A$.<Sidenote>Checked by sampling: 200,000 draws from the 3D Gaussian of the
+   rendering example, pushed through its $2 \times 3$ Jacobian, have sample covariance within 1% of
+   $J\Sigma J^\top$.</Sidenote> This is how a 3D Gaussian is projected to the screen.
+2. **Integrating out a coordinate leaves a Gaussian** with that coordinate's row and column
+   deleted from $\Sigma$ (the **marginal**; the blue curve in the figure's right panel is
+   $p(x_2)$, the red one a conditional, which 3DGS does not need). Looking
+   through a fog blob along the $z$ axis, you see its integral over $z$, so the 2D image of a 3D
+   Gaussian is the top-left $2 \times 2$ block of its covariance.
+3. **Adding independent Gaussians adds their covariances.** Blurring a Gaussian of covariance
+   $\Sigma$ with a Gaussian filter of covariance $F$ (a **convolution**) gives covariance
+   $\Sigma + F$. The rasteriser's low-pass filter is exactly this, with $F = 0.3 I$.
+
+### Derivatives, gradients and the chain rule
+
+The **derivative** $f'(x) = \frac{df}{dx}$ is the slope of $f$ at $x$: nudging $x$ by a small
+$\varepsilon$ changes $f$ by about $f'(x)\,\varepsilon$. For a function of many inputs, the
+**partial derivative** $\partial f / \partial x_i$ is the slope along input $i$ with the others held
+still, and the **gradient** $\nabla f$ is the vector of all of them: it points in the direction in
+which $f$ rises fastest. For a function with several *outputs*, the matrix of all partial
+derivatives $J_{ij} = \partial f_i / \partial x_j$ is the **Jacobian**; near a point, the function
+behaves like the linear map $J$:
+$$
+\mathbf{f}(\mathbf{x} + \boldsymbol\varepsilon) \approx \mathbf{f}(\mathbf{x}) + J\boldsymbol\varepsilon .
+$$
+This "best linear approximation" is how 3DGS projects a Gaussian through a camera, which is not
+linear.
+
+The **chain rule** composes slopes: if $L$ depends on $y$ and $y$ on $x$, then
+$\frac{dL}{dx} = \frac{dL}{dy}\frac{dy}{dx}$; with many intermediate quantities, the contributions
+through each path add up. Training computes $\partial L / \partial \theta$ for millions of
+parameters $\theta$ this way, starting from the loss and working backwards
+(see [Backpropagation](/blog/backpropagation/)), then moves every parameter a small step
+*against* its gradient: **gradient descent**, $\theta \leftarrow \theta - \eta\, \partial L / \partial \theta$,
+with a small **learning rate** $\eta$.
 
 ## From a video to posed images
 
@@ -86,6 +310,68 @@ parallax. **Sharpness**: motion blur destroys the keypoints SfM relies on, so sl
 movement beats a fast sweep (tools often drop the blurriest frames by a sharpness score).
 **A static scene with fixed exposure**: people walking through, or auto-exposure changing the
 brightness between frames, break the assumption that one 3D scene explains every photo.
+
+### The pinhole camera model
+
+Before reconstructing anything we need a precise model of what a camera does. The **pinhole
+camera** is the ideal: all light passes through one point, the **camera centre**, and lands on an
+**image plane** at distance $f$, the **focal length**, measured in pixels. Put the centre at the
+origin with the $z$ axis pointing where the camera looks (the **optical axis**), $x$ to the right
+and $y$ down (COLMAP's convention). A point at height $y$ and depth $z$ projects to height $v$ on
+the image plane, and the two right triangles in the figure are similar, so
+$v / f = y / z$:
+
+<CameraGeometry mode="pinhole" title="A pinhole camera, seen from the side" />
+
+In both directions, with the **principal point** $(c_x, c_y)$ (where the optical axis meets the
+image, near its centre) added to turn "pixels from the centre" into pixel indices:
+$$
+u = f_x \frac{x}{z} + c_x, \qquad v = f_y \frac{y}{z} + c_y .
+$$
+Dividing by $z$ is what makes far things small. It also throws depth away: every point along the
+ray from the centre through a pixel lands on that same pixel. Recovering the lost depth is what
+the rest of preprocessing is about.
+
+**Intrinsics and extrinsics.** The numbers $f_x, f_y, c_x, c_y$ belong to the camera itself and are
+collected in the **intrinsic matrix** $K$. Where the camera stands is a separate matter: a world
+point $\mathbf{X}$ is first moved into the camera's coordinates by a rotation and a translation,
+$\mathbf{p} = R\mathbf{X} + \mathbf{t}$, the **extrinsics** (or **pose**). Using **homogeneous
+coordinates**, where a pixel $(u, v)$ is written $(u, v, 1)$ and any multiple $(\lambda u, \lambda v, \lambda)$
+names the same pixel, the whole camera is one matrix product:
+$$
+\lambda \begin{pmatrix} u \\ v \\ 1 \end{pmatrix} =
+\underbrace{\begin{pmatrix} f_x & 0 & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1 \end{pmatrix}}_{K}
+\big(R\mathbf{X} + \mathbf{t}\big), \qquad \lambda = z .
+$$
+The camera centre is the world point that maps to $\mathbf{p} = 0$: $\mathbf{c} = -R^\top \mathbf{t}$
+(using $R^{-1} = R^\top$). The **field of view** follows from $f$ and the image width $W$:
+$\tan(\text{FoV}_x/2) = W / (2 f_x)$, which is `focal2fov` in the code.
+
+**Worked example.** In the toy scene trained later, camera 0 stands at $\mathbf{c} = (0, 1.3, -2.9)$
+looking at $(0, 0.3, 0)$, with $f = 72$ px on a $64 \times 64$ image, so $c_x = c_y = 31.5$. Its pose is
+$$
+R = \begin{pmatrix} -1 & 0 & 0 \\ 0 & -0.9454 & -0.3260 \\ 0 & -0.3260 & 0.9454 \end{pmatrix}, \qquad
+\mathbf{t} = (0,\ 0.2836,\ 3.1654),
+$$
+and $-R^\top\mathbf{t}$ gives back $(0, 1.3, -2.9)$. The blue sphere's centre
+$\mathbf{X} = (0.55, 0.45, 0.25)$ moves to camera coordinates $\mathbf{p} = (-0.55, -0.2233, 3.255)$:
+3.255 m in front, a little left and up. Then $K\mathbf{p} = (62.93, 86.46, 3.255)$, and dividing by
+$\lambda = 3.255$ gives pixel $(19.33, 26.56)$. The first row of $R$ is $(-1, 0, 0)$ because this
+camera looks along world $+z$ with image-$y$ pointing down, so image-right is world $-x$.
+
+**What the code does.** 3DGS takes the route through a 4 × 4 graphics **projection matrix**
+(`getProjectionMatrix`) to **normalised device coordinates** (NDC), where the visible image spans
+$-1$ to $1$, then back to pixels with `ndc2Pix`:
+$$
+x_{\text{ndc}} = \frac{x / z}{\tan(\text{FoV}_x / 2)}, \qquad
+u = \frac{(x_{\text{ndc}} + 1)\,W - 1}{2} = f_x \frac{x}{z} + \frac{W - 1}{2}.
+$$
+The two routes agree, with $c_x = (W - 1)/2$: pixel centres sit at integer coordinates $0 \dots W - 1$.
+For the point $(0.25, -0.1, 3)$ on a $64 \times 48$ image with $f = 48$ (FoV $67.4° \times 53.1°$), NDC
+is $(0.125, -0.0667)$ and the pixel $(35.5, 21.9)$, the same as $48 \cdot 0.25 / 3 + 31.5$. The
+matrix's third row also maps depth into $[0, 1]$ between `znear` = 0.01 and `zfar` = 100, which
+only matters for viewers. Note that the code reads only the focal lengths from COLMAP and
+assumes the principal point is at the image centre.
 
 ### Structure from motion with COLMAP
 
@@ -126,18 +412,110 @@ What each step does:
   [Structure-from-Motion Revisited](https://openaccess.thecvf.com/content_cvpr_2016/html/Schonberger_Structure-From-Motion_Revisited_CVPR_2016_paper.html),
   CVPR 2016. `convert.py` lowers the global bundle adjustment tolerance from COLMAP's default
   to $10^{-6}$; its comment says the default is "unnecessarily large".</Sidenote>
-- **Undistortion** resamples every image as if it had been taken by an ideal **pinhole
-  camera**, with no lens distortion. The rasteriser only implements the pinhole model:
-  [`readColmapCameras`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/scene/dataset_readers.py#L88-L98)
-  asserts that the camera model is `PINHOLE` or `SIMPLE_PINHOLE`.
+- **Undistortion** resamples the images to remove lens distortion.
 
-A pinhole camera maps a point $\mathbf{p} = (x, y, z)$ in its own coordinates (x right, y down,
-z forward, COLMAP's convention) to the pixel
+The next four parts look inside the two stages that do the geometry, matching and mapping.
+
+#### Matching and the epipolar constraint
+
+Two photos of the same point are tied by a single equation. Let camera 1 be at the origin and
+camera 2 have pose $(R, \mathbf{t})$ relative to it. Write the pixels in **normalised camera
+coordinates**, $\hat{\mathbf{x}} = K^{-1}(u, v, 1)^\top$ (the ray direction, with the focal length
+divided out). The two rays and the line between the camera centres lie in one plane, the
+**epipolar plane**, and that coplanarity is
 $$
-u = f_x \frac{x}{z} + c_x, \qquad v = f_y \frac{y}{z} + c_y .
+\hat{\mathbf{x}}_2^\top E\, \hat{\mathbf{x}}_1 = 0, \qquad E = [\mathbf{t}]_\times R,
 $$
-A world point $\mathbf{X}$ is first moved into camera coordinates by $\mathbf{p} = R\mathbf{X} + \mathbf{t}$.
-Everything later in the post uses only these two formulas.
+where $E$ is the **essential matrix** and $[\mathbf{t}]_\times$ the matrix with
+$[\mathbf{t}]_\times \mathbf{v} = \mathbf{t} \times \mathbf{v}$ (cross product). Given a pixel in
+image 1, its match in image 2 must lie on one line, the **epipolar line**. The matcher uses this
+to reject wrong matches: it repeatedly fits $E$ to a few random matches and keeps the fit most
+matches agree with (**RANSAC**, random sample consensus), then throws away the rest.
+
+**Worked example.** Take $f = 500$, $c = (320, 240)$, camera 1 at the origin and camera 2 one metre
+to the right, turned $10°$ further right. The point $(0.5, 0.2, 5)$ appears at pixel
+$(370, 260)$ in image 1 and $(179.36, 260.67)$ in image 2. With
+$E = \begin{pmatrix} 0 & 0.1736 & 0 \\ 0 & 0 & 1 \\ 0 & -0.9848 & 0 \end{pmatrix}$, the product
+$\hat{\mathbf{x}}_2^\top E \hat{\mathbf{x}}_1$ comes out as $-2 \times 10^{-17}$: zero up to rounding.
+
+#### Triangulation
+
+Once both poses are known, a matched pair of pixels fixes the 3D point: it lies on both rays, so it
+is where they cross. Real pixels are off by a fraction of a pixel and the rays never quite meet,
+so the point is found by least squares. The **direct linear transform** (DLT) writes each view's
+projection as $\lambda (u, v, 1)^\top = P\mathbf{X}$ with the $3 \times 4$ matrix $P = K[R\,|\,\mathbf{t}]$
+and $\mathbf{X}$ in homogeneous form $(X, Y, Z, 1)$. Eliminating $\lambda$ leaves two linear
+equations per view,
+$$
+\big(u\,P_3 - P_1\big)\mathbf{X} = 0, \qquad \big(v\,P_3 - P_2\big)\mathbf{X} = 0,
+$$
+where $P_k$ is row $k$ of $P$. Stacking them for all views gives $A\mathbf{X} = 0$, solved (in the
+least-squares sense, with $\lVert\mathbf{X}\rVert = 1$) by the singular vector of $A$ with the
+smallest singular value.
+
+**Worked example.** Add noise to the pixels of the previous example: $(370.4, 259.7)$ and
+$(178.86, 260.87)$, under half a pixel each. DLT returns $(0.4997, 0.1977, 4.9569)$, 4.3 cm from
+the true $(0.5, 0.2, 5)$, and reprojecting it misses the measured pixels by
+$(0.000, 0.245)$ and $(-0.002, -0.253)$ pixels.
+
+#### Parallax: why you must walk around
+
+The depth error in that example came almost entirely from $z$. Two parallel cameras a **baseline**
+$B$ apart see a point at depth $z$ shifted by the **disparity** $d = u_1 - u_2 = f B / z$ pixels
+(similar triangles again), so depth is $z = f B / d$. An error $\delta$ in the disparity changes the
+depth by about
+$$
+\delta z \approx \frac{z^2}{f B}\, \delta,
+$$
+growing with the square of the distance and shrinking with the baseline. With $f = 500$, $z = 5$ m
+and half a pixel of error:
+
+| Baseline $B$ | Disparity $d$ | Depth error, first order | Exact, $fB/(d - 0.5) - z$ |
+| ---: | ---: | ---: | ---: |
+| 0.05 m | 5 px | 0.500 m | 0.556 m |
+| 0.2 m | 20 px | 0.125 m | 0.128 m |
+| 1.0 m | 100 px | 0.025 m | 0.025 m |
+
+This is why the capture advice is to walk around the subject rather than turn on the spot:
+turning in place gives no baseline at all, and no depth. Move the sliders to see the
+back-projected ray of camera 2 swing and the triangulated point slide along camera 1's ray:
+
+<CameraGeometry mode="stereo" title="Two cameras, one point: triangulation with half a pixel of noise" />
+
+#### Bundle adjustment
+
+Triangulation assumes the poses are right; pose estimation assumes the points are right. **Bundle
+adjustment** fixes both at once by minimising the total squared **reprojection error** over all
+cameras $i$ and points $j$:
+$$
+E(\theta) = \sum_{i,j} \left\lVert \pi\!\left(K,\ R_i,\ \mathbf{t}_i,\ \mathbf{X}_j\right) - \mathbf{x}_{ij} \right\rVert^2
+= \lVert \mathbf{r}(\theta) \rVert^2 ,
+$$
+where $\theta$ collects every pose, point and intrinsic, $\mathbf{x}_{ij}$ is the pixel where image $i$
+saw point $j$, $\pi$ is the projection (with lens distortion), and $\mathbf{r}$ stacks all the
+residuals. This is a **nonlinear least-squares** problem, solved by repeated linearisation. The
+**Gauss–Newton** step replaces $\mathbf{r}(\theta + \boldsymbol\delta)$ by
+$\mathbf{r} + J\boldsymbol\delta$, with $J$ the Jacobian of the residuals, and minimises the
+resulting quadratic; setting its gradient to zero gives the **normal equations**
+$$
+J^\top J\, \boldsymbol\delta = -J^\top \mathbf{r} .
+$$
+**Levenberg–Marquardt**, which COLMAP uses (through the Ceres solver), adds a damping term,
+$(J^\top J + \mu\,\operatorname{diag}(J^\top J))\boldsymbol\delta = -J^\top \mathbf{r}$, taking
+smaller, safer steps when the linearisation is poor.
+
+**Worked example.** Refine only the point from the triangulation example, starting deliberately
+40 cm too deep at $(0.550, 0.148, 5.357)$. The sum of squared reprojection errors goes
+160.9 → 1.448 → 0.1242 → 0.1241 px² in three Gauss–Newton steps, and stops at
+$(0.4997, 0.1978, 4.9569)$: the least-squares point, which the noise keeps 4.3 cm from the truth.
+
+The OPENCV camera model that `convert.py` asks for adds **lens distortion** to $\pi$: radial terms
+that bend straight lines near the image edges and tangential terms from a slightly tilted lens.
+Bundle adjustment estimates those coefficients too, and **undistortion** then resamples every
+image as if it had been taken by an ideal pinhole camera. The rasteriser only implements the
+pinhole model:
+[`readColmapCameras`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/scene/dataset_readers.py#L88-L98)
+asserts that the camera model is `PINHOLE` or `SIMPLE_PINHOLE`.
 
 ### What the dataset looks like
 
@@ -198,6 +576,34 @@ in scene units, an opacity step in logits.<Sidenote>From `OptimizationParams` in
 [`arguments/__init__.py`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/arguments/__init__.py#L74-L100)
 and `training_setup`. The higher SH degrees get `feature_lr / 20`.</Sidenote>
 
+#### The activation functions
+
+The **sigmoid** squashes any real number into $(0, 1)$, and its inverse, the **logit**, undoes it:
+$$
+o = \sigma(a) = \frac{1}{1 + e^{-a}}, \qquad a = \operatorname{logit}(o) = \ln\frac{o}{1 - o}, \qquad
+\frac{do}{da} = o\,(1 - o).
+$$
+The initial opacity 0.1 is stored as $\operatorname{logit}(0.1) = -2.197$; the reset value 0.01 as
+$-4.595$. The derivative matters for training: by the chain rule
+$\partial L / \partial a = o(1 - o)\, \partial L / \partial o$, at most 0.25 and tiny when $o$ is near
+0 or 1, so an almost-transparent Gaussian changes its opacity slowly. For the scales,
+$s = e^{a}$ has derivative $ds/da = e^{a} = s$, so $\partial L / \partial a = s\,\partial L / \partial s$:
+a step of size $\eta$ in $a$ multiplies $s$ by $e^{\pm\eta}$, a *relative* change that treats a 1 mm
+splat and a 1 m splat alike. With the scaling learning rate 0.005, one full Adam step changes a
+scale by about 0.5% ($e^{0.005} = 1.005$).
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => -6 + i * 0.1)}
+	series={[
+		{ name: "σ(a) = opacity", fn: (a) => 1 / (1 + Math.exp(-a)) },
+		{ name: "dσ/da = o(1 − o)", fn: (a) => Math.exp(-a) / (1 + Math.exp(-a)) ** 2 },
+	]}
+	title="The sigmoid that turns the stored logit into an opacity, and its slope"
+	xLabel="stored value a (logit)"
+	yLabel="value"
+	height={220}
+/>
+
 ### Covariance from scale and rotation
 
 A covariance matrix must be symmetric and **positive semi-definite** (no negative variance in
@@ -206,7 +612,12 @@ instead stores a scale vector and a rotation, and builds
 $$
 \Sigma = R\,S\,S^\top R^\top, \qquad S = \operatorname{diag}(s_x, s_y, s_z),
 $$
-which is positive semi-definite for any values. Read it as: take a unit sphere, stretch it by
+which is positive semi-definite for any values. The proof is one line: for any vector
+$\mathbf{x}$, $\mathbf{x}^\top R S S^\top R^\top \mathbf{x} = \lVert S^\top R^\top \mathbf{x} \rVert^2 \ge 0$,
+a squared length. Compare with the spectral theorem from the toolkit, $\Sigma = U \Lambda U^\top$:
+the construction *is* the eigendecomposition, with $U = R$ and $\Lambda = S^2$. So the columns of
+$R$ are the ellipsoid's axes, and $s_x, s_y, s_z$ are its standard deviations along them (its
+**semi-axes** at Mahalanobis distance 1). Read it as: take a unit sphere, stretch it by
 $s_x, s_y, s_z$ along the axes, then rotate it by $R$. The rotation comes from the quaternion
 $q = (w, x, y, z)$ in the usual way
 ([`build_rotation`](https://github.com/graphdeco-inria/gaussian-splatting/blob/54c035f7834b564019656c3e3fcc3646292f727d/utils/general_utils.py#L78-L99);
@@ -228,13 +639,70 @@ A shiny surface looks different from different sides, so colour cannot be one RG
 stores colour as a function on the sphere of viewing directions, written in **spherical
 harmonics** (SH): the sphere's analogue of a Fourier series. Degree 0 is one constant; degree 1
 adds three terms linear in the direction; degrees 2 and 3 add 5 and 7 more. Up to degree 3
-that is $1 + 3 + 5 + 7 = 16$ coefficients per colour channel, 48 numbers per Gaussian. The
-renderer evaluates them for the unit direction $\mathbf{d}$ from the camera centre to the
-Gaussian (`computeColorFromSH`):
+that is $1 + 3 + 5 + 7 = 16$ coefficients per colour channel, 48 numbers per Gaussian.
+
+#### What spherical harmonics are
+
+A viewing direction is a unit vector $\mathbf{d} = (d_x, d_y, d_z)$, a point on the **unit sphere**.
+A colour that depends on direction is a function $f(\mathbf{d})$ on the sphere, and we want to store
+it with a few numbers. The idea is the same as approximating a curve by a sum of simple pieces:
+pick fixed **basis functions** $Y_0, Y_1, \dots$ and store only the coefficients $k_i$ in
+$f \approx \sum_i k_i Y_i$.
+
+The real spherical harmonics are polynomials in $d_x, d_y, d_z$, grouped by **degree** $\ell$ (the
+polynomial degree), with $2\ell + 1$ functions in degree $\ell$. They are **orthonormal** on the
+sphere:
 $$
-c(\mathbf{d}) = \max\!\Big(0,\ C_0 k_0 - C_1 d_y k_1 + C_1 d_z k_2 - C_1 d_x k_3 + \dots + 0.5\Big),
+\int_{\text{sphere}} Y_i(\mathbf{d})\, Y_j(\mathbf{d})\, d\Omega = \begin{cases} 1 & i = j \\ 0 & i \ne j \end{cases},
 $$
-with $C_0 = 0.28209$ and $C_1 = 0.48860$.
+where $d\Omega$ is a small patch of the sphere's area (the whole sphere has area $4\pi$). This one
+property fixes their constants. Degree 0 is a constant $C_0$, and $C_0^2 \cdot 4\pi = 1$ gives
+$C_0 = 1/(2\sqrt\pi) = 0.28209$. Degree 1 is $C_1 d_z$ (and the same with $d_x$, $d_y$); since
+$\int d_z^2\, d\Omega = 4\pi/3$, $C_1 = \sqrt{3/(4\pi)} = 0.48860$. Higher degrees work the same way:
+
+| Degree $\ell$ | Functions | Constants in `sh_utils.py` |
+| ---: | --- | --- |
+| 0 | $C_0$ | $\tfrac{1}{2\sqrt\pi} = 0.28209$ |
+| 1 | $-C_1 d_y,\ C_1 d_z,\ -C_1 d_x$ | $\sqrt{3/4\pi} = 0.48860$ |
+| 2 | $d_xd_y,\ d_yd_z,\ 2d_z^2 - d_x^2 - d_y^2,\ d_xd_z,\ d_x^2 - d_y^2$ times constants | $\tfrac12\sqrt{15/\pi} = 1.09255$, $\tfrac14\sqrt{5/\pi} = 0.31539$, $\tfrac14\sqrt{15/\pi} = 0.54627$ |
+| 3 | seven cubic polynomials | $0.59004,\ 2.89061,\ 0.45705,\ 0.37318,\ \dots$ |
+
+The minus signs on the $d_y$ and $d_x$ terms are a sign convention (Condon–Shortley); since the
+coefficients are learned, they only flip the sign of what is stored. Orthonormality also says how
+to find the best coefficients for a given colour function: $k_i = \int f\, Y_i\, d\Omega$, the
+**projection** of $f$ onto $Y_i$, which gives the least-squares fit with that many terms.<Sidenote>Checked
+numerically on a 400 × 800 grid over the sphere: the Gram matrix of the first six functions is the
+identity to 4 decimals, and projecting $0.3 + 0.2\,d_z$ gives $k_0 = 1.0635$, $k_2 = 0.4093$ and
+0 for the others.</Sidenote> 3DGS never computes these integrals; gradient descent finds the
+coefficients. But the projection shows what they mean: $k_0$ is the average colour over all
+directions (times $\sqrt{4\pi}$), and the degree-1 terms are how much brighter it is from one side
+than the opposite one. Higher degrees capture sharper changes, like a highlight.
+
+The renderer stores $f - 0.5$ (so a zero coefficient means mid-grey) and clamps negative colours
+to 0:
+$$
+c(\mathbf{d}) = \max\!\Big(0,\ 0.5 + C_0 k_0 - C_1 d_y k_1 + C_1 d_z k_2 - C_1 d_x k_3 + \dots\Big).
+$$
+The direction is the one from the camera centre to the Gaussian, $\mathbf{d} = (\boldsymbol\mu - \mathbf{c}) / \lVert \boldsymbol\mu - \mathbf{c} \rVert$
+(`computeColorFromSH`). Each Gaussian has 16 coefficients per channel up to degree 3, 48 in all.
+
+<LineChart
+	x={() => Array.from({ length: 91 }, (_, i) => i * 2)}
+	series={[
+		{ name: "ℓ = 0: C₀", fn: () => 0.28209479177387814 },
+		{ name: "ℓ = 1: C₁ d_z", fn: (t) => 0.4886025119029199 * Math.cos((t * Math.PI) / 180) },
+		{ name: "ℓ = 2: 0.31539 (3d_z² − 1)", fn: (t) => 0.31539156525252005 * (3 * Math.cos((t * Math.PI) / 180) ** 2 - 1) },
+		{ name: "ℓ = 3: 0.37318 d_z (5d_z² − 3)", fn: (t) => { const z = Math.cos((t * Math.PI) / 180); return 0.3731763325901154 * z * (5 * z * z - 3); } },
+	]}
+	title="The SH functions that depend only on d_z, against the angle from +z"
+	xLabel="angle between d and +z (degrees)"
+	yLabel="Y(d)"
+	height={240}
+/>
+
+Each degree adds one more wiggle between $+z$ and $-z$; a colour that changes sharply with angle
+needs higher degrees.
+
 
 **Worked example.** A point that SfM found with colour 0.8 (in one channel) starts with
 $k_0 = (0.8 - 0.5)/C_0 = 1.0635$ (that is `RGB2SH`) and all other coefficients zero, so it looks
@@ -291,41 +759,95 @@ makes training possible.
 ### Projecting a Gaussian
 
 A Gaussian seen through a camera is, to a good approximation, a 2D Gaussian on the screen. Its
-centre is just the projected centre. Its 2D covariance comes from **EWA splatting**: linearise
-the projection at the centre, and push $\Sigma$ through the linear map,
-$$
-\Sigma' = J\,W\,\Sigma\,W^\top J^\top, \qquad
-J = \begin{pmatrix} f_x/z & 0 & -f_x x / z^2 \\ 0 & f_y / z & -f_y y / z^2 \end{pmatrix},
-$$
-where $W$ is the camera's rotation and $(x, y, z)$ the centre in camera coordinates. $J$ is the
-**Jacobian** of the pinhole formulas: how far the pixel moves when the point moves a little in
-$x$, $y$ or $z$.<Sidenote>M. Zwicker, H. Pfister, J. van Baar and M. Gross, *EWA Volume
-Splatting* (IEEE Visualization 2001) and *EWA Splatting* (TVCG 2002). The code cites "equations 29
-and 31". It clamps $x/z$ and $y/z$ to 1.3 × the half field of view before building $J$, so
-Gaussians far off screen do not get absurd footprints.</Sidenote>
-[`computeCov2D`](https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0/cuda_rasterizer/forward.cu#L74-L109)
-then adds $0.3$ px² to the diagonal, a low-pass filter that keeps every splat at least about a
-pixel wide, and `preprocessCUDA` derives what the later kernels need:
+centre is just the projected centre. Its 2D covariance needs three steps, each one of the
+Gaussian properties from the toolkit. Together they are **EWA splatting** (elliptical weighted
+average).<Sidenote>M. Zwicker, H. Pfister, J. van Baar and M. Gross, *EWA Volume Splatting*
+(IEEE Visualization 2001) and *EWA Splatting* (TVCG 2002). The code cites "equations 29 and
+31".</Sidenote>
 
-- the **conic**, $\Sigma'^{-1}$, stored as three numbers $(a, b, c)$;
-- the eigenvalues $\lambda_{1,2}$ of $\Sigma'$, and a **radius** $r = \lceil 3\sqrt{\lambda_1}\rceil$
-  pixels, which covers the ellipse out to three standard deviations;
+#### Step 1: linearise the camera
+
+Moving a world point into camera coordinates, $\mathbf{p} = W\mathbf{X} + \mathbf{t}$ ($W$ is the
+camera's rotation, $R$ in the camera section), is linear, so it turns the Gaussian
+$(\boldsymbol\mu, \Sigma)$ into the Gaussian $(W\boldsymbol\mu + \mathbf{t},\ W\Sigma W^\top)$
+exactly. The pinhole projection is not linear: it divides by $z$, and the image of a Gaussian
+under it is not exactly a Gaussian. Near the centre $\mathbf{p}_0 = (x, y, z)$, though, it is well
+approximated by its Jacobian (the toolkit's "best linear approximation"). Differentiating
+$u = f_x x / z + c_x$ and $v = f_y y / z + c_y$:
+$$
+\frac{\partial u}{\partial x} = \frac{f_x}{z}, \quad \frac{\partial u}{\partial y} = 0, \quad
+\frac{\partial u}{\partial z} = -\frac{f_x x}{z^2}, \qquad
+\frac{\partial v}{\partial x} = 0, \quad \frac{\partial v}{\partial y} = \frac{f_y}{z}, \quad
+\frac{\partial v}{\partial z} = -\frac{f_y y}{z^2},
+$$
+so
+$$
+J = \begin{pmatrix} f_x/z & 0 & -f_x x / z^2 \\ 0 & f_y / z & -f_y y / z^2 \end{pmatrix},
+\qquad
+\Sigma' = J\,W\,\Sigma\,W^\top J^\top .
+$$
+The first two columns say a sideways move of 1 m shifts the pixel by $f/z$ pixels, less for far
+points. The third column says moving *away* from the camera pulls an off-centre point towards the
+image centre. The code clamps $x/z$ and $y/z$ to 1.3 × the half field of view before building $J$,
+because the linearisation is poor far outside the image.
+
+#### Step 2: drop the depth
+
+$J$ has only two rows: it keeps where on the screen the Gaussian lands and forgets how deep each
+part of it is. In terms of the toolkit, this is the **marginal** over depth (property 2): what a
+camera sees of a fog blob is its density integrated along each viewing ray, and integrating a
+Gaussian along one axis leaves the Gaussian with that axis's row and column removed. (The CUDA
+code builds $J$ as a $3 \times 3$ matrix with a zero third row and keeps the top-left $2 \times 2$
+block of the result; that is the same thing.) The approximation here is that, after linearising,
+all rays through the Gaussian are treated as parallel.
+
+#### Step 3: blur by a pixel
+
+The image is sampled at pixel centres. A Gaussian much narrower than a pixel could fall between
+centres and vanish, or flicker as the camera moves: **aliasing**. So
+[`computeCov2D`](https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0/cuda_rasterizer/forward.cu#L74-L109)'s
+caller adds $0.3$ px² to both variances. By property 3 this is a **convolution** with a small
+Gaussian filter of standard deviation $\sqrt{0.3} = 0.55$ px, roughly the footprint of one pixel:
+every splat ends up at least about a pixel wide.
+
+The blur has a side effect. An unnormalised Gaussian $e^{-\frac12 \mathbf{d}^\top \Sigma'^{-1} \mathbf{d}}$
+has total weight $\int = 2\pi\sqrt{\det\Sigma'}$ (the inverse of its normalising constant), so
+growing $\Sigma'$ makes a splat contribute more in total. With `--antialiasing`, the code
+multiplies the opacity by $\sqrt{\det\Sigma' / \det(\Sigma' + 0.3I)}$ to cancel this, the
+Mip-Splatting filter. In the example below that factor is $\sqrt{26.27 / 31.65} = 0.911$.
+
+#### Step 4: what the kernels need
+
+`preprocessCUDA` then computes, per Gaussian:
+
+- the **conic** $\Sigma'^{-1}$ with the $2 \times 2$ inverse formula, stored as three numbers
+  $(a, b, c)$ for $\begin{pmatrix} a & b \\ b & c \end{pmatrix}$;
+- the eigenvalues $\lambda_{1,2} = m \pm \sqrt{\max(0.1,\ m^2 - \det)}$ (the toolkit's formula; the
+  `max` stops rounding errors producing the square root of a negative number for nearly round
+  splats);
+- a **radius** $r = \lceil 3\sqrt{\lambda_1}\rceil$ pixels, three standard deviations along the long
+  axis. The $3\sigma$ ellipse holds 98.9% of a 2D Gaussian's weight, and beyond it
+  $\alpha \le o\,e^{-4.5} = 0.011\,o$;
 - the depth $z$ for sorting, and the colour from SH for this camera.
 
 Gaussians closer than $z = 0.2$ are culled.
 
 **Worked example.** Put the Gaussian from the covariance example at $\boldsymbol\mu = (0.25, -0.1, 3)$
-in front of a camera at the origin with identity rotation, on a scaled-down $64 \times 48$
-image with $f_x = f_y = 48$ px. The centre lands at pixel
-$(48 \cdot 0.25/3 + 31.5,\ 48 \cdot (-0.1)/3 + 23.5) = (35.5,\ 21.9)$. The Jacobian is
+in front of a camera at the origin with identity rotation ($W = I$), on a scaled-down
+$64 \times 48$ image with $f_x = f_y = 48$ px. The centre lands at pixel
+$(48 \cdot 0.25/3 + 31.5,\ 48 \cdot (-0.1)/3 + 23.5) = (35.5,\ 21.9)$. The Jacobian entries are
+$f/z = 16$, $-f x / z^2 = -48 \cdot 0.25 / 9 = -1.333$ and $-f y / z^2 = 0.533$:
 $$
 J = \begin{pmatrix} 16 & 0 & -1.333 \\ 0 & 16 & 0.533 \end{pmatrix}, \qquad
+\Sigma' = \begin{pmatrix} 12.414 & 6.217 \\ 6.217 & 5.230 \end{pmatrix}, \qquad
 \Sigma' + 0.3I = \begin{pmatrix} 12.714 & 6.217 \\ 6.217 & 5.530 \end{pmatrix} \text{ px}^2 .
 $$
-Check one entry: $\Sigma'_{11} = 16^2 \cdot 0.0485 + 1.333^2 \cdot 0.0025 + 0.3 = 12.41 + 0.004 + 0.3 = 12.71$.
-Its eigenvalues are 16.30 and 1.94, so the ellipse is about $\sqrt{16.30} = 4.04$ px by
-$1.39$ px (one standard deviation), and $r = \lceil 3 \cdot 4.04 \rceil = 13$ px. The conic is
-$(0.1747, -0.1964, 0.4017)$.
+Check one entry: $\Sigma'_{11} = 16^2 \cdot 0.0485 + 1.333^2 \cdot 0.0025 = 12.41 + 0.004 = 12.414$
+(the cross term vanishes because $\Sigma_{13} = 0$). The determinant is
+$12.714 \cdot 5.530 - 6.217^2 = 31.65$, so the conic is
+$(5.530, -6.217, 12.714) / 31.65 = (0.1747, -0.1964, 0.4017)$. The eigenvalues are 16.30 and 1.94
+(worked in the toolkit), so the ellipse has half-axes $\sqrt{16.30} = 4.04$ px and $1.39$ px, still
+tilted 30°, and $r = \lceil 3 \cdot 4.04 \rceil = \lceil 12.11 \rceil = 13$ px.
 
 The figure starts with exactly this Gaussian. The blue shading is the $\alpha$ each pixel would
 get; the dashed square is the $\pm r$ box; the shaded tiles are the ones it is sent to (next
@@ -333,6 +855,82 @@ section). Drag the sliders: depth $z$ shrinks the footprint as $1/z$, *tilt x* t
 $s_z$ axis to face the camera, and the matrices below update.
 
 <GaussianFootprint />
+
+### Volume rendering: where blending comes from
+
+Before the code, the physics it approximates. Picture each Gaussian as a small cloud of coloured
+fog. Follow one camera ray $\mathbf{r}(t) = \mathbf{c} + t\,\mathbf{d}$ from the camera centre into
+the scene. At each point the fog has a **density** $\sigma(t)$: the chance per unit length that
+light is absorbed there. Let $T(t)$, the **transmittance**, be the fraction of light that survives
+from depth $t$ back to the camera. Over a short step $dt$ a fraction $\sigma(t)\,dt$ of it is lost:
+$$
+\frac{dT}{dt} = -\sigma(t)\, T(t), \qquad T(0) = 1
+\quad\Longrightarrow\quad
+T(t) = \exp\!\left(-\int_0^t \sigma(s)\, ds\right).
+$$
+The integral $\tau = \int \sigma$ is the **optical depth**. If the fog at depth $t$ also glows with
+colour $c(t)$, the light reaching the camera is the sum of what each slice emits, weakened by
+everything in front of it:
+$$
+C = \int_0^\infty T(t)\, \sigma(t)\, c(t)\, dt \;+\; T(\infty)\, c_{\text{bg}} .
+$$
+This is the **volume rendering equation** that NeRF also uses.<Sidenote>B. Mildenhall et al.,
+[NeRF](https://arxiv.org/abs/2003.08934), ECCV 2020, Section 4. NeRF evaluates σ and c with a
+network at many samples per ray; 3DGS gets them from Gaussians.</Sidenote>
+
+**Discretising.** Cut the ray into pieces of length $\delta_i$ over which $\sigma_i$ and $c_i$ are
+constant. Within piece $i$, the fraction of light absorbed is
+$\alpha_i = 1 - e^{-\sigma_i \delta_i}$ (its **alpha**, or opacity), and the transmittance in front
+of it is a product, because exponentials of sums are products of exponentials:
+$$
+T_i = \exp\!\Big(-\sum_{j \lt i} \sigma_j \delta_j\Big) = \prod_{j \lt i} (1 - \alpha_j),
+\qquad
+C = \sum_i c_i\, \alpha_i\, T_i \;+\; T_N\, c_{\text{bg}} .
+$$
+The weights $w_i = \alpha_i T_i$ add up to $1 - T_N$, since
+$\alpha_i T_i = T_i - T_{i+1}$ and the sum telescopes. So a pixel's colour is always a weighted
+average of the colours along its ray and the background, with weights that sum to exactly 1.
+
+**Worked example.** A uniform slab with $\sigma = 2$ and length 0.5 lets through $e^{-1} = 0.3679$.
+Cut into $n$ equal pieces, each has $\alpha = 1 - e^{-1/n}$ and the product is the same however it
+is cut: $n = 1$: $\alpha = 0.632$; $n = 2$: $\alpha = 0.393$, $(1 - 0.393)^2 = 0.3679$; $n = 50$:
+$\alpha = 0.0198$, $(1 - 0.0198)^{50} = 0.3679$.
+
+The figure follows a ray through two fog blobs, a thin one at depth 2 and a denser one at depth
+3.2. Their optical depths are 1.128 and 3.008, so the first lets through $e^{-1.128} = 0.32$ and
+both together $e^{-4.136} = 0.016$. The weight curve $T\sigma$ shows where the pixel's colour comes
+from: mostly the front of each blob, since the back is hidden behind its own front. The second
+blob is denser but contributes less, because the first already blocks two thirds of the light.
+
+<LineChart
+	x={() => Array.from({ length: 251 }, (_, i) => i * 0.02)}
+	series={(() => {
+		const sig = (t) => 3 * Math.exp(-0.5 * ((t - 2) / 0.15) ** 2) + 6 * Math.exp(-0.5 * ((t - 3.2) / 0.2) ** 2);
+		const T = (t) => {
+			let s = 0;
+			const n = 400;
+			for (let k = 0; k < n; k++) s += sig(((k + 0.5) * t) / n) * (t / n);
+			return Math.exp(-s);
+		};
+		return [
+			{ name: "density σ(t) ÷ 6", fn: (t) => sig(t) / 6 },
+			{ name: "transmittance T(t)", fn: T },
+			{ name: "weight T(t) σ(t) ÷ 6", fn: (t) => (T(t) * sig(t)) / 6 },
+		];
+	})()}
+	title="Light along one ray through two fog blobs"
+	xLabel="distance along the ray t"
+	yLabel="value"
+	height={240}
+/>
+
+**What 3DGS changes.** Instead of sampling density along every ray, 3DGS treats each Gaussian
+as one piece of the sum, sitting at its centre depth, with an alpha read off its 2D footprint:
+$\alpha_i = o_i \exp(-\tfrac12 \mathbf{d}^\top \Sigma_i'^{-1} \mathbf{d})$, where $\mathbf{d}$ is the
+offset from the pixel to the splat's centre. The opacity $o_i$ plays the role of
+$1 - e^{-\sigma\delta}$ at the centre, and the Gaussian falloff makes the blob fainter towards its
+edges. The sum keeps exactly the form above, but needs only the few Gaussians that cover the
+pixel, sorted by depth: that is the next section.
 
 ### Tiles and the global sort
 
@@ -345,11 +943,19 @@ pixel would be far too slow. Instead the screen is cut into **tiles** of $16 \ti
 2. `duplicateWithKeys` writes one entry per (tile, Gaussian) pair. The value is the Gaussian's
    index; the 64-bit **key** has the tile index in its high 32 bits and the depth's float bits
    in the low 32. For our Gaussian, $z = 3.0$ is `0x40400000` as a float, so its entry in tile 1
-   has key `0x1_40400000` and in tile 6, `0x6_40400000`.
+   has key $1 \cdot 2^{32} + \texttt{0x40400000}$ = `0x1_40400000` and in tile 6, `0x6_40400000`.
 3. One **radix sort** (`cub::DeviceRadixSort::SortPairs`) of all keys orders the list by tile,
-   and within a tile by depth. This works because positive IEEE floats sort the same way as
-   their bit patterns read as unsigned integers.
+   and within a tile by depth. A radix sort orders integers digit by digit in a fixed number of
+   passes over the data, which suits a GPU; the code sorts only the low 32 bits plus as many tile
+   bits as the tile count needs (`getHigherMsb`).
 4. `identifyTileRanges` finds where each tile's run starts and ends in the sorted list.
+
+Why may a depth be sorted as an integer? A 32-bit **IEEE 754 float** stores a sign bit $s$, an 8-bit
+exponent $e$ and a 23-bit mantissa $m$, and means $(-1)^s (1 + m/2^{23})\, 2^{e - 127}$. For positive
+numbers the exponent sits above the mantissa, so a larger number always has a larger bit pattern
+read as an unsigned integer. $3.0 = 1.5 \times 2^1$ has $e = 128$ and $m = 0.5 \cdot 2^{23}$, bits
+`0x40400000`; $2.9$ is `0x4039999A` (smaller) and $3.5$ is `0x40600000` (larger). Culling everything
+with $z \le 0.2$ guarantees every depth is positive.
 
 One global sort replaces millions of per-pixel sorts. The price is that the order is per tile,
 not per pixel, and by centre depth only, so two Gaussians that cross each other blend in a
@@ -380,8 +986,8 @@ everything in front. The loop computes
 $$
 C = \sum_i c_i\, \alpha_i \prod_{j \lt i} (1 - \alpha_j) \;+\; T_{\text{final}} \cdot c_{\text{bg}} .
 $$
-This is the same formula NeRF uses to integrate along a ray, with $\alpha_i$ coming from a
-Gaussian instead of from density times step length. The three cut-offs make it fast and stable:
+This is the discretised volume rendering equation from two sections back, one term per
+Gaussian. The three cut-offs make it fast and stable:
 $\alpha$ is capped at 0.99 so $1-\alpha$ never reaches 0 (the backward pass divides by it);
 Gaussians contributing less than 1/255 are skipped; and once $T$ would drop below $10^{-4}$ the
 pixel is opaque and the thread stops. In our example Gaussian, pixel $(35, 22)$ is 0.5 px from
@@ -401,25 +1007,93 @@ contributes almost nothing, and the pixel is $(0.521, 0.350, 0.344)$.
 
 ### The backward pass
 
-Training needs the derivative of the loss with respect to every Gaussian's parameters. PyTorch
-cannot trace through a CUDA kernel, so the rasteriser ships a hand-written backward pass
-(`backward.cu`). It walks each pixel's list in reverse, back to front. The forward pass saved
-only the final $T$ and the index of the last contributor per pixel; the backward pass recovers
-each earlier $T$ by division, `T = T / (1.f - alpha)`, which is why $\alpha$ must stay below 1.
-Going backwards also gives, for free, the colour of everything behind Gaussian $i$, which the
-gradient of $\alpha_i$ needs:
+Training needs the derivative of the loss $L$ with respect to every number of every Gaussian.
+PyTorch cannot trace through a CUDA kernel, so the rasteriser ships a hand-written backward pass
+(`backward.cu`). It is the chain rule from the toolkit, applied link by link from the pixel colour
+back to the stored parameters. Here is each link.<Sidenote>Backpropagation through hand-written
+pieces is the same reverse-mode chain rule as in [Backpropagation](/blog/backpropagation/); here
+the "graph" is a sorted list per pixel.</Sidenote>
+
+#### From the loss to the pixel colour
+
+The loss compares the rendered image with the photo (next section). For the L1 part,
+$L_1 = \frac{1}{3HW}\sum |C - I|$ over all pixels and channels, so
+$\partial L_1 / \partial C = \operatorname{sign}(C - I) / (3HW)$: every pixel pushes its colour
+towards the photo's, by the same amount however wrong it is. PyTorch computes this part, and the
+SSIM part, and hands the rasteriser $\partial L / \partial C$ for every pixel.
+
+#### From the pixel colour to each Gaussian's colour and alpha
+
+The pixel is $C = \sum_i c_i \alpha_i T_i + T_N c_{\text{bg}}$ with $T_i = \prod_{j \lt i}(1 - \alpha_j)$.
+The colour of Gaussian $i$ appears once, so $\partial C / \partial c_i = \alpha_i T_i$, its blending
+weight. Its alpha appears in its own term and, through $(1 - \alpha_i)$, in the transmittance of
+every Gaussian behind it. Since $T_k = T_i (1 - \alpha_i) \prod_{i \lt j \lt k}(1 - \alpha_j)$ for
+$k > i$, we get $\partial T_k / \partial \alpha_i = -T_k / (1 - \alpha_i)$, and
 $$
-\frac{\partial C}{\partial \alpha_i} = T_i \left(c_i - B_i\right),
+\frac{\partial C}{\partial \alpha_i}
+= c_i T_i - \frac{1}{1 - \alpha_i}\Big(\sum_{k > i} c_k \alpha_k T_k + T_N c_{\text{bg}}\Big)
+= T_i \left(c_i - B_i\right),
 $$
-where $T_i$ is the transmittance in front of $i$ and $B_i$ is the colour that the Gaussians
-behind $i$ (and the background) would show through it. Raising $\alpha_i$ helps exactly when
-$c_i$ is closer to the target than what is behind it. From $\partial L/\partial \alpha_i$ the
-chain rule continues to the opacity, the conic, the 2D mean, and through $\Sigma'$ and $J$ to
-the scale, rotation and 3D position, with `atomicAdd` because many pixels touch one
-Gaussian.<Sidenote>Backpropagation through such hand-written pieces is the same reverse-mode
-chain rule as in [Backpropagation](/blog/backpropagation/); here the "graph" is a sorted list
-per pixel.</Sidenote> One by-product matters later: the gradient with respect to each Gaussian's
-**2D screen position**, which densification uses to find under-fitted regions.
+where $B_i$ is the colour of everything behind $i$, as seen from just behind it:
+$B_i = \big(\sum_{k > i} c_k \alpha_k T_k + T_N c_{\text{bg}}\big) / \big(T_i (1 - \alpha_i)\big)$.
+In words: making Gaussian $i$ more opaque replaces some of $B_i$ by $c_i$, which helps exactly when
+$c_i$ is closer to the target than what is behind it. And the effect is scaled by $T_i$: a
+Gaussian hidden behind others barely matters.
+
+**Worked example.** In the five-Gaussian pixel, B has $T_B = 0.5327$ and
+$B_B = (0.2761, 0.3665, 0.9087)$ (mostly the blue D behind it), so
+$\partial C / \partial \alpha_B = 0.5327 \cdot \big((0.1, 0.6, 0.2) - B_B\big) = (-0.0938, 0.1244, -0.3775)$.
+A finite-difference check, nudging $\alpha_B$ by $10^{-6}$ and re-blending, gives the same
+numbers to four decimals.
+
+The backward kernel computes $B_i$ without storing anything per Gaussian per pixel. It walks each
+pixel's list **back to front**, accumulating the colour behind as it goes (`accum_rec`), and
+recovers each $T_i$ from the final transmittance by division, `T = T / (1.f - alpha)`. That is
+why the forward pass caps $\alpha$ at 0.99: dividing by $1 - \alpha$ must never divide by zero.
+
+#### From alpha to opacity and the 2D footprint
+
+With $\alpha = o\, e^{p}$ and $p = -\tfrac12\big(a\,d_x^2 + 2b\,d_x d_y + c\,d_y^2\big)$ (the conic
+$(a, b, c)$, the offset $\mathbf{d}$ from the pixel to the centre):
+$$
+\frac{\partial \alpha}{\partial o} = e^{p}, \qquad
+\frac{\partial \alpha}{\partial p} = \alpha, \qquad
+\frac{\partial p}{\partial \mathbf{d}} = -\begin{pmatrix} a\,d_x + b\,d_y \\ b\,d_x + c\,d_y \end{pmatrix}, \qquad
+\frac{\partial p}{\partial (a, b, c)} = -\big(\tfrac12 d_x^2,\ d_x d_y,\ \tfrac12 d_y^2\big).
+$$
+For B: $\partial\alpha / \partial o = e^{-0.6} = 0.549$ and $\partial \alpha / \partial p = 0.494$.
+Where $\alpha$ was clamped at 0.99 or skipped below 1/255, the gradient is zero. Since $\mathbf{d}$
+moves one-for-one with the projected centre, $\partial p / \partial \mathbf{d}$ is also the
+gradient with respect to the **2D screen position** $\boldsymbol\mu_{2D}$. Summed over all pixels
+the Gaussian touches (with `atomicAdd`, because many threads add into the same Gaussian), it
+tells the Gaussian which way to slide on screen. Densification uses its size.<Sidenote>The kernel
+reports this gradient in NDC units, multiplying by $\partial u / \partial x_{\text{ndc}} = W/2$
+(`ddelx_dx = 0.5 * W`); the densification threshold 0.0002 is in those units.</Sidenote>
+
+#### From the 2D footprint back to 3D
+
+The remaining links are matrix calculus, one rule each:
+
+1. **Inverse.** The conic is $\Sigma'^{-1}$. Differentiating $\Sigma'\Sigma'^{-1} = I$ gives
+   $d(\Sigma'^{-1}) = -\Sigma'^{-1}\, d\Sigma'\, \Sigma'^{-1}$, so
+   $\partial L / \partial \Sigma' = -\Sigma'^{-1} \big(\partial L / \partial\, \Sigma'^{-1}\big) \Sigma'^{-1}$.
+2. **Projection.** $\Sigma' = T\Sigma T^\top$ with $T = JW$, so
+   $\partial L / \partial \Sigma = T^\top (\partial L / \partial \Sigma') T$. $J$ also depends on the
+   3D centre through $x/z$, $y/z$ and $1/z$, which adds a second path to the position gradient on
+   top of the one through the projected centre.
+3. **Covariance.** $\Sigma = MM^\top$ with $M = RS$. For a symmetric gradient $G = \partial L / \partial \Sigma$,
+   $\partial L / \partial M = 2GM$; then $\partial L / \partial s_k$ is the $k$-th diagonal entry of
+   $R^\top (\partial L / \partial M)$, and the quaternion gradient follows from differentiating
+   each entry of $R(q)$, a polynomial in $w, x, y, z$.
+4. **Activations.** Finally through the stored values:
+   $\partial L / \partial (\log s) = s\,\partial L / \partial s$,
+   $\partial L / \partial \operatorname{logit}(o) = o(1 - o)\,\partial L / \partial o$, and through
+   the quaternion normalisation (done by PyTorch). The SH coefficients get
+   $\partial L / \partial k_i = Y_i(\mathbf{d})\, \partial L / \partial c$, zero where the colour was
+   clamped at 0.
+
+Every Gaussian thus receives a gradient for its position, shape, opacity and active colour
+coefficients, summed over every pixel it touched in this one image.
 
 ## Training
 
@@ -428,15 +1102,47 @@ per pixel.</Sidenote> One by-product matters later: the gradient with respect to
 For a training camera, the loss compares the render $\hat I$ with that camera's photo $I$ (the
 label):
 $$
-\mathcal{L} = (1 - \lambda)\, \lVert \hat I - I \rVert_1 + \lambda\, \big(1 - \operatorname{SSIM}(\hat I, I)\big),
+\mathcal{L} = (1 - \lambda)\, \mathcal{L}_1 + \lambda\, \big(1 - \operatorname{SSIM}(\hat I, I)\big),
 \qquad \lambda = 0.2 .
 $$
-The **L1** term is the mean absolute difference per pixel and channel. **SSIM** (structural
-similarity) compares local means, variances and covariance in $11 \times 11$ Gaussian windows,
-so it rewards matching edges and texture rather than only average colour; `1 - SSIM` is often
-called D-SSIM. Both are cheap and differentiable. There is no regulariser by default; optional
-extras (depth supervision from a monocular depth network, per-image exposure) are off unless
-enabled.
+There is no regulariser by default; optional extras (depth supervision from a monocular depth
+network, per-image exposure) are off unless enabled. The two terms measure different things.
+
+**L1.** $\mathcal{L}_1 = \frac{1}{3HW}\sum_{\text{pixels, channels}} |\hat I - I|$, the mean absolute
+difference. Compared with the squared error, it grows only linearly with a large mistake, so a few
+pixels that cannot be matched (a moving person, a reflection) do not dominate the gradient.
+
+**SSIM** (structural similarity) compares small neighbourhoods instead of single pixels. Around
+each pixel it computes, with weights $w_k$ from an $11 \times 11$ Gaussian window of standard
+deviation 1.5 pixels, the local means $\mu_x, \mu_y$, variances $\sigma_x^2, \sigma_y^2$ and covariance
+$\sigma_{xy}$ of the two images, and combines them:
+$$
+\operatorname{SSIM} = \underbrace{\frac{2\mu_x\mu_y + C_1}{\mu_x^2 + \mu_y^2 + C_1}}_{\text{brightness}}
+\cdot \underbrace{\frac{2\sigma_{xy} + C_2}{\sigma_x^2 + \sigma_y^2 + C_2}}_{\text{contrast and structure}},
+\qquad C_1 = 0.01^2,\ C_2 = 0.03^2 .
+$$
+Each factor is 1 when the two neighbourhoods agree and smaller otherwise; the small constants keep
+flat regions from dividing by zero. The value is averaged over all pixels and channels
+(`utils/loss_utils.py`; the window's centre weight is 0.266 in one dimension, 0.071 in two).
+
+**PSNR** (peak signal-to-noise ratio) is not part of the loss but is the usual score:
+$\text{PSNR} = 10\log_{10}(1 / \text{MSE})$ for images in $[0, 1]$, where MSE is the mean squared
+error. An MSE of 0.001 is 30 dB; halving the RMS error adds $20\log_{10} 2 = 6.02$ dB.
+
+**Worked example.** A $3 \times 3$ patch $x$ with rows $(0.2, 0.4, 0.6)$, $(0.3, 0.5, 0.7)$,
+$(0.4, 0.6, 0.8)$ (mean 0.5, variance 0.0333), compared with four "renders" of it. For simplicity
+the SSIM here uses equal weights over the patch:
+
+| Render $y$ | L1 | MSE | PSNR | brightness | contrast and structure | SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| identical | 0 | 0 | ∞ | 1 | 1 | 1 |
+| 0.1 brighter everywhere | 0.100 | 0.0100 | 20.0 dB | 0.9836 | 1.0000 | 0.9836 |
+| ±0.05 checkerboard noise | 0.050 | 0.0025 | 26.0 dB | 0.9999 | 0.9647 | 0.9647 |
+| flat at the mean (all detail blurred away) | 0.156 | 0.0333 | 14.8 dB | 1.0000 | 0.0263 | 0.0263 |
+
+The blurred render has an L1 only 1.6 times that of the brightness shift, yet its SSIM collapses
+from 0.98 to 0.03: SSIM punishes lost texture and edges, while L1 keeps the overall colours right.
+The mix of the two pulls both ways.
 
 ### One training step
 
@@ -479,7 +1185,7 @@ touched. 30,000 steps on a scene of 200 photos is about 150 passes over the data
 ### Optimiser and learning-rate schedule
 
 All six tensors share one **Adam** optimiser (with `eps=1e-15`), one parameter group each with
-the learning rates from the table above (Adam itself is covered in
+the learning rates from the table above (more on Adam in
 [Gradient Descent](/blog/gradient-descent/)). Only the position's rate changes over time:
 `get_expon_lr_func` interpolates it log-linearly from $1.6 \times 10^{-4}$ to
 $1.6 \times 10^{-6}$ (both times the scene extent) over 30,000 steps:
@@ -497,6 +1203,35 @@ steps let Gaussians travel to the surfaces; small late steps let them settle wit
 	yLabel="η(t) / extent × 10⁵"
 	height={240}
 />
+
+#### How Adam moves a parameter
+
+Training minimises the average loss over all training images, but each step uses one random
+image. That image's gradient is a noisy but unbiased estimate of the full gradient, and many small
+steps average the noise out: **stochastic gradient descent**. Adam adapts each parameter's step
+using running averages of its gradient $g_t$:
+$$
+m_t = \beta_1 m_{t-1} + (1 - \beta_1) g_t, \qquad v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2,
+$$
+$$
+\hat m_t = \frac{m_t}{1 - \beta_1^t}, \qquad \hat v_t = \frac{v_t}{1 - \beta_2^t}, \qquad
+\theta_t = \theta_{t-1} - \eta\, \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon},
+$$
+with PyTorch's defaults $\beta_1 = 0.9$, $\beta_2 = 0.999$. $m$ is a smoothed gradient (momentum),
+$v$ a smoothed squared gradient (its typical size), and the hats undo the bias from starting both
+at zero. The step is the gradient divided by its own typical size, so it is about $\eta$ in
+magnitude whatever the units of the gradient: the learning rates in the table are typical step
+sizes in each parameter's own units.
+
+**Worked example.** An opacity logit ($\eta = 0.025$) gets gradients $0.003$, $0.004$, $-0.001$ in
+three steps. Step 1: $\hat m = 0.003$, $\hat v = 0.003^2$, so it moves by exactly $0.025$ against
+the gradient. Step 2 moves $0.0249$. Step 3, where the gradient changed sign, moves only $0.0158$,
+still in the old direction, because momentum remembers the first two. The logit ends at $-0.0657$.
+
+This is why the code sets $\epsilon = 10^{-15}$ rather than PyTorch's $10^{-8}$. The loss is a mean
+over $3HW$ values, about 4.8 million for a 1,600 × 1,000 image, so per-Gaussian gradients are tiny.
+For a gradient of $10^{-9}$, $\epsilon = 10^{-8}$ would shrink the first step from 0.025 to 0.0023;
+with $10^{-15}$ it stays 0.025.
 
 ### Adaptive density control: clone, split, prune
 
@@ -527,6 +1262,14 @@ rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
 new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
 new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
 ```
+
+The new centres are true samples from the parent Gaussian: with $\mathbf{z}$ drawn from the
+standard Gaussian (mean 0, covariance $I$), $\boldsymbol\mu + RS\mathbf{z}$ has covariance
+$RS\,I\,S^\top R^\top = \Sigma$ by the toolkit's linear-map property (200,000 such samples of the
+example Gaussian reproduce $\Sigma$ to within 1%). Dividing the scales by 1.6 gives each child
+$1/1.6^3 = 24\%$ of the parent's volume, 49% for the pair: they cover the parent's core, not its
+whole extent, and the following steps reshape them.
+
 
 Then **pruning** removes Gaussians whose opacity fell below 0.005 (they contribute nothing), and
 after step 3,000 also those with a screen radius over 20 px or a world scale over 10% of the
@@ -586,7 +1329,7 @@ What to look for:
 
 ## Output
 
-### The .ply file
+#### The .ply file
 
 Training writes into `output/<run>/` (a random name unless `-m` is given): `cfg_args` (the
 arguments), `cameras.json` (every camera's pose and intrinsics), `input.ply` (the SfM cloud),
@@ -613,7 +1356,7 @@ The file is not a mesh: there are no faces and no well-defined surface, just ove
 translucent blobs. Getting a mesh out needs extra work, such as methods that flatten Gaussians
 onto surfaces (SuGaR, 2D Gaussian Splatting) before extracting one.
 
-### Evaluation
+#### Evaluation
 
 `render.py -m output/<run>` renders every train and test camera into
 `<run>/{train,test}/ours_<iter>/renders` next to the matching `gt` images, and `metrics.py`
@@ -651,19 +1394,27 @@ for instance as floaters that only look right from the cameras they were fitted 
 ## Summary
 
 - A video becomes training data in two steps: sample a few frames per second with `ffmpeg`, then
-  run COLMAP to get one pinhole camera per frame and a sparse coloured point cloud. The photos
-  are the labels; there is no 3D ground truth.
-- The scene is a set of 3D Gaussians, each with a centre, a scale and a rotation (giving
-  $\Sigma = R S S^\top R^\top$), an opacity and 48 SH colour coefficients: 59 learned numbers,
-  stored raw behind `exp`, `sigmoid` and normalisation.
-- Rendering projects each Gaussian to a 2D ellipse with $J W \Sigma W^\top J^\top$, sorts
-  (tile, depth) keys once for the whole image, and blends each pixel front to back with
-  $C = \sum_i c_i \alpha_i \prod_{j \lt i}(1-\alpha_j)$, all differentiable.
-- Training renders one random training view per step, minimises $0.8\,\text{L1} + 0.2\,\text{D-SSIM}$
-  with Adam, and every 100 steps clones small and splits large Gaussians with large screen-space
-  gradients, prunes transparent or huge ones, and resets opacity every 3,000 steps.
-- The output is a `.ply` of 62 floats per Gaussian; quality is judged on held-out views with PSNR,
-  SSIM and LPIPS.
+  run COLMAP. Matching uses the epipolar constraint $\hat{\mathbf{x}}_2^\top E \hat{\mathbf{x}}_1 = 0$,
+  triangulation intersects rays (depth error grows as $z^2 / (fB)$, so walk around the subject),
+  and bundle adjustment refines every pose and point by Gauss–Newton steps
+  $J^\top J \boldsymbol\delta = -J^\top \mathbf{r}$. The photos are the labels; there is no 3D
+  ground truth.
+- The scene is a set of 3D Gaussians, each with a centre, a scale and a quaternion rotation giving
+  $\Sigma = R S S^\top R^\top$ (its eigendecomposition, so always a valid covariance), an opacity
+  behind a sigmoid, and 48 spherical-harmonic colour coefficients, an orthonormal basis on the sphere
+  of view directions: 59 learned numbers.
+- Rendering projects each Gaussian with the camera's Jacobian, $\Sigma' = JW\Sigma W^\top J^\top$,
+  keeps only the screen block (the marginal along the ray), blurs it by 0.3 px², sorts
+  (tile, depth) keys once, and blends front to back with
+  $C = \sum_i c_i \alpha_i \prod_{j \lt i}(1-\alpha_j)$, the discretised volume rendering equation.
+- Its gradients follow by the chain rule, starting from
+  $\partial C / \partial \alpha_i = T_i (c_i - B_i)$ and passing through the conic, the projection
+  and the activations to every stored number.
+- Training renders one random view per step, minimises $0.8\,\mathcal{L}_1 + 0.2\,(1 - \text{SSIM})$
+  with Adam ($\epsilon = 10^{-15}$ for tiny gradients), and every 100 steps clones small and splits
+  large Gaussians with large screen-space gradients, prunes transparent or huge ones, and resets
+  opacity every 3,000 steps. The output is a `.ply` of 62 floats per Gaussian, judged on held-out
+  views with PSNR, SSIM and LPIPS.
 
 ## References
 

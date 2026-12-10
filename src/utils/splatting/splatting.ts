@@ -530,3 +530,50 @@ export function decodeSnapshot(
 	}
 	return out;
 }
+
+// ---------------------------------------------------------------- camera geometry figures
+
+/** Pinhole projection of a point at height y and depth z: v = f · y / z (pixels from the centre). */
+export function pinholeV(f: number, y: number, z: number): number {
+	return (f * y) / z;
+}
+
+export interface Triangulation {
+	/** Measured pixel columns (from each image centre) in camera 1 and camera 2. */
+	u1: number;
+	u2: number;
+	/** Disparity d = u1 − u2 (with noise on u2). */
+	disparity: number;
+	/** Triangulated point; null when the rays are parallel or meet behind the cameras. */
+	x: number | null;
+	z: number | null;
+	error: number | null;
+}
+
+/**
+ * Two parallel cameras (both looking along +z, centres at x = 0 and x = baseline) see a point at
+ * (x, z). Camera 2's pixel is off by `noise` pixels. The rays back-projected from the two pixels
+ * meet at depth z' = f · B / d, the classic stereo formula.
+ */
+export function triangulateRectified(
+	f: number,
+	baseline: number,
+	x: number,
+	z: number,
+	noise: number,
+): Triangulation {
+	const u1 = (f * x) / z;
+	const u2 = (f * (x - baseline)) / z + noise;
+	const d = u1 - u2;
+	if (d <= 1e-9) return { u1, u2, disparity: d, x: null, z: null, error: null };
+	const zh = (f * baseline) / d;
+	const xh = (u1 * zh) / f;
+	return {
+		u1,
+		u2,
+		disparity: d,
+		x: xh,
+		z: zh,
+		error: Math.hypot(xh - x, zh - z),
+	};
+}
