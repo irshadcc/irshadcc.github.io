@@ -1,0 +1,489 @@
+---
+title: "Estimating KL Divergence from Samples: k1, k2, k3 and the KL Penalty in RL for LLMs"
+description: "Schulman's three Monte Carlo estimators of KL divergence, why one is noisy, one is biased and one is both unbiased and low-variance, worked exactly on two Gaussians, and what changes when the estimate is put in an LLM's reward or differentiated as a loss as in PPO and GRPO."
+date: 2026-12-12
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+
+## Background
+
+Reinforcement learning (RL) fine-tuning of a language model almost always carries a **KL
+penalty**: a term that keeps the trained policy $\pi_\theta$ close to a frozen reference policy
+$\pi_{\text{ref}}$ so that it cannot drift into text that games the reward ([RLHF, PPO and GRPO
+are covered here](/blog/reinforcement-learning-and-llm-alignment/)). The KL divergence between
+two distributions over whole responses is a sum over every possible response, which is far too
+many terms to compute. In practice it is estimated from the few responses that were sampled.
+
+How that estimate is formed matters. John Schulman's note [*Approximating KL
+Divergence*](http://joschu.net/blog/kl-approx.html) compares three estimators, now usually called
+$k_1$, $k_2$ and $k_3$: the first is unbiased but noisy, the second is quiet but biased, and the
+third is unbiased and quiet. Yihua Zhang's follow-up, [*Re-understanding KL Approximation from an
+RL-for-LLM Lens*](https://huggingface.co/blog/NormalUhr/kl-divergence-estimator-rl-llm), maps
+them onto LLM training, where PPO uses $k_1$ and GRPO uses $k_3$, and questions the usual
+explanation of why $k_1$ is noisy. A third line of work (Tang and Munos, 2025) adds a twist: an
+estimator that gives a good *value* of the KL can still give the wrong *gradient* once it is
+differentiated as a loss.
+
+This post covers, in order:
+
+1. **The setup**: what is sampled, the probability ratio $r$, and why only samples are available.
+2. **The three estimators**, each derived from a simple idea, with a picture of its values.
+3. **An exact worked example** on two Gaussians, where every bias and standard deviation has a
+   closed form, checked against 10 million samples.
+4. **Why $k_1$ is noisy and when $k_3$ is not quiet**, which is where the two posts differ.
+5. **KL in RL for LLMs**: KL in the reward (PPO) versus KL in the loss (GRPO), and which gradient
+   each one actually follows.
+
+## The setup: KL from samples
+
+The **Kullback–Leibler (KL) divergence** from $q$ to $p$ is the expected log ratio under $q$:
+
+$$
+\mathrm{KL}[q, p] = \sum_x q(x) \log \frac{q(x)}{p(x)} = \mathbb{E}_{x \sim q}\left[\log \frac{q(x)}{p(x)}\right].
+$$
+
+It is zero when $p = q$, positive otherwise, and not symmetric ([derivations and the f-divergence
+family it belongs to](/blog/information-theory-for-deep-learning/)). We assume three things,
+following Schulman:
+
+- we can **sample** $x \sim q$,
+- we can **evaluate** $\log p(x)$ and $\log q(x)$ at each sample, and
+- we **cannot** sum over all $x$, either because there are too many or because the sum has no
+  closed form.
+
+Everything below is written in terms of the **probability ratio**
+
+$$
+r(x) = \frac{p(x)}{q(x)}, \qquad \text{so that} \qquad \mathrm{KL}[q, p] = \mathbb{E}_{x\sim q}[-\log r].
+$$
+
+The ratio has one fact that does most of the work: its mean under $q$ is exactly one,
+
+$$
+\mathbb{E}_{x\sim q}[r] = \sum_x q(x) \frac{p(x)}{q(x)} = \sum_x p(x) = 1.
+$$
+
+The sampling distribution is always the one called $q$.<Sidenote>The estimators are
+direction-neutral. Whichever distribution supplied the samples plays $q$, and the estimator then
+estimates KL from that distribution to the other one. In GRPO the samples come from the policy, so
+$q = \pi_\theta$, $p = \pi_{\text{ref}}$ and $r = \pi_{\text{ref}} / \pi_\theta$. Zhang's post maps
+$q$ to the old policy and $p$ to the new one; the algebra is the same.</Sidenote> An estimator is
+a function $k(x)$ whose sample average approximates the KL. Two properties decide how good it is:
+its **bias**, $\mathbb{E}_q[k] - \mathrm{KL}$, and its **standard deviation** per sample, which
+sets how many samples the average needs.
+
+### Why an LLM only has samples
+
+For a language model, $x$ is a token (given the prompt and the tokens before it) or a whole
+response. The per-token sum runs over the whole vocabulary, tens of thousands of entries at every
+position. The sum over whole responses grows exponentially with their length. Training code also
+typically keeps only the log-probabilities of the tokens that were sampled, from the policy and
+from the reference model, not the full distributions. So the KL has to be estimated from those
+sampled log-probabilities: compute $\log r$ at each sampled token, apply an estimator and average.
+
+## Three estimators
+
+### $k_1$: the plug-in estimate
+
+The most direct estimator reads the definition literally and drops the expectation:
+
+$$
+k_1 = \log \frac{q(x)}{p(x)} = -\log r.
+$$
+
+It is **unbiased**, because its expectation is the definition of KL. Its weakness is that a single
+sample is often *negative*: whenever $p(x) > q(x)$, $k_1 < 0$, even though the KL itself is never
+negative. Schulman points to this as the reason its variance is high; a later section revisits that
+explanation.
+
+### $k_2$: trade a little bias for a lot of variance
+
+The second estimator squares the log ratio:
+
+$$
+k_2 = \tfrac{1}{2} (\log r)^2.
+$$
+
+It is never negative, and as the next section shows its spread is much smaller. But it is
+**biased**: $\mathbb{E}_q[k_2]$ is a different divergence, not the KL.
+
+Why is it close to the KL? Write $r = 1 + \delta$ for distributions that are close, so $\delta$
+is small and $\mathbb{E}_q[\delta] = 0$. Expanding the logarithm,
+
+$$
+\mathbb{E}_q[-\log r] = \mathbb{E}_q\!\left[-\delta + \tfrac{1}{2}\delta^2 - \dots\right] \approx \tfrac{1}{2}\mathbb{E}_q[\delta^2],
+\qquad
+\mathbb{E}_q\!\left[\tfrac{1}{2}(\log r)^2\right] \approx \tfrac{1}{2}\mathbb{E}_q[\delta^2].
+$$
+
+Both have the same leading term. This is Schulman's f-divergence argument in miniature: any
+divergence $\mathbb{E}_q[f(r)]$ with a smooth $f$ and $f(1) = 0$ behaves like $\tfrac{1}{2} f''(1)\,
+\mathbb{E}_q[\delta^2]$ near $p = q$. For $f(r) = -\log r$ (the KL) and $f(r) = \tfrac{1}{2}\log^2
+r$ (the $k_2$ divergence) both have $f''(1) = 1$, so they agree to second order and the bias only
+appears at higher order.
+
+### $k_3$: add a zero-mean term that cancels the noise
+
+The third estimator starts from $k_1$ and adds a **control variate**, a term with known mean zero
+that is correlated with the noise and so can cancel some of it. Because $\mathbb{E}_q[r] = 1$, the
+term $r - 1$ has mean zero, and for any constant $\lambda$
+
+$$
+k_\lambda = -\log r + \lambda\,(r - 1)
+$$
+
+is still unbiased. Choosing $\lambda = 1$ gives
+
+$$
+k_3 = (r - 1) - \log r.
+$$
+
+This choice has two properties. First, $k_3 \ge 0$ for every sample, because $\log r \le r - 1$:
+the line $r - 1$ is the tangent to $\log r$ at $r = 1$, and a concave function lies below its
+tangents. So $k_3$ is the vertical gap between $\log r$ and its tangent, which also makes it a
+**Bregman divergence** of the convex function $-\log r$. Second, $r - 1$ and $-\log r$ move in
+opposite directions, and near $r = 1$ they nearly cancel, which removes most of the noise in $k_1$.
+
+The figure shows the three estimators as functions of the ratio for a single sample.
+
+<LineChart
+	x={() => Array.from({ length: 80 }, (_, i) => 0.05 + i * 0.05)}
+	series={[
+		{ name: "k1 = −log r", fn: (r) => -Math.log(r) },
+		{ name: "k2 = ½ (log r)²", fn: (r) => 0.5 * Math.log(r) ** 2 },
+		{ name: "k3 = (r − 1) − log r", fn: (r) => r - 1 - Math.log(r) },
+	]}
+	title="Value of each estimator on one sample, against the ratio r = p(x)/q(x)"
+	xLabel="ratio r = p(x)/q(x)"
+	yLabel="estimate from one sample"
+	height={300}
+/>
+
+Look at three things. $k_1$ crosses zero at $r = 1$ and goes negative for every $r > 1$. $k_2$ and
+$k_3$ both touch zero at $r = 1$ and are flat there, so a sample where $p \approx q$ contributes
+almost nothing. And to the right, $k_3$ grows linearly in $r$ while $k_1$ falls only
+logarithmically: a very large ratio is where $k_3$ can be worse, which we return to below.
+
+#### The same trick for other divergences
+
+The construction generalises. For any f-divergence $D_f = \mathbb{E}_q[f(r)]$ with convex $f$, the
+estimator $f(r) - f'(1)(r - 1)$ is unbiased (the added term has mean zero) and non-negative (a
+convex function lies above its tangent at $r = 1$). With $f(r) = -\log r$ this is $k_3$. With
+$f(r) = r \log r$, which gives the opposite direction $\mathrm{KL}[p, q]$, it is
+$r \log r - (r - 1)$, still computed from samples of $q$.
+
+### How much should $\lambda$ be?
+
+$\lambda = 1$ is not the variance-minimising choice in general. The best constant is the usual
+control-variate coefficient
+
+$$
+\lambda^\star = \frac{\operatorname{Cov}_q(\log r,\; r)}{\operatorname{Var}_q(r)},
+$$
+
+which depends on $p$ and $q$ and is not available in closed form for an LLM. $\lambda = 1$ is the
+choice that is close to optimal when $p \approx q$ and also guarantees a non-negative estimate. The
+Gaussian example below makes both points with numbers.
+
+## A worked example: two Gaussians
+
+Take $q = \mathcal{N}(0, 1)$ as the sampling distribution and $p = \mathcal{N}(\mu, 1)$, the same
+setup as Schulman's experiment. Then the log ratio is linear in the sample,
+
+$$
+\log r(x) = \mu x - \tfrac{1}{2}\mu^2, \qquad \mathrm{KL}[q, p] = \tfrac{1}{2}\mu^2,
+$$
+
+and every bias and standard deviation has a closed form.<Sidenote>With $x \sim \mathcal{N}(0, 1)$:
+$\log r \sim \mathcal{N}(-\mu^2/2,\ \mu^2)$, so $k_1$ has standard deviation $\mu$;
+$\mathbb{E}[k_2] = \tfrac{1}{2}\mu^2 + \tfrac{1}{8}\mu^4$ and $\operatorname{Var}(k_2) =
+\tfrac{1}{4}(2\mu^4 + \mu^6)$; $r$ is log-normal with $\operatorname{Var}(r) = e^{\mu^2} - 1$, and
+Stein's lemma gives $\operatorname{Cov}(r, \log r) = \mu^2$, so $\operatorname{Var}(k_3) =
+e^{\mu^2} - 1 - \mu^2$.</Sidenote>
+
+| | bias of $k$ | standard deviation of $k$ |
+| --- | ---: | ---: |
+| $k_1 = -\log r$ | $0$ | $\mu$ |
+| $k_2 = \tfrac12 \log^2 r$ | $\tfrac{1}{8}\mu^4$ | $\tfrac12\sqrt{2\mu^4 + \mu^6}$ |
+| $k_3 = r - 1 - \log r$ | $0$ | $\sqrt{e^{\mu^2} - 1 - \mu^2}$ |
+
+### Three distances, in numbers
+
+The table divides both columns by the true KL so the three rows are comparable. Each closed-form
+value was checked against the average of $10^7$ samples; they agree to within the sampling error
+(for example $19.99$ against $20$ for $k_1$ at $\mu = 0.1$).
+
+| $\mu$ | true KL | $k_1$ bias / KL | $k_1$ std / KL | $k_2$ bias / KL | $k_2$ std / KL | $k_3$ bias / KL | $k_3$ std / KL |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.1 | 0.005 | 0 | 20.00 | 0.0025 | 1.418 | 0 | 1.417 |
+| 0.5 | 0.125 | 0 | 4.00 | 0.0625 | 1.500 | 0 | 1.476 |
+| 1.0 | 0.5 | 0 | 2.00 | 0.25 | 1.732 | 0 | 1.695 |
+
+Read the first row. With $\mu = 0.1$ the KL is $0.005$ nats, and one sample of $k_1$ has a standard
+deviation of $0.1$, twenty times the quantity being estimated. To bring the relative error of the
+average down to 10%, $k_1$ needs $(20 / 0.1)^2 = 40{,}000$ samples, while $k_3$ needs
+$(1.417/0.1)^2 \approx 200$. $k_2$ is just as quiet as $k_3$ here, and its bias is a quarter of a
+percent. This matches Schulman's experiment: for close distributions, $k_2$ and $k_3$ are both
+far better than $k_1$, and $k_3$ has the extra merit of being unbiased.
+
+The last row shows the cost of $k_2$'s bias. At $\mu = 1$ its mean is $\tfrac12 + \tfrac18 =
+0.625$ instead of $0.5$, a 25% overestimate, since its relative bias $\mu^2/4$ grows with the
+distance. $k_3$ stays unbiased at every distance.
+
+### What a single sample looks like
+
+To see where $k_1$'s noise comes from, fix $\mu = 0.5$ (true KL $= 0.125$) and plot each
+estimator against the sample $x$.
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => -3 + i * 0.05)}
+	series={[
+		{ name: "k1", fn: (x) => -(0.5 * x - 0.125) },
+		{ name: "k2", fn: (x) => 0.5 * (0.5 * x - 0.125) ** 2 },
+		{ name: "k3", fn: (x) => Math.exp(0.5 * x - 0.125) - 1 - (0.5 * x - 0.125) },
+		{ name: "true KL = 0.125", fn: () => 0.125 },
+	]}
+	title="Per-sample estimates for q = N(0, 1), p = N(0.5, 1), against the sample x"
+	xLabel="sample x ~ q"
+	yLabel="estimate from one sample"
+	height={300}
+/>
+
+$k_1$ is a straight line through the true KL with slope $-\mu$: a sample one standard deviation
+out moves it by $\pm 0.5$, four times the KL. $k_2$ and $k_3$ are bowls that sit near zero in the
+middle and rise on both sides, so their average is built up from many small positive pieces
+instead of large positive and negative pieces that must cancel. Check one point: at $x = 1$,
+$\log r = 0.5 - 0.125 = 0.375$, so $k_1 = -0.375$, $k_2 = 0.0703$ and $k_3 = e^{0.375} - 1 - 0.375
+= 0.0800$.
+
+| sample $x$ | $-2$ | $-1$ | $0$ | $1$ | $2$ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| $k_1$ | 1.125 | 0.625 | 0.125 | −0.375 | −0.875 |
+| $k_2$ | 0.633 | 0.195 | 0.008 | 0.070 | 0.383 |
+| $k_3$ | 0.450 | 0.160 | 0.008 | 0.080 | 0.524 |
+
+## Why $k_1$ is noisy
+
+Schulman's one-line explanation is that $k_1$ is negative for about half of the samples although
+the KL is positive. Zhang's post argues that this is an intuition rather than the cause: a
+quantity that is positive on average can have negative samples without being noisy, and the
+KL's own integrand changes sign too. He attributes the variance to two effects together: **heavy
+tails**, where a sample with a tiny $p(x)$ or $q(x)$ makes $|\log r|$ very large, and
+**cancellation**, where the average is a small difference of large positive and negative terms.
+
+The Gaussian example makes the cancellation part exact. Split $k_1$ into its mean and the rest:
+
+$$
+k_1 = \underbrace{\tfrac{1}{2}\mu^2}_{\text{KL, second order}} \;+\; \underbrace{(-\mu x)}_{\text{zero-mean noise, first order}}.
+$$
+
+The KL is of order $\mu^2$ but the noise term is of order $\mu$, so the ratio std / KL is
+$2/\mu$, which grows without bound as the distributions get closer. The negative samples are a
+symptom of the first-order term, not its cause. The control variate removes exactly that term:
+$r - 1 = e^{\mu x - \mu^2/2} - 1$ also starts with $\mu x$, so in $k_3$ the first-order parts cancel
+and what remains is second order, the same order as the KL.
+
+This also shows what "noisy" means in a batch. The batch mean of $N$ samples of $k_1$ is Gaussian
+with mean $\mu^2/2$ and standard deviation $\mu/\sqrt{N}$, so it is negative with probability
+$\Phi(-\mu\sqrt{N}/2)$. At $\mu = 0.1$ that is 42% for $N = 16$ and 35% for $N = 64$, which a
+simulation reproduces (42% and 35%). A KL penalty computed this way would *reward* the policy
+for moving away from the reference on a third of the batches.
+
+### When $k_3$ is not quiet
+
+Heavy tails are the other half of the story, and they hit $k_3$ hardest. $k_3$ contains $r$
+itself, which in the Gaussian example is log-normal with variance $e^{\mu^2} - 1$. That grows much
+faster than $k_1$'s variance $\mu^2$.
+
+<LineChart
+	x={() => Array.from({ length: 80 }, (_, i) => 0.02 + i * 0.02)}
+	series={[
+		{ name: "std of k1", fn: (m) => m },
+		{ name: "std of k2", fn: (m) => 0.5 * Math.sqrt(2 * m ** 4 + m ** 6) },
+		{ name: "std of k3", fn: (m) => Math.sqrt(Math.expm1(m * m) - m * m) },
+		{ name: "true KL", fn: (m) => 0.5 * m * m },
+	]}
+	title="Per-sample standard deviation of each estimator as p = N(µ, 1) moves away from q = N(0, 1)"
+	xLabel="mean shift µ"
+	yLabel="standard deviation (nats)"
+	height={300}
+	zoom
+/>
+
+For small $\mu$ the $k_1$ curve is far above the others. The $k_2$ and $k_3$ curves cross it at
+almost the same place, $\mu \approx 1.11$ and $\mu \approx 1.12$, a KL of about $0.62$ nats, and
+beyond that both are noisier than $k_1$. They also part ways: $k_2$'s variance grows like a
+polynomial in $\mu$, $k_3$'s like $e^{\mu^2}$, so past $\mu \approx 1.2$ $k_3$ is the noisiest of
+the three (at $\mu = 2$ its standard deviation is $7.0$, against $4.9$ for $k_2$ and $2$ for $k_1$).
+For an LLM the dangerous case is a sampled token to which the policy gives a tiny probability
+but the reference does not: $r = \pi_{\text{ref}} / \pi_\theta$ is then huge and $k_3$ grows
+linearly in it, while $k_1$ grows only with $\log r$. Such tokens are rare, because they come
+from $\pi_\theta$, but one of them can dominate a batch.
+
+The optimal coefficient shows the same thing. For this example $\lambda^\star = \mu^2 /
+(e^{\mu^2} - 1)$, which is $0.995$ at $\mu = 0.1$, $0.880$ at $\mu = 0.5$ and $0.582$ at
+$\mu = 1$. Close to the reference, $\lambda = 1$ is essentially optimal; far from it, a smaller
+coefficient would weight the heavy-tailed $r$ less.
+
+<LineChart
+	x={() => Array.from({ length: 76 }, (_, i) => i * 0.02)}
+	series={[
+		{ name: "µ = 0.2", fn: (l) => Math.sqrt(0.04 - 2 * l * 0.04 + l * l * Math.expm1(0.04)) / 0.02 },
+		{ name: "µ = 0.5", fn: (l) => Math.sqrt(0.25 - 2 * l * 0.25 + l * l * Math.expm1(0.25)) / 0.125 },
+		{ name: "µ = 1.0", fn: (l) => Math.sqrt(1 - 2 * l + l * l * Math.expm1(1)) / 0.5 },
+	]}
+	title="Standard deviation / KL of k = −log r + λ(r − 1) against λ"
+	xLabel="control-variate coefficient λ"
+	yLabel="std / KL"
+	height={300}
+/>
+
+At $\lambda = 0$ each curve starts at $k_1$'s value $2/\mu$. All three fall steeply and bottom out
+near $\lambda = 1$ for the close pair ($\mu = 0.2$) and earlier for the distant pair
+($\mu = 1$), where the minimum is $1.29$ against $1.70$ at $\lambda = 1$.
+
+## KL in RL for LLMs
+
+In RL fine-tuning, $q$ is the policy that generated the responses and $p$ is the reference. The
+quantity to penalise is $\mathrm{KL}[\pi_\theta, \pi_{\text{ref}}]$ (often called the *reverse*
+KL), and it is estimated token by token from the per-token log ratio
+$\log r_t = \log \pi_{\text{ref}}(y_t \mid y_{\lt t}) - \log \pi_\theta(y_t \mid y_{\lt t})$. Zhang summarises the split between the two best-known
+algorithms as PPO using $k_1$ and GRPO using $k_3$. That is true, but the two also put the
+estimate in different places, and that turns out to matter more than the choice of estimator.
+
+### KL in the reward (PPO-style RLHF)
+
+PPO-style RLHF subtracts the per-token $k_1$ from the reward. In DeepSeekMath's notation (their
+Eq. 2, where $q$ is the question and $o$ the output), the reward at token $t$ is
+
+$$
+r_t = r_\varphi(q, o_{\le t}) - \beta \log \frac{\pi_\theta(o_t \mid q, o_{\lt t})}{\pi_{\text{ref}}(o_t \mid q, o_{\lt t})}.
+$$
+
+Here the KL estimate is a *number* fed to the policy gradient, not a loss to differentiate. The
+policy gradient of $\mathbb{E}_{\pi_\theta}[-\log(\pi_\theta/\pi_{\text{ref}})]$ is
+
+$$
+\nabla_\theta \mathrm{KL}[\pi_\theta, \pi_{\text{ref}}] = \mathbb{E}_{y\sim\pi_\theta}\!\left[\log\frac{\pi_\theta(y)}{\pi_{\text{ref}}(y)}\,\nabla_\theta \log \pi_\theta(y)\right],
+$$
+
+the score-function gradient with $k_1$ as the "reward".<Sidenote>Differentiating
+$\sum_y \pi_\theta(y)\log(\pi_\theta(y)/\pi_{\text{ref}}(y))$ gives this term plus
+$\sum_y \pi_\theta(y)\nabla_\theta\log\pi_\theta(y) = \nabla_\theta \sum_y \pi_\theta(y) = 0$.</Sidenote>
+So $k_1$-in-the-reward follows the right gradient in expectation. Because the penalty enters the
+return, a token is also charged, through the return, for the KL of the tokens that follow it,
+which is what the sequence-level gradient needs. Its weakness is the one from the previous sections: a noisy, often negative number
+inside the advantage.
+
+### KL in the loss (GRPO)
+
+GRPO instead adds the penalty directly to the loss and differentiates it. DeepSeekMath writes the
+estimator (their Eq. 4) as
+
+$$
+\mathbb{D}_{\mathrm{KL}}[\pi_\theta \,\|\, \pi_{\text{ref}}] = \frac{\pi_{\text{ref}}(o_t\mid q, o_{\lt t})}{\pi_\theta(o_t\mid q, o_{\lt t})} - \log\frac{\pi_{\text{ref}}(o_t\mid q, o_{\lt t})}{\pi_\theta(o_t\mid q, o_{\lt t})} - 1,
+$$
+
+which is $k_3$ with $r = \pi_{\text{ref}} / \pi_\theta$, and calls it unbiased and guaranteed
+positive. Both claims are true of the *value*. Tang and Munos point out that the *gradient* of the
+estimate is a different matter. Differentiating each estimator with respect to $\theta$, with
+samples from $\pi_\theta$ and using $\nabla_\theta \log r = -\nabla_\theta \log \pi_\theta$:
+
+| loss | per-sample gradient | expected gradient |
+| --- | --- | --- |
+| $k_1 = -\log r$ | $\nabla \log \pi_\theta$ | $0$ |
+| $k_2 = \tfrac12 \log^2 r$ | $-\log r \cdot \nabla \log \pi_\theta$ | $\nabla_\theta \mathrm{KL}[\pi_\theta, \pi_{\text{ref}}]$ |
+| $k_3 = r - 1 - \log r$ | $(1 - r)\,\nabla \log \pi_\theta$ | $\nabla_\theta \mathrm{KL}[\pi_{\text{ref}}, \pi_\theta]$ |
+
+The roles swap. The unbiased $k_1$ gives a gradient that is pure noise with mean zero. The biased
+$k_2$ gives exactly the gradient of the KL we wanted. And $k_3$, unbiased as a value, gives the
+gradient of the KL in the *other* direction.<Sidenote>For $k_3$:
+$\mathbb{E}_{\pi_\theta}[(1 - r)\nabla\log\pi_\theta] = \mathbb{E}_{\pi_\theta}[\nabla\log\pi_\theta] - \sum_y \pi_{\text{ref}}(y)\nabla\log\pi_\theta(y) = 0 + \nabla_\theta \mathrm{KL}[\pi_{\text{ref}},
+\pi_\theta]$.</Sidenote> In Tang and Munos's tabular experiments, a $k_3$ loss reduces the KL more
+slowly and converges to a different optimum.
+
+#### Checking the table on a 4-token vocabulary
+
+Take a softmax policy with logits $\theta = (0, 0, 0, 0)$, so $\pi_\theta = (0.25, 0.25, 0.25,
+0.25)$, and a reference $\pi_{\text{ref}} = (0.1, 0.2, 0.3, 0.4)$. For a softmax,
+$\nabla_\theta \log \pi_\theta(y) = e_y - \pi_\theta$. The expected gradients, summed exactly over
+the four tokens and compared with finite differences of the two KLs:
+
+| | $\theta_1$ | $\theta_2$ | $\theta_3$ | $\theta_4$ |
+| --- | ---: | ---: | ---: | ---: |
+| $\mathbb{E}[\nabla k_1]$ | 0 | 0 | 0 | 0 |
+| $\mathbb{E}[\nabla k_2]$ | 0.1986 | 0.0253 | −0.0760 | −0.1479 |
+| $\nabla \mathrm{KL}[\pi_\theta, \pi_{\text{ref}}]$ (target) | 0.1986 | 0.0253 | −0.0760 | −0.1479 |
+| $\mathbb{E}[\nabla k_3]$ | 0.1500 | 0.0500 | −0.0500 | −0.1500 |
+| $\nabla \mathrm{KL}[\pi_{\text{ref}}, \pi_\theta]$ | 0.1500 | 0.0500 | −0.0500 | −0.1500 |
+
+Check one entry by hand. For a softmax, $\nabla_\theta \mathrm{KL}[\pi_{\text{ref}}, \pi_\theta] =
+\pi_\theta - \pi_{\text{ref}}$, whose first entry is $0.25 - 0.1 = 0.15$, the $k_3$ row. And
+$\partial_{\theta_1}\mathrm{KL}[\pi_\theta, \pi_{\text{ref}}] = \pi_1(\log(\pi_1/\pi_{\text{ref},1}) - \mathrm{KL}) = 0.25(\ln 2.5 - 0.1218) = 0.1986$, the $k_2$ row. Both directions push the
+logits the same way here, since the distributions are close; they differ in how hard, and they
+stop at different places.
+
+### Two more details: sequences and off-policy samples
+
+**Token-level penalties give a partial gradient.** Even with the right per-token gradient, summing
+token-level KL losses ignores that token $y_t$ changes the states, and so the KLs, at every later
+position. Tang and Munos show that the correct sequence-level estimate is
+$\big(\sum_t \log \rho_t\big)\big(\sum_t \nabla\log\pi_\theta(y_t\mid y_{\lt t})\big)$ with
+$\rho_t = \pi_\theta/\pi_{\text{ref}}$ at step $t$, where the terms that pair a later log ratio
+with an earlier score are the ones a per-token loss drops. Putting $k_1$ in the reward, as PPO
+does, includes them automatically through the return.
+
+**GRPO samples come from the old policy.** GRPO's responses are drawn from $\pi_{\theta_{\text{old}}}$,
+and the policy takes several steps on them. On the first step $\pi_\theta = \pi_{\theta_{\text{old}}}$
+and the analysis above holds; on later steps the samples no longer come from $q = \pi_\theta$,
+and none of the three estimators is unbiased without an importance weight $\pi_\theta /
+\pi_{\theta_{\text{old}}}$ ([why rollouts and training disagree](/blog/train-rollout-mismatch-rl-kernel/)).
+
+## Which one to use
+
+- **To monitor the KL** (logging, adaptive $\beta$), use $k_3$: unbiased, never negative, and far
+  quieter than $k_1$ while the policy is close to the reference. If the KL grows past roughly half
+  a nat, watch for heavy-tailed spikes from large $r$, and compare with $k_1$ on a large batch.
+- **As a penalty in the reward**, $k_1$ gives the correct gradient in expectation and the
+  sequence-level credit assignment for free; its noise is the price.
+- **As a loss to differentiate**, do not assume that a good value estimator gives a good gradient.
+  If the goal is $\nabla \mathrm{KL}[\pi_\theta, \pi_{\text{ref}}]$, the $k_2$ loss, or the
+  equivalent surrogate $\mathrm{sg}(\log(\pi_\theta/\pi_{\text{ref}})) \cdot \log \pi_\theta$ with
+  a stop-gradient $\mathrm{sg}$, gives it on-policy. A $k_3$ loss regularises towards
+  $\mathrm{KL}[\pi_{\text{ref}}, \pi_\theta]$ instead, which may still work as a regulariser but
+  is not the stated objective.
+
+## Summary
+
+- With samples from $q$ and $r = p/q$, three estimators of $\mathrm{KL}[q, p]$ are
+  $k_1 = -\log r$ (unbiased, noisy, often negative), $k_2 = \tfrac12\log^2 r$ (biased, quiet,
+  non-negative) and $k_3 = (r - 1) - \log r$ (unbiased, quiet, non-negative).
+- $k_3$ is $k_1$ plus the zero-mean control variate $r - 1$, the tangent of $\log r$ at $r = 1$.
+  It cancels $k_1$'s first-order noise, which is why $k_1$'s relative error grows as $2/\mu$ when
+  two Gaussians move together while $k_3$'s stays near $1.4$.
+- $k_3$ contains $r$ itself and has heavy tails when the distributions are far apart; for two
+  unit Gaussians it (and $k_2$) is noisier than $k_1$ beyond a KL of about $0.62$ nats.
+- In RL for LLMs, a good *value* estimate is not a good *gradient*: differentiated as a loss, $k_1$
+  gives zero expected gradient, $k_2$ the gradient of $\mathrm{KL}[\pi_\theta, \pi_{\text{ref}}]$,
+  and GRPO's $k_3$ the gradient of $\mathrm{KL}[\pi_{\text{ref}}, \pi_\theta]$.
+- $k_1$ in the reward (PPO-style) follows the correct, sequence-level gradient; per-token KL losses
+  give only part of it.
+
+## References
+
+- John Schulman, [Approximating KL Divergence](http://joschu.net/blog/kl-approx.html), 2020. The
+  three estimators, the f-divergence and control-variate arguments, and the Gaussian experiment.
+- Yihua Zhang, [Re-understanding KL Approximation from an RL-for-LLM Lens](https://huggingface.co/blog/NormalUhr/kl-divergence-estimator-rl-llm),
+  2025 (also on [the author's site](https://normaluhr.github.io/en/p/kl)). The RL-for-LLM mapping
+  and the critique of the "negative half the time" explanation.
+- Yunhao Tang and Rémi Munos, [On a few pitfalls in KL divergence gradient estimation for
+  RL](https://arxiv.org/abs/2506.09477), 2025. Gradients of the estimators as losses and the
+  sequence-level pitfall.
+- Zhihong Shao et al., [DeepSeekMath](https://arxiv.org/abs/2402.03300), 2024. GRPO, its $k_3$ KL
+  loss (Eq. 4) and the PPO per-token KL reward (Eq. 2).
+
+All numbers in this post were computed with a NumPy script: closed forms for the Gaussian example,
+checked against $10^7$ samples, and exact sums plus finite differences for the 4-token gradients.
