@@ -18,6 +18,8 @@ export interface LayoutPanel {
 	 *  `null` draws the cell dimmed (not selected / not accessed). Without groups, cells are
 	 *  tinted by their numeric value mod 8. */
 	groups?: (string | null)[][];
+	/** Optional fixed hue (OKLCH degrees) per group key, instead of the golden-angle sequence. */
+	groupHues?: Record<string, number>;
 	/** Small grey text under the value. */
 	subs?: string[][];
 	/** Hover readout per cell, e.g. "(1,2) → ((1,0),(1,0)) → 26". */
@@ -89,6 +91,8 @@ export function cellHue(
 	if (panel.groups) {
 		const g = panel.groups[i]?.[j];
 		if (g === null || g === undefined) return null;
+		const fixed = panel.groupHues?.[g];
+		if (fixed !== undefined) return fixed;
 		return hueOf(keys.get(g) ?? 0);
 	}
 	const v = Number(panel.cells[i][j]);

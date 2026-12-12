@@ -1,0 +1,134 @@
+---
+// PPO's clipped objective for one token, against the probability ratio r = π_θ / π_old. Top:
+// the objective min(r·A, clip(r)·A) (with the unclipped r·A dashed), shaded where a clip is
+// active. Bottom: the gradient the token's log-probability receives (r·A or 0), optionally with
+// CISPO's weight sg(clip(r))·A, which never drops to 0. Controls: sign of A, ε_low, ε_high
+// (DAPO's clip-higher), dual-clip bound c, and a ratio marker with a readout.
+// Logic in clipObjective.ts (mirrors verl's compute_policy_loss_vanilla and _cispo).
+// Usage in .mdx:
+//   <ClipExplorer advantage={1} epsHigh={0.28} />
+import "../sampling/sampling.css";
+
+interface Props {
+	advantage?: 1 | -1;
+	epsLow?: number;
+	epsHigh?: number;
+	/** Dual-clip bound (shown for A < 0); null hides it. */
+	dualC?: number | null;
+	cispo?: boolean;
+	ratio?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	advantage = 1,
+	epsLow = 0.2,
+	epsHigh = 0.2,
+	dualC = 3,
+	cispo = false,
+	ratio = 1.35,
+	title,
+	caption,
+} = Astro.props;
+---
+
+<figure class="smp-fig clipx" data-a={advantage} data-c={dualC ?? ""}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-controls">
+		<label>A <select data-k="a"><option value="1" selected={advantage === 1}>+1 (good token)</option><option value="-1" selected={advantage === -1}>−1 (bad token)</option></select></label>
+		<label class="smp-slider">ε_low <input type="range" data-k="lo" min="0.05" max="0.5" step="0.01" value={epsLow} /> <strong data-v="lo"></strong></label>
+		<label class="smp-slider">ε_high <input type="range" data-k="hi" min="0.05" max="0.8" step="0.01" value={epsHigh} /> <strong data-v="hi"></strong></label>
+		<label><input type="checkbox" data-k="dual" checked={dualC !== null} /> dual clip c</label>
+		<label class="smp-slider"><input type="range" data-k="c" min="1.5" max="4.5" step="0.1" value={dualC ?? 3} /> <strong data-v="c"></strong></label>
+		<label><input type="checkbox" data-k="cispo" checked={cispo} /> CISPO weight</label>
+	</div>
+	<svg class="smp-svg clipx-top" viewBox="0 0 640 220" role="img" aria-label="PPO objective against the ratio"></svg>
+	<svg class="smp-svg clipx-bot" viewBox="0 0 640 170" role="img" aria-label="Gradient on log-probability against the ratio"></svg>
+	<div class="smp-controls">
+		<label class="smp-slider">ratio r <input type="range" data-k="r" min="0" max="4.5" step="0.01" value={ratio} /> <strong data-v="r"></strong></label>
+	</div>
+	<p class="smp-narration clipx-read"></p>
+	<div class="smp-legend">
+		<span><i class="k-model"></i>PPO objective / gradient</span>
+		<span><i class="k-qd"></i>unclipped r·A</span>
+		<span><i class="k-ok"></i>CISPO weight</span>
+		<span><i class="box k-shade"></i>clip active: gradient 0</span>
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { axes, curve, el, fmt } from "../sampling/plot";
+	import { type ClipParams, cispoGrad, ppoGrad, ppoObjective, ppoState, stateText } from "./clipObjective";
+
+	function attach(fig: HTMLElement) {
+		const q = <T extends Element>(s: string) => fig.querySelector<T>(s)!;
+		const top = q<SVGSVGElement>(".clipx-top");
+		const bot = q<SVGSVGElement>(".clipx-bot");
+		const read = q<HTMLElement>(".clipx-read");
+		const inp = (k: string) => q<HTMLInputElement>(`[data-k=${k}]`);
+		const R: [number, number] = [0, 4.5];
+
+		function draw() {
+			const A = Number(q<HTMLSelectElement>("[data-k=a]").value);
+			const lo = Number(inp("lo").value);
+			const hi = Number(inp("hi").value);
+			const dual = inp("dual").checked;
+			const c = Number(inp("c").value);
+			const showC = inp("cispo").checked;
+			const r = Number(inp("r").value);
+			for (const k of ["lo", "hi", "c", "r"]) q(`[data-v=${k}]`).textContent = fmt(Number(inp(k).value), 2);
+			inp("c").disabled = !dual;
+			const p: ClipParams = { epsLow: lo, epsHigh: hi, dualC: dual ? c : null };
+
+			top.replaceChildren();
+			const yT: [number, number] = A > 0 ? [-0.5, 4.5] : [-4.5, 0.5];
+			const a1 = axes(top, { x: 52, y: 12, w: 570, h: 170 }, R, yT, { xLabel: "", yLabel: "objective" });
+			// shade regions where a clip is active
+			const step = 0.01;
+			let start: number | null = null;
+			for (let x = R[0]; x <= R[1] + 1e-9; x += step) {
+				const on = ppoState(x, A, p) !== "active";
+				if (on && start === null) start = x;
+				if ((!on || x + step > R[1]) && start !== null) {
+					const end = on ? R[1] : x;
+					for (const ax of [a1]) el("rect", { x: ax.sx(start), y: ax.box.y, width: ax.sx(end) - ax.sx(start), height: ax.box.h, class: "smp-shade" }, top);
+					start = null;
+				}
+			}
+			el("path", { d: curve(a1, (x) => x * A), class: "smp-q-dash" }, top);
+			el("path", { d: curve(a1, (x) => ppoObjective(x, A, p), 900), class: "smp-model" }, top);
+			el("line", { x1: a1.sx(1), x2: a1.sx(1), y1: a1.box.y, y2: a1.box.y + a1.box.h, class: "smp-guide" }, top);
+			el("circle", { cx: a1.sx(r), cy: a1.sy(ppoObjective(r, A, p)), r: 5, class: "smp-current" }, top);
+
+			bot.replaceChildren();
+			const yB: [number, number] = A > 0 ? [-0.3, 2] : [-2, 0.3];
+			const a2 = axes(bot, { x: 52, y: 8, w: 570, h: 125 }, R, yB, { xLabel: "ratio r = π_θ / π_old", yLabel: "∂J / ∂log π" });
+			start = null;
+			for (let x = R[0]; x <= R[1] + 1e-9; x += step) {
+				const on = ppoState(x, A, p) !== "active";
+				if (on && start === null) start = x;
+				if ((!on || x + step > R[1]) && start !== null) {
+					const end = on ? R[1] : x;
+					el("rect", { x: a2.sx(start), y: a2.box.y, width: a2.sx(end) - a2.sx(start), height: a2.box.h, class: "smp-shade" }, bot);
+					start = null;
+				}
+			}
+			el("path", { d: curve(a2, (x) => x * A), class: "smp-q-dash" }, bot);
+			if (showC) el("path", { d: curve(a2, (x) => cispoGrad(x, A, p), 900), class: "smp-ok-line" }, bot);
+			el("path", { d: curve(a2, (x) => ppoGrad(x, A, p), 900), class: "smp-model" }, bot);
+			el("line", { x1: a2.sx(1), x2: a2.sx(1), y1: a2.box.y, y2: a2.box.y + a2.box.h, class: "smp-guide" }, bot);
+			el("circle", { cx: a2.sx(r), cy: a2.sy(ppoGrad(r, A, p)), r: 5, class: "smp-current" }, bot);
+
+			const st = ppoState(r, A, p);
+			read.innerHTML =
+				`r = ${fmt(r, 2)}, A = ${A > 0 ? "+1" : "−1"}: objective ${fmt(ppoObjective(r, A, p), 3)}, ${stateText(st)}` +
+				(st === "active" ? ` = ${fmt(ppoGrad(r, A, p), 3)}.` : ".") +
+				(showC ? ` CISPO still passes sg(clip(r))·A = ${fmt(cispoGrad(r, A, p), 3)}.` : "");
+		}
+		fig.querySelectorAll("input, select").forEach((x) => x.addEventListener("input", draw));
+		draw();
+	}
+	document.querySelectorAll<HTMLElement>(".clipx").forEach(attach);
+</script>

@@ -1,0 +1,354 @@
+---
+// Step-through advantage estimation on a small batch of LLM responses: one row per response
+// (grouped by prompt), one cell per response token, coloured by its advantage (green = pushed
+// up, red = pushed down). Pick an estimator (GRPO, Dr. GRPO, RLOO, OPO, REINFORCE++,
+// REINFORCE++ baseline, ReMax, pass@k, PPO's GAE) and step through its stages: rewards,
+// baseline, std, advantage, broadcast to tokens (or values, δ, λ-return, whitening for GAE).
+// Click a reward to flip it between 0 and 1 and everything is recomputed. Hover a token for
+// its arithmetic. Logic in llmAdvantage.ts, a port of verl's core_algos.py checked against it.
+// Usage in .mdx:
+//   import { advBatch } from "../../utils/rl/llmRlFigures";
+//   <AdvantageSteps batch={advBatch} initial="grpo" estimators={["grpo", "drgrpo", "rloo"]} />
+import "../sampling/sampling.css";
+import { type AdvBatch, type Estimator, estimatorInfo } from "./llmAdvantage";
+
+interface Props {
+	batch: AdvBatch;
+	initial?: Estimator;
+	/** Estimators offered in the picker (default: all that the batch supports). */
+	estimators?: Estimator[];
+	/** Stage shown first (default: the last, i.e. the final advantages). */
+	stage?: number;
+	title?: string;
+	caption?: string;
+}
+
+const all: Estimator[] = [
+	"grpo",
+	"drgrpo",
+	"rloo",
+	"opo",
+	"rpp",
+	"rppb",
+	"remax",
+	"passk",
+	"gae",
+];
+const {
+	batch,
+	initial = "grpo",
+	estimators = all,
+	stage,
+	title,
+	caption,
+} = Astro.props;
+const opts = estimators.map((e) => ({ id: e, ...estimatorInfo[e] }));
+---
+
+<figure
+	class="smp-fig adv-fig"
+	data-batch={JSON.stringify(batch)}
+	data-est={initial}
+	data-stage={stage ?? ""}
+>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="adv-tabs" role="tablist" aria-label="Advantage estimator">
+		{opts.map((o) => (
+			<button type="button" role="tab" data-est={o.id} aria-selected={String(o.id === initial)} title={o.short}>{o.label}</button>
+		))}
+	</div>
+	<p class="adv-short"></p>
+	<div class="adv-wrap"><table class="adv-table"></table></div>
+	<div class="adv-stages">
+		<button type="button" class="smp-btn" data-act="prev" aria-label="Previous stage">◀</button>
+		<ol class="adv-chips"></ol>
+		<button type="button" class="smp-btn" data-act="next" aria-label="Next stage">▶</button>
+	</div>
+	<p class="smp-narration adv-note"></p>
+	<p class="adv-readout">Hover a token for its arithmetic. Click a reward to flip it.</p>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { type AdvBatch, type Estimator, computeAdvantages, estimatorInfo, batchLayout } from "./llmAdvantage";
+
+	const fmt = (v: number) => {
+		const r = Math.abs(v) < 0.0005 ? 0 : v;
+		return Math.abs(r) >= 10 ? r.toFixed(1) : r.toFixed(2);
+	};
+
+	function attach(fig: HTMLElement) {
+		const batch = JSON.parse(fig.dataset.batch ?? "{}") as AdvBatch;
+		let est = (fig.dataset.est ?? "grpo") as Estimator;
+		const table = fig.querySelector<HTMLTableElement>(".adv-table")!;
+		const chips = fig.querySelector<HTMLOListElement>(".adv-chips")!;
+		const note = fig.querySelector<HTMLElement>(".adv-note")!;
+		const short = fig.querySelector<HTMLElement>(".adv-short")!;
+		const readout = fig.querySelector<HTMLElement>(".adv-readout")!;
+		const initialStage = fig.dataset.stage === "" ? -1 : Number(fig.dataset.stage);
+		let at = -1;
+		let result = computeAdvantages(batch, est);
+
+		function scaleOf(): number {
+			let m = 0;
+			for (const s of result.stages) for (const r of s.cells) for (const v of r) if (v !== null) m = Math.max(m, Math.abs(v));
+			for (const s of result.stages) for (const c of s.side) if (c.title === "advantage") for (const v of c.values) if (v !== null) m = Math.max(m, Math.abs(v));
+			return m || 1;
+		}
+
+		function shade(td: HTMLElement, v: number, scale: number) {
+			const a = Math.min(1, Math.abs(v) / scale);
+			td.style.setProperty("--a", (0.08 + 0.72 * a).toFixed(3));
+			td.classList.toggle("pos", v > 1e-9);
+			td.classList.toggle("neg", v < -1e-9);
+		}
+
+		function render() {
+			const lay = batchLayout(batch);
+			const s = result.stages[at];
+			const scale = scaleOf();
+			table.replaceChildren();
+			const thead = table.createTHead().insertRow();
+			const th = (t: string, cls = "") => {
+				const c = document.createElement("th");
+				c.textContent = t;
+				if (cls) c.className = cls;
+				thead.append(c);
+			};
+			th("prompt", "adv-p");
+			th("#");
+			for (let t = 0; t < lay.maxLen; t++) th(`t${t + 1}`, "adv-tok");
+			for (const c of s.side) th(c.title, "adv-side");
+			const body = table.createTBody();
+			lay.rows.forEach((row, i) => {
+				const tr = body.insertRow();
+				if (row.k === 0 && i > 0) tr.classList.add("adv-gap");
+				if (row.k === 0) {
+					const td = tr.insertCell();
+					td.className = "adv-p";
+					td.rowSpan = batch.groups[row.group].lengths.length;
+					td.textContent = row.prompt;
+				}
+				const n = tr.insertCell();
+				n.textContent = String(row.k + 1);
+				n.className = "adv-n";
+				for (let t = 0; t < lay.maxLen; t++) {
+					const td = tr.insertCell();
+					td.className = "adv-cell";
+					if (t >= row.len) {
+						td.classList.add("pad");
+						continue;
+					}
+					const v = s.cells[i][t];
+					td.classList.add("tok");
+					if (v !== null) {
+						shade(td, v, scale);
+						td.innerHTML = `<b>${fmt(v)}</b>`;
+					} else td.innerHTML = "<b>·</b>";
+					const sub = s.subs?.[i]?.[t];
+					if (sub) td.innerHTML += `<small>${sub}</small>`;
+					td.dataset.tip = s.tips[i][t];
+				}
+				for (const c of s.side) {
+					const td = tr.insertCell();
+					td.className = "adv-side";
+					const v = c.values[i];
+					if (v === null || v === undefined) td.textContent = "—";
+					else {
+						td.textContent = fmt(v);
+						if (c.title === "advantage") shade(td, v, scale);
+					}
+					if (c.title === "reward") {
+						td.classList.add("adv-reward");
+						td.title = "Click to flip this reward";
+						td.addEventListener("click", () => {
+							const grp = batch.groups[row.group];
+							grp.rewards[row.k] = grp.rewards[row.k] >= 0.5 ? 0 : 1;
+							const keep = at;
+							result = computeAdvantages(batch, est);
+							at = Math.min(keep, result.stages.length - 1);
+							render();
+						});
+					}
+				}
+			});
+			chips.replaceChildren();
+			result.stages.forEach((st, k) => {
+				const li = document.createElement("li");
+				const b = document.createElement("button");
+				b.type = "button";
+				b.textContent = `${k + 1}. ${st.label}`;
+				b.setAttribute("aria-current", String(k === at));
+				b.addEventListener("click", () => {
+					at = k;
+					render();
+				});
+				li.append(b);
+				chips.append(li);
+			});
+			note.innerHTML = s.note;
+			short.textContent = `${estimatorInfo[est].label}: ${estimatorInfo[est].short}.`;
+		}
+
+		table.addEventListener("mouseover", (e) => {
+			const td = (e.target as HTMLElement).closest<HTMLElement>("td[data-tip]");
+			if (td) readout.textContent = td.dataset.tip ?? "";
+		});
+		fig.querySelectorAll<HTMLButtonElement>(".adv-tabs button").forEach((b) =>
+			b.addEventListener("click", () => {
+				est = b.dataset.est as Estimator;
+				fig.querySelectorAll(".adv-tabs button").forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+				result = computeAdvantages(batch, est);
+				at = result.stages.length - 1;
+				render();
+			}),
+		);
+		fig.querySelector("[data-act=prev]")?.addEventListener("click", () => {
+			at = Math.max(0, at - 1);
+			render();
+		});
+		fig.querySelector("[data-act=next]")?.addEventListener("click", () => {
+			at = Math.min(result.stages.length - 1, at + 1);
+			render();
+		});
+		at = initialStage >= 0 ? Math.min(initialStage, result.stages.length - 1) : result.stages.length - 1;
+		render();
+	}
+
+	document.querySelectorAll<HTMLElement>(".adv-fig").forEach(attach);
+</script>
+
+<style>
+	.adv-fig {
+		--adv-pos: 46, 125, 91;
+		--adv-neg: 192, 57, 43;
+	}
+	@media (prefers-color-scheme: dark) {
+		.adv-fig {
+			--adv-pos: 111, 207, 159;
+			--adv-neg: 240, 128, 112;
+		}
+	}
+	.adv-tabs {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+		margin-bottom: 0.4rem;
+	}
+	.adv-tabs button,
+	.adv-chips button {
+		border: 1px solid var(--faint);
+		border-radius: 999px;
+		padding: 0.2rem 0.6rem;
+		background: transparent;
+		color: var(--muted);
+		font: inherit;
+		font-size: 0.8rem;
+		cursor: pointer;
+	}
+	.adv-tabs button[aria-selected="true"],
+	.adv-chips button[aria-current="true"] {
+		background: var(--accent);
+		border-color: var(--accent);
+		color: var(--surface);
+	}
+	.adv-short {
+		margin: 0.2rem 0 0.5rem;
+		font-size: 0.85rem;
+		color: var(--muted);
+	}
+	.adv-wrap {
+		overflow-x: auto;
+	}
+	.adv-fig :global(.adv-table) {
+		border-collapse: separate;
+		border-spacing: 3px;
+		font-size: 0.8rem;
+		font-variant-numeric: tabular-nums;
+		margin: 0 auto;
+	}
+	.adv-fig :global(.adv-table th) {
+		font-weight: 500;
+		color: var(--muted);
+		font-size: 0.72rem;
+		padding: 0 0.2rem;
+	}
+	.adv-fig :global(.adv-table td) {
+		text-align: center;
+		padding: 0;
+	}
+	.adv-fig :global(.adv-p) {
+		text-align: left !important;
+		max-width: 7.5rem;
+		font-size: 0.75rem;
+		color: var(--muted);
+		padding-right: 0.4rem !important;
+	}
+	.adv-fig :global(.adv-n) {
+		color: var(--muted);
+		width: 1.2rem;
+	}
+	.adv-fig :global(.adv-cell) {
+		width: 3.1rem;
+		height: 2.1rem;
+		border-radius: 4px;
+	}
+	.adv-fig :global(.adv-cell.tok) {
+		border: 1px solid var(--faint);
+		background: var(--surface);
+	}
+	.adv-fig :global(.adv-cell.pad) {
+		border: 1px dashed color-mix(in srgb, var(--faint) 60%, transparent);
+	}
+	.adv-fig :global(.pos) {
+		background: rgba(var(--adv-pos), var(--a)) !important;
+	}
+	.adv-fig :global(.neg) {
+		background: rgba(var(--adv-neg), var(--a)) !important;
+	}
+	.adv-fig :global(.adv-cell b) {
+		display: block;
+		font-weight: 600;
+		line-height: 1.1;
+	}
+	.adv-fig :global(.adv-cell small) {
+		display: block;
+		font-size: 0.62rem;
+		color: var(--muted);
+		line-height: 1.1;
+	}
+	.adv-fig :global(td.adv-side) {
+		min-width: 3.4rem;
+		padding: 0 0.3rem;
+		border-radius: 4px;
+	}
+	.adv-fig :global(td.adv-reward) {
+		cursor: pointer;
+		text-decoration: underline dotted;
+		font-weight: 600;
+	}
+	.adv-fig :global(tr.adv-gap td) {
+		border-top: 6px solid transparent;
+	}
+	.adv-stages {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		margin-top: 0.6rem;
+	}
+	.adv-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+	.adv-readout {
+		margin: 0.3rem 0 0;
+		min-height: 1.3em;
+		font-size: 0.8rem;
+		color: var(--muted);
+		font-family: var(--mono, monospace);
+	}
+</style>

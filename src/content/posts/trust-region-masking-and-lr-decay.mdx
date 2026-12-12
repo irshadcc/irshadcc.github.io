@@ -1,0 +1,986 @@
+---
+title: "Training–Inference Mismatch in LLM RL: Error Bounds, Trust Region Masking and Learning-Rate Decay"
+description: "Two papers on the same problem, worked through with proofs: why an off-policy rollout engine biases policy-gradient training, the O(T²), O(T^{3/2}) and O(T) error bounds behind Trust Region Masking, why token-level clipping and masking cannot satisfy them, and the optimisation view that fixes collapse with a length-triggered learning-rate decay."
+date: 2026-12-12
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import ClipExplorer from "../../utils/rl/ClipExplorer.astro";
+import TrmMask from "../../utils/rl/TrmMask.astro";
+import {
+	COL,
+	along,
+	mismatchData as D,
+	roadmapEdges,
+	roadmapNodes,
+} from "../../utils/rl/mismatchFigures";
+
+## Background
+
+Reinforcement learning (RL) post-training of a language model alternates two jobs. A **rollout
+engine** (vLLM, SGLang) samples answers to prompts; a **training engine** (FSDP, Megatron-LM)
+recomputes the probability of every sampled token and takes a gradient step. Policy-gradient
+algorithms such as PPO and GRPO assume the two engines describe *the same* distribution. They do
+not: different kernels, a flipped mixture-of-experts routing decision or weights that are a few
+steps stale make the rollout policy $\pi_{\text{roll}}$ differ from the training policy
+$\pi_\theta$. Where those differences come from in the code is the subject of
+[Why Rollout and Training Disagree](/blog/train-rollout-mismatch-rl-kernel/); this post asks what
+the difference *does* to optimisation, and what to do about it.
+
+It matters because RL runs on long reasoning traces collapse: accuracy climbs for a few hundred
+steps, then the gap between the two engines' log-probabilities jumps and accuracy falls off a
+cliff. Two recent papers, both with Yingru Li as corresponding author, attack this from two sides:
+
+- **Trust Region Masking** (TRM; Li et al., [arXiv 2512.23075](https://arxiv.org/abs/2512.23075),
+  ICML 2026, and the [talk slides](https://richardli.xyz/trust_region_masking_slides_yingru.pdf))
+  asks *when an update computed from $\pi_{\text{roll}}$ samples provably improves the true
+  objective*. It derives error bounds that grow like $T^{3/2}$ or $T$ in the response length $T$
+  instead of the classical $T^2$, shows that all of them hinge on the *largest* per-token
+  divergence anywhere in a sequence, and concludes that the right unit to filter is the whole
+  sequence, not the token.
+- **Beyond Precision** (Zhang, Li et al., [arXiv 2602.01826](https://arxiv.org/abs/2602.01826))
+  argues that the mismatch is not a fixed numerical error but grows together with gradient noise
+  as training proceeds, and that a learning-rate decay triggered by a surge in response length
+  keeps both in check.
+
+The post follows the mathematics in order. First the setup and why naive importance sampling
+fails; then the surrogate objective and an exact expression for its error; then three ways to
+bound that error, each proved, checked on a 12-token model where everything can be computed
+exactly, and evaluated at LLM scale; then why PPO clipping and token masking cannot enforce the
+bound, and how TRM does; and finally the optimisation view of the second paper, with its gradient
+bias theorem, a one-step progress bound and its learning-rate schedule. The figure below is the
+map; click a box for a summary.
+
+<BoxDiagram nodes={roadmapNodes} edges={roadmapEdges} selected="mismatch" title="The problem and the two lines of attack" />
+
+Background assumed: the policy gradient and PPO's clipped objective
+([RL for LLMs, step by step](/blog/rl-for-llms-verl-and-miles/)), and the $k_1, k_2, k_3$
+estimators of KL divergence ([Estimating KL divergence from samples](/blog/kl-divergence-estimators/)).
+
+## The setup: two policies, one sequence
+
+### Notation
+
+A prompt $x$ is drawn from $P(x)$. A response $y = (y_1, \dots, y_T)$ is generated one token at
+a time. The **context** at step $t$ is everything generated so far, $c_t = (x, y_{<t})$. A
+policy $\pi$ gives the next-token distribution $\pi(y_t \mid c_t)$, and the whole response has
+probability
+
+$$
+P_\pi(y \mid x) = \prod_{t=1}^{T} \pi(y_t \mid c_t).
+$$
+
+A **terminal reward** $R(x, y) \in [0, 1]$ (for example 1 for a correct final answer) scores the
+response. The objective is $J(\pi) = \mathbb{E}_{x}\,\mathbb{E}_{y \sim \pi}[R(x, y)]$.
+
+Two policies appear throughout. $\pi_{\text{roll}}$ generated the data; $\pi_\theta$ is the
+policy whose parameters we differentiate. Their per-token **importance ratio** is
+
+$$
+\rho_t = \frac{\pi_\theta(y_t \mid c_t)}{\pi_{\text{roll}}(y_t \mid c_t)}.
+$$
+
+The **context visitation distribution** $d^\pi_t(c_t) = P(x)\prod_{s=1}^{t-1} \pi(y_s \mid c_s)$
+is the probability that policy $\pi$ reaches context $c_t$. This is the object that makes
+sequences different from single-step problems: if $\pi_\theta$ and $\pi_{\text{roll}}$ differ at
+step 1, then $d^{\pi_\theta}_t \neq d^{\pi_{\text{roll}}}_t$ for every later $t$, because the two
+policies now *visit different prefixes*.
+
+Two per-context divergences measure the gap at one position:
+
+$$
+D^{\text{tok}}_{\text{TV}}(c_t) = \tfrac12 \sum_{v} \bigl|\pi_\theta(v \mid c_t) - \pi_{\text{roll}}(v \mid c_t)\bigr|,
+\qquad
+D^{\text{tok}}_{\text{KL}}(c_t) = \sum_{v} \pi_{\text{roll}}(v \mid c_t)\log\frac{\pi_{\text{roll}}(v \mid c_t)}{\pi_\theta(v \mid c_t)}.
+$$
+
+The KL is in the direction $\text{KL}(\pi_{\text{roll}} \,\|\, \pi_\theta)$, as in TRPO: the
+expectation is over $\pi_{\text{roll}}$, whose samples and logits we have. Their worst cases over
+all positions and contexts, and the KL of whole sequences, are
+
+$$
+D^{\text{tok,max}}_{\text{TV}} = \max_{t, c_t} D^{\text{tok}}_{\text{TV}}(c_t), \qquad
+D^{\text{tok,max}}_{\text{KL}} = \max_{t, c_t} D^{\text{tok}}_{\text{KL}}(c_t), \qquad
+D^{\text{seq}}_{\text{KL}} = \sum_{t=1}^{T} \mathbb{E}_{c_t \sim d^{\pi_{\text{roll}}}_t}\bigl[D^{\text{tok}}_{\text{KL}}(c_t)\bigr].
+$$
+
+The last one equals $\text{KL}(P_{\pi_{\text{roll}}} \,\|\, P_{\pi_\theta})$ for whole responses
+(the chain rule proved below), and it is at most $T \cdot D^{\text{tok,max}}_{\text{KL}}$.
+Finally, **Pinsker's inequality** links the two measures:
+$D_{\text{TV}}(P, Q) \le \sqrt{\text{KL}(P\|Q)/2}$, and since TV is symmetric it holds for either
+direction of the KL.
+
+### Why the two policies differ
+
+The slides group the causes into three, all documented in earlier work:
+
+| Source | Mechanism | Typical effect |
+| --- | --- | --- |
+| Implementation | different attention kernels, KV-cache precision, fused operators, reduction order | small, systematic logit differences on every token |
+| MoE routing | top-$k$ expert choice is discontinuous; a tiny logit drift swaps an expert | rare, huge jumps: the slides' example is $\pi_{\text{roll}} = 0.9$ vs $\pi_\theta = 0.001$, $\rho \approx 0.001$ or $900$ |
+| Staleness | asynchronous actors generate with weights $k$ steps old | drift that grows with $k$ and with the learning rate |
+
+The first is a steady drizzle, the second **impulse noise**: rare tokens with $|\log\rho_t|$ of
+4 or more. Both will matter: the drizzle sets the average divergence, the impulses set the
+maximum.
+
+## What we want: an objective we can compute
+
+We want to maximise $J(\pi_\theta)$ but only hold samples from $\pi_{\text{roll}}$. So we need a
+function $L(\pi_\theta)$ that (1) is computable from $\pi_{\text{roll}}$ samples and (2) improves
+when $J$ does, at least near $\pi_{\text{roll}}$.
+
+### Whole-trajectory importance sampling fails
+
+The textbook answer is importance sampling over the whole response:
+
+$$
+J(\pi_\theta) = \mathbb{E}_{y\sim\pi_{\text{roll}}}\!\left[\frac{P_{\pi_\theta}(y\mid x)}{P_{\pi_{\text{roll}}}(y\mid x)}\,R\right] = \mathbb{E}_{\pi_{\text{roll}}}\!\left[\Bigl(\prod_{t=1}^{T}\rho_t\Bigr) R\right].
+$$
+
+It is unbiased and useless, because the weight $W = \prod_t \rho_t$ has exponentially large
+variance.
+
+**Claim.** If every context has the same per-token chi-square divergence
+$\kappa = \mathbb{E}_{y_t\sim\pi_{\text{roll}}}[\rho_t^2 \mid c_t] - 1$, then
+$\operatorname{Var}_{\pi_{\text{roll}}}(W) = (1+\kappa)^T - 1$.
+
+*Proof.* $\mathbb{E}[\rho_t \mid c_t] = \sum_v \pi_\theta(v\mid c_t) = 1$, so $\mathbb{E}[W] = 1$.
+For the second moment, condition on $c_T$, which fixes $\rho_1, \dots, \rho_{T-1}$:
+$\mathbb{E}[W^2] = \mathbb{E}\bigl[\prod_{t<T}\rho_t^2\;\mathbb{E}[\rho_T^2 \mid c_T]\bigr] = (1+\kappa)\,\mathbb{E}\bigl[\prod_{t<T}\rho_t^2\bigr]$.
+Repeating $T$ times gives $(1+\kappa)^T$. $\square$
+
+With a per-token $\kappa = 0.01$ (ratios typically within about 10% of 1), a 1,000-token response
+has $\operatorname{Var}(W) = 1.01^{1000} - 1 \approx 2.1\times10^4$, and a 4,096-token one
+$\approx 5\times 10^{17}$. One sample in a batch dominates everything.
+
+### The per-token surrogate
+
+The policy gradient has a *sum* structure that avoids the product. By REINFORCE,
+
+$$
+\nabla J = \mathbb{E}_{\pi_\theta}\!\Bigl[A \sum_{t=1}^{T} \nabla \log\pi_\theta(y_t\mid c_t)\Bigr], \qquad A = R - b,
+$$
+
+where the **baseline** $b$ (for example the mean reward of the batch) lowers variance without
+changing the expectation. Importance-weighting each term of the sum separately gives the
+**surrogate objective** of Kakade & Langford (2002) and TRPO:
+
+$$
+L_{\pi_{\text{roll}}}(\pi_\theta) = \mathbb{E}_{\pi_{\text{roll}}}\!\Bigl[A\sum_{t=1}^{T}\rho_t\Bigr].
+$$
+
+A sum of $T$ ratios has variance that grows like $T$, not like $e^{T}$.
+
+**Claim (tangency).** $\nabla_\theta L = \nabla_\theta J$ at $\pi_\theta = \pi_{\text{roll}}$.
+
+*Proof.* $\nabla_\theta \rho_t = \rho_t \nabla_\theta\log\pi_\theta(y_t\mid c_t)$, so
+$\nabla L = \mathbb{E}_{\pi_{\text{roll}}}\bigl[A\sum_t \rho_t\nabla\log\pi_\theta(y_t\mid c_t)\bigr]$.
+At $\pi_\theta = \pi_{\text{roll}}$ every $\rho_t = 1$ and the samples are on-policy, so this is
+$\mathbb{E}_{\pi_\theta}[A\,\nabla\log P_{\pi_\theta}(y\mid x)] = \nabla J$. $\square$
+
+So $L$ and $J - J(\pi_{\text{roll}})$ touch at $\pi_{\text{roll}}$ and have the same slope there.
+After an update they separate. The whole question of this post is: *how far apart can they get?*
+
+#### The practical surrogate differs from the exact one by a constant
+
+The theory below uses a per-step version of the surrogate, with the per-step advantage
+$A_t = Q^{\pi_{\text{roll}}}(c_t, y_t) - V^{\pi_{\text{roll}}}(c_t)$ in place of $R - b$, where
+$Q(c_t, y_t) = \mathbb{E}_{\pi_{\text{roll}}}[R \mid c_t, y_t]$ and
+$V(c_t) = \mathbb{E}_{\pi_{\text{roll}}}[R \mid c_t]$:
+
+$$
+L(\pi_\theta) = \mathbb{E}_{\pi_{\text{roll}}}\Bigl[\sum_{t=1}^{T}\rho_t A_t\Bigr].
+$$
+
+The slides call the switch to $A = R - b$ "a practical simplification maintaining first-order
+validity". It is in fact exact up to a constant, for any baseline that does not depend on the
+response.<Sidenote>This short proof is mine, not from either paper. I checked it on the 12-token model below for a $\pi_\theta$ far from $\pi_{\text{roll}}$ and $b = 0.2$: both sides are $1.4017433116614764$.</Sidenote>
+
+**Claim.** $\mathbb{E}_{\pi_{\text{roll}}}\bigl[(R - b)\sum_t \rho_t\bigr] = L(\pi_\theta) + T\,\mathbb{E}_x[V(x) - b]$.
+
+*Proof.* With a terminal reward, $V(c_{t+1}) = Q(c_t, y_t)$, so the advantages telescope:
+$\sum_{s=1}^{T} A_s = R - V(x)$. Write $R - b = \sum_s A_s + (V(x) - b)$ and look at
+$\mathbb{E}[\rho_t A_s]$ under $\pi_{\text{roll}}$. If $s < t$, $A_s$ is fixed by $c_t$ and
+$\mathbb{E}[\rho_t\mid c_t] = 1$, so $\mathbb{E}[\rho_t A_s] = \mathbb{E}[A_s] = 0$. If $s > t$,
+$\rho_t$ is fixed by $c_s$ and $\mathbb{E}[A_s \mid c_s] = 0$ (the martingale property below), so
+the term is 0 again. Only $s = t$ survives, and $\mathbb{E}[\rho_t(V(x) - b)] = V(x) - b$. $\square$
+
+The constant does not depend on $\theta$, so the practical and exact surrogates have the same
+gradient everywhere, not just at $\pi_{\text{roll}}$.
+
+## The exact error: the performance difference identity
+
+Define the **approximation error**
+
+$$
+\text{Error}(\pi_\theta) = J(\pi_\theta) - J(\pi_{\text{roll}}) - L(\pi_\theta).
+$$
+
+If we can show $|\text{Error}| \le B$ for some computable $B$, then $L(\pi_\theta) > B$
+*guarantees* $J(\pi_\theta) > J(\pi_{\text{roll}})$. Everything starts from an exact formula.
+
+**Performance difference identity** (Kakade & Langford, 2002). Let
+$g_t(c_t) = \mathbb{E}_{y_t\sim\pi_\theta}[A_t(c_t, y_t)]$, the expected $\pi_{\text{roll}}$-advantage
+of the token $\pi_\theta$ would pick. Then
+
+$$
+J(\pi_\theta) - J(\pi_{\text{roll}}) = \sum_{t=1}^{T}\mathbb{E}_{c_t\sim d^{\pi_\theta}_t}[g_t(c_t)],
+\qquad
+L(\pi_\theta) = \sum_{t=1}^{T}\mathbb{E}_{c_t\sim d^{\pi_{\text{roll}}}_t}[g_t(c_t)].
+$$
+
+*Proof.* Take a response generated by $\pi_\theta$ and telescope the value function of
+$\pi_{\text{roll}}$ along it, with $V(c_{T+1}) = R$:
+$R - V(x) = \sum_{t=1}^{T}\bigl[V(c_{t+1}) - V(c_t)\bigr] = \sum_{t=1}^{T}\bigl[Q(c_t, y_t) - V(c_t)\bigr] = \sum_t A_t(c_t, y_t)$.
+Take expectations under $\pi_\theta$: the left side is $J(\pi_\theta) - \mathbb{E}_x V(x)$, and
+$\mathbb{E}_x V(x) = J(\pi_{\text{roll}})$. On the right, $c_t \sim d^{\pi_\theta}_t$ and
+$y_t\sim\pi_\theta(\cdot\mid c_t)$, which is $\mathbb{E}_{d^{\pi_\theta}_t}[g_t]$. For $L$, take
+the expectation in two steps: $\mathbb{E}_{y_t\sim\pi_{\text{roll}}}[\rho_t A_t] = \sum_v \pi_\theta(v\mid c_t) A_t(c_t, v) = g_t(c_t)$. $\square$
+
+Subtracting, the error is the same quantity averaged under two different context distributions:
+
+$$
+\text{Error} = \sum_{t=1}^{T}\Bigl(\mathbb{E}_{d^{\pi_\theta}_t}[g_t] - \mathbb{E}_{d^{\pi_{\text{roll}}}_t}[g_t]\Bigr) = \sum_{t=1}^{T}\sum_{c_t}\bigl(d^{\pi_\theta}_t(c_t) - d^{\pi_{\text{roll}}}_t(c_t)\bigr)\, g_t(c_t).
+$$
+
+This is the key picture: the surrogate evaluates every position *in the prefixes the old policy
+visits*, while the truth is evaluated in the prefixes the new policy visits. The error is zero at
+$\pi_\theta = \pi_{\text{roll}}$ and grows as the visitation distributions drift apart.
+
+### Two factors to bound
+
+For any function $f$ and distributions $P, Q$, $|\mathbb{E}_P f - \mathbb{E}_Q f| \le 2\|f\|_\infty \|P - Q\|_{\text{TV}}$. Applied term by term:
+
+$$
+|\text{Error}| \le 2\sum_{t=1}^{T}\|g_t\|_\infty\cdot\bigl\|d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t\bigr\|_{\text{TV}}.
+$$
+
+So we need (1) how large the expected advantage $g_t$ can be, and (2) how far the context
+distributions drift.
+
+### Factor 1: the expected advantage is small
+
+**Martingale property.** For every context $c$, $\mathbb{E}_{y_t\sim\pi_{\text{roll}}}[A_t(c, y_t)] = 0$.
+
+*Proof.* $\mathbb{E}_{\pi_{\text{roll}}}[Q(c, y_t)] - V(c) = V(c) - V(c) = 0$, by the definition of
+$V$ as the average of $Q$. No assumption about the reward is needed. $\square$
+
+Subtract this zero from $g_t$:
+
+$$
+g_t(c_t) = \sum_{v}\bigl(\pi_\theta(v\mid c_t) - \pi_{\text{roll}}(v\mid c_t)\bigr)\,A_t(c_t, v).
+$$
+
+Since $Q, V \in [0, 1]$, $|A_t| \le 1$, and therefore
+$|g_t(c_t)| \le \sum_v |\pi_\theta - \pi_{\text{roll}}| = 2D^{\text{tok}}_{\text{TV}}(c_t)$. Over
+all contexts, $\|g_t\|_\infty \le 2D^{\text{tok,max}}_{\text{TV}} \le \sqrt{2D^{\text{tok,max}}_{\text{KL}}}$
+(Pinsker). The TRM paper also caps this at 2, which matters only for huge divergences.
+
+The maximum appears here, and it will not go away: $\|g_t\|_\infty$ is a worst case over
+contexts.
+
+## Bounding the context shift
+
+Factor 2 is where the three bounds differ. Each one bounds
+$\|d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t\|_{\text{TV}}$ in a different way.
+
+### The classical route: TV adds up linearly
+
+**Simulation lemma.** $\|d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t\|_{\text{TV}} \le (t-1)\,D^{\text{tok,max}}_{\text{TV}}$.
+
+*Proof by induction.* At $t = 1$ both are $P(x)$. For the step, $d_{t+1}(c_t, y_t) = d_t(c_t)\,\pi(y_t\mid c_t)$. Add and subtract $d^{\pi_\theta}_t\pi_{\text{roll}}$:
+
+$$
+\begin{aligned}
+\|d^{\pi_\theta}_{t+1} - d^{\pi_{\text{roll}}}_{t+1}\|_{\text{TV}}
+&= \tfrac12\sum_{c_t, v}\bigl|d^{\pi_\theta}_t(c_t)\,\pi_\theta(v\mid c_t) - d^{\pi_{\text{roll}}}_t(c_t)\,\pi_{\text{roll}}(v\mid c_t)\bigr| \\
+&\le \sum_{c_t} d^{\pi_\theta}_t(c_t)\, D^{\text{tok}}_{\text{TV}}(c_t) + \tfrac12\sum_{c_t}\bigl|d^{\pi_\theta}_t(c_t) - d^{\pi_{\text{roll}}}_t(c_t)\bigr| \\
+&\le D^{\text{tok,max}}_{\text{TV}} + \|d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t\|_{\text{TV}}. \qquad\square
+\end{aligned}
+$$
+
+Each step adds at most one token's worth of TV. Summing,
+$\sum_t (t-1) = T(T-1)/2$, and with factor 1:
+
+$$
+|\text{Error}| \le 2\cdot 2D^{\text{tok,max}}_{\text{TV}}\cdot\frac{T(T-1)}{2}D^{\text{tok,max}}_{\text{TV}} = 2T(T-1)\bigl(D^{\text{tok,max}}_{\text{TV}}\bigr)^2 \le T(T-1)\,D^{\text{tok,max}}_{\text{KL}}.
+$$
+
+This is TRPO's bound written for sequences: $O(T^2)$. It is fine for control tasks with
+$T \approx 100$. For $T = 4096$ and $D^{\text{tok,max}}_{\text{KL}} = 10^{-4}$ it gives
+$4096 \times 4095 \times 10^{-4} \approx 1677$, for an objective whose values lie in $[0, 1]$.
+
+### The KL chain rule
+
+The way out uses a property TV does not have: KL of a product splits into a sum *exactly*.
+
+**KL chain rule.** $\displaystyle \text{KL}\bigl(d^{\pi_{\text{roll}}}_t \,\|\, d^{\pi_\theta}_t\bigr) = \sum_{s=1}^{t-1}\mathbb{E}_{c_s\sim d^{\pi_{\text{roll}}}_s}\bigl[D^{\text{tok}}_{\text{KL}}(c_s)\bigr]$.
+
+*Proof.* The prompt probability $P(x)$ cancels in the ratio, so
+$\log\frac{d^{\pi_{\text{roll}}}_t(c_t)}{d^{\pi_\theta}_t(c_t)} = \sum_{s<t}\log\frac{\pi_{\text{roll}}(y_s\mid c_s)}{\pi_\theta(y_s\mid c_s)}$.
+Take the expectation over $c_t\sim d^{\pi_{\text{roll}}}_t$ and do it in two steps for each term:
+first $y_s \sim \pi_{\text{roll}}(\cdot\mid c_s)$, which gives $D^{\text{tok}}_{\text{KL}}(c_s)$, then
+$c_s \sim d^{\pi_{\text{roll}}}_s$. $\square$
+
+Two consequences follow at once. Every term is at most $D^{\text{tok,max}}_{\text{KL}}$, so the
+marginal KL is at most $(t-1)D^{\text{tok,max}}_{\text{KL}}$. And every term is non-negative, so
+the marginal KL at any $t$ is at most the full sum $D^{\text{seq}}_{\text{KL}}$ (the data
+processing inequality: a prefix is a function of the full response).
+
+### Pinsker on the marginal: $O(T^{3/2})$
+
+Now apply Pinsker *once*, to the accumulated marginal KL, instead of bounding TV step by step:
+
+$$
+\|d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t\|_{\text{TV}} \le \sqrt{\tfrac12\text{KL}\bigl(d^{\pi_{\text{roll}}}_t\|d^{\pi_\theta}_t\bigr)} \le \sqrt{\frac{(t-1)\,D^{\text{tok,max}}_{\text{KL}}}{2}}.
+$$
+
+The drift now grows like $\sqrt t$ instead of $t$. Where the gain comes from: for small
+differences KL is *quadratic* in the gap (Pinsker is nearly tight, $\text{KL}\approx2\,\text{TV}^2$),
+so adding $t$ per-token KLs and taking one square root at the end gives $\sqrt t$ times a
+per-token TV. Adding TVs directly assumes the worst case at every step, that each step's
+displacement lines up with all the previous ones. The figure below
+measures the actual drift on a small model and puts both bounds next to it.
+
+The **12-token model** used for all checks in this post: a binary vocabulary, one logit per
+context (all 4,095 prefixes), logits of $\pi_\theta$ drawn from $N(0,1)$, the rollout policy adds
+$0.05\cdot N(0,1)$ logit noise as its "mismatch", and $R = 1$ when at least 7 of the 12 tokens
+are 1. With only $2^{12} = 4096$ responses, every expectation can be summed exactly; nothing is
+sampled.<Sidenote>Scaled down from a real LLM in every way: two tokens instead of ~150k, 12 positions instead of thousands, and random logits instead of a trained model. Only the structure (a policy over prefixes, a terminal reward) is kept. The chain rule holds on it to $10^{-16}$.</Sidenote>
+Here $D^{\text{tok,max}}_{\text{TV}} = 0.0458$, $D^{\text{tok,max}}_{\text{KL}} = 0.00446$ and
+$D^{\text{seq}}_{\text{KL}} = 0.00305$.
+
+<LineChart
+	x={() => Array.from({ length: D.T }, (_, i) => i + 1)}
+	series={[
+		{ name: "actual ‖d_t^θ − d_t^roll‖_TV", fn: (t) => D.mismatch.tvt[t - 1] },
+		{ name: "TV chain: (t−1)·D_TV^max", fn: (t) => (t - 1) * D.mismatch.Dtv },
+		{ name: "Pinsker-marginal: √((t−1)·D_KL^max / 2)", fn: (t) => Math.sqrt(((t - 1) * D.mismatch.Dkl) / 2) },
+		{ name: "Pinsker on sequence KL: √(D_KL^seq / 2)", fn: () => Math.sqrt(D.mismatch.Dseq / 2) },
+	]}
+	title="Context-distribution drift on the 12-token model, and three bounds on it"
+	xLabel="position t"
+	yLabel="total variation"
+	height={300}
+/>
+
+At $t = 12$ the actual drift is $0.030$. The TV chain allows $11\times0.0458 = 0.50$, the
+Pinsker-marginal bound $\sqrt{11\times0.00446/2} = 0.157$, and the flat sequence-KL bound
+$\sqrt{0.00305/2} = 0.039$. The linear bound is the only one that keeps rising steeply.
+
+Summing the Pinsker-marginal drift over positions uses $\sqrt k \le \int_k^{k+1}\sqrt u\,du$:
+
+$$
+\sum_{t=1}^{T}\sqrt{t-1} = \sum_{k=0}^{T-1}\sqrt k \le \int_0^T\sqrt u\,du = \tfrac23T^{3/2}.
+$$
+
+Combining with $\|g_t\|_\infty \le \sqrt{2D^{\text{tok,max}}_{\text{KL}}}$:
+
+$$
+|\text{Error}| \le 2\cdot\sqrt{2D^{\text{tok,max}}_{\text{KL}}}\cdot\tfrac23T^{3/2}\sqrt{\frac{D^{\text{tok,max}}_{\text{KL}}}{2}} = \frac43\,T^{3/2}\,D^{\text{tok,max}}_{\text{KL}}.
+$$
+
+This is the **Pinsker-marginal bound**, a factor of $\tfrac34\sqrt T$ better than the classical
+one (48 at $T = 4096$). The paper also caps each drift at 1 and each $\|g_t\|_\infty$ at 2; the
+closed form above is the regime $D^{\text{tok,max}}_{\text{KL}} \le 2/T$ where the caps are
+inactive.<Sidenote>The TRM paper's Eq. 14 writes this closed form with "=", but its proof (Eq. 54) derives it with "≤", which is what the integral bound gives.</Sidenote>
+
+### The mixed bound: $O(T)$
+
+The data processing remark gives a drift bound that does not grow with $t$ at all:
+$\|d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t\|_{\text{TV}} \le \sqrt{D^{\text{seq}}_{\text{KL}}/2}$
+(the flat line in the figure). Summing $T$ copies and combining with factor 1:
+
+$$
+|\text{Error}| \le 2\cdot\sqrt{2D^{\text{tok,max}}_{\text{KL}}}\cdot T\sqrt{\frac{D^{\text{seq}}_{\text{KL}}}{2}} = 2T\sqrt{D^{\text{tok,max}}_{\text{KL}}\cdot D^{\text{seq}}_{\text{KL}}}.
+$$
+
+This **mixed bound** is linear in $T$ and wins when the divergence is *sparse*: a few divergent
+contexts make $D^{\text{seq}}_{\text{KL}}$ much smaller than its ceiling
+$T\cdot D^{\text{tok,max}}_{\text{KL}}$. When the divergence is spread evenly,
+$D^{\text{seq}}_{\text{KL}} = T D^{\text{tok,max}}_{\text{KL}}$ and the mixed bound becomes
+$2T^{3/2}D^{\text{tok,max}}_{\text{KL}}$, slightly worse than Pinsker-marginal. Taking the minimum
+of the two gives the slides' bound; the paper's final version adds TV variants, a coupling
+bound and a data-dependent "adaptive" bound, and takes the minimum of all six
+(Theorem 3.8).<Sidenote>The TV variants replace $\sqrt{D_{\text{KL}}/2}$ by $D_{\text{TV}}$ where that is smaller, e.g. $B^{\text{TV}}_{\text{Mix}} = 4T\,D^{\text{tok,max}}_{\text{TV}}\,D^{\text{seq}}_{\text{TV}}$. The adaptive bound weights position $t$ by the *average* divergence $\bar D_t$ there and by the drift of the *remaining* $T - t$ steps.</Sidenote>
+
+### Why the maximum cannot be avoided
+
+Every bound contains $D^{\text{tok,max}}_{\text{KL}}$. Could a bound use only the average
+$D^{\text{seq}}_{\text{KL}}$, which is easier to estimate?
+
+**Proposition (no pure sequence-KL bound).** No function $f$ satisfies
+$D^{\text{tok,max}}_{\text{KL}} \le f(D^{\text{seq}}_{\text{KL}})$ for all policy pairs.
+
+*Proof.* Let the policies agree everywhere except at one context $c^*$, where
+$D^{\text{tok}}_{\text{KL}}(c^*) = 1$, and let $\pi_{\text{roll}}$ reach $c^*$ with probability
+$\epsilon$. Then $D^{\text{tok,max}}_{\text{KL}} = 1$ while $D^{\text{seq}}_{\text{KL}} = \epsilon$,
+which can be made as small as we like. $\square$
+
+The reason the maximum is unavoidable is factor 1: the bound on $g_t$ must hold at *every*
+context, including a rare one where the policies disagree completely. A response that passes
+through such a context can carry a large error no matter how small the average is. This is the
+fact the whole TRM method is built on.
+
+### The bounds on the 12-token model
+
+For the mismatch alone ($\pi_\theta$ is the policy we trained, $\pi_{\text{roll}}$ its noisy
+copy), the exact quantities are:
+
+| Quantity | Value |
+| --- | ---: |
+| $J(\pi_{\text{roll}})$ | 0.31657 |
+| $J(\pi_\theta)$ | 0.31476 |
+| surrogate $L(\pi_\theta)$ | −0.00174 |
+| actual error $J(\pi_\theta) - J(\pi_{\text{roll}}) - L$ | −0.0000756 |
+| classical bound $T(T-1)D^{\text{tok,max}}_{\text{KL}}$ | 0.588 |
+| Pinsker-marginal $\tfrac43T^{3/2}D^{\text{tok,max}}_{\text{KL}}$ | 0.247 |
+| mixed $2T\sqrt{D^{\text{tok,max}}_{\text{KL}}D^{\text{seq}}_{\text{KL}}}$ | 0.0885 |
+
+Check one entry by hand: $2\times12\times\sqrt{0.004455\times0.003052} = 24\times0.003688 = 0.0885$.
+All three bounds hold; here the divergence is sparse ($D^{\text{seq}}_{\text{KL}} <
+D^{\text{tok,max}}_{\text{KL}}$, because the maximum is over all 4,095 contexts, most of them
+rarely visited), so the mixed bound is the tightest. All three are also more than a thousand
+times larger than the actual error: worst-case bounds are loose, and the useful information is
+in how they *scale*.
+
+### At LLM scale
+
+The slides' example, $T = 4096$ and $D^{\text{tok,max}}_{\text{KL}} = 10^{-4}$, recomputed:
+
+| Bound | Formula | Uniform divergence ($D^{\text{seq}}_{\text{KL}} = 0.41$) | Sparse ($D^{\text{seq}}_{\text{KL}} = 0.01$) |
+| --- | --- | ---: | ---: |
+| Classical (TRPO) | $T(T-1)D^{\text{tok,max}}_{\text{KL}}$ | 1677 | 1677 |
+| Pinsker-marginal | $\tfrac43T^{3/2}D^{\text{tok,max}}_{\text{KL}}$ | 35.0 | 35.0 |
+| Mixed | $2T\sqrt{D^{\text{tok,max}}_{\text{KL}}D^{\text{seq}}_{\text{KL}}}$ | 52.4 | 8.2 |
+
+The improvement is large (48× and 204×), and the paper's final version, adding TV information
+($D^{\text{tok,max}}_{\text{TV}} = 5\times10^{-3}$, $D^{\text{seq}}_{\text{TV}} = 0.05$), reaches
+$4.1$, "a 409× improvement".
+
+One caution the papers do not spell out: since $R\in[0,1]$, $|J(\pi) - J(\pi')| \le 1$ always,
+and a guarantee "$L > B$ implies improvement" is informative only if $B$ is well below 1. None of
+these example values is.<Sidenote>The TRM paper itself calls 1677 "vacuous given maximum reward of 1", and it describes its own bounds as giving "the first non-vacuous" guarantees; by the same yardstick 35.0, 8.2 and 4.1 are still above 1. This remark is mine.</Sidenote>
+For the Pinsker-marginal bound to fall below 1 at $T = 4096$ we need
+$D^{\text{tok,max}}_{\text{KL}} < 3/(4\cdot4096^{3/2}) \approx 2.9\times10^{-6}$. What the new
+bounds deliver is the right *dependence* on $T$, and with it the conclusion that matters for the
+algorithm: *the quantity to control is the maximum token divergence of each sequence*. The chart
+shows the three bounds against $T$ on a log scale.
+
+<LineChart
+	x={() => Array.from({ length: 111 }, (_, i) => 1 + i / 10)}
+	series={[
+		{ name: "classical T(T−1)·D", fn: (k) => Math.log10(2 ** k * (2 ** k - 1) * 1e-4) },
+		{ name: "Pinsker-marginal (4/3)·T^1.5·D", fn: (k) => Math.log10((4 / 3) * 2 ** (1.5 * k) * 1e-4) },
+		{ name: "mixed, sparse (D_seq = 0.01)", fn: (k) => Math.log10(2 * 2 ** k * Math.sqrt(1e-4 * 0.01)) },
+		{ name: "trivial bound |ΔJ| ≤ 1", fn: () => 0 },
+	]}
+	title="log₁₀ of the error bounds against log₂ of the response length, D_KL^max = 10⁻⁴"
+	xLabel="log₂ T (T = 2 … 4096)"
+	yLabel="log₁₀ bound"
+	height={300}
+/>
+
+The classical bound crosses 1 (the orange line) at $T \approx 100$ ($\log_2 T \approx 6.6$),
+Pinsker-marginal at $T \approx 380$ and the sparse mixed bound at $T \approx 500$.
+
+### The lower bound and the trust region
+
+From $J(\pi_\theta) - J(\pi_{\text{roll}}) = L(\pi_\theta) + \text{Error}$ we get a **minorizer**,
+a function that lies below the true improvement and touches it at $\pi_{\text{roll}}$:
+
+$$
+\begin{aligned}
+M(\pi_\theta) &= L(\pi_\theta) - \min\Bigl(\tfrac43T^{3/2}D^{\text{tok,max}}_{\text{KL}},\; 2T\sqrt{D^{\text{tok,max}}_{\text{KL}}D^{\text{seq}}_{\text{KL}}}\Bigr), \\
+M(\pi_\theta) &\le J(\pi_\theta) - J(\pi_{\text{roll}}), \qquad M(\pi_{\text{roll}}) = 0.
+\end{aligned}
+$$
+
+So $M(\pi_{\text{new}}) > 0$ implies $J(\pi_{\text{new}}) > J(\pi_{\text{roll}})$: **monotonic
+improvement**. The figure shows this on the 12-token model. Starting from $\pi_{\text{roll}}$, we
+move the logits a distance $\alpha$ along the direction that increases $L$ fastest, and plot the
+true improvement, the surrogate and three minorizers.
+
+<LineChart
+	x={() => D.fine.filter((r) => r[0] <= 0.05).map((r) => r[0])}
+	series={[
+		{ name: "J(π_θ) − J(π_roll)", fn: (a) => along(D.fine, COL.dJ, a) },
+		{ name: "surrogate L", fn: (a) => along(D.fine, COL.L, a) },
+		{ name: "M with mixed bound", fn: (a) => along(D.fine, COL.L, a) - along(D.fine, COL.mixed, a) },
+		{ name: "M with Pinsker-marginal", fn: (a) => along(D.fine, COL.L, a) - along(D.fine, COL.pm, a) },
+		{ name: "M with classical bound", fn: (a) => along(D.fine, COL.L, a) - along(D.fine, COL.trpo, a) },
+	]}
+	title="True improvement, surrogate and lower bounds along one update direction (12-token model)"
+	xLabel="step size α (logit units)"
+	yLabel="change in J"
+	height={320}
+/>
+
+$L$ (linear in $\alpha$) and the true improvement are indistinguishable at this scale; the
+penalties grow like $\alpha^2$ because KL does. Improvement is guaranteed where a minorizer is
+positive: up to $\alpha \approx 0.008$ with the classical bound, $0.02$ with Pinsker-marginal and
+$0.04$ with the mixed bound. The guaranteed region is five times wider with the new bound, yet
+tiny compared with the region where $J$ actually improves (it is still rising at $\alpha = 8$).
+
+Maximising $M$ is equivalent, by the usual Lagrangian argument, to a **trust region** problem:
+
+$$
+\max_{\pi_\theta}\;L_{\pi_{\text{roll}}}(\pi_\theta)\quad\text{subject to}\quad D^{\text{tok,max}}_{\text{KL}} \le \delta,
+$$
+
+and then $M \ge L - \min\bigl(\tfrac43T^{3/2}\delta,\;2T\sqrt{\delta D^{\text{seq}}_{\text{KL}}}\bigr)$.
+The constraint is on a *maximum over all positions of a sequence*. That is a sequence-level
+quantity, and the next section shows token-level tools cannot enforce it.
+
+## Why token-level methods cannot enforce the trust region
+
+### PPO clipping leaks
+
+PPO approximates a trust region by clipping each token's ratio:
+
+$$
+L^{\text{CLIP}} = \mathbb{E}\Bigl[\sum_{t=1}^{T}\min\bigl(\rho_tA_t,\;\operatorname{clip}(\rho_t, 1-\epsilon, 1+\epsilon)A_t\bigr)\Bigr].
+$$
+
+The $\min$ makes clipping one-sided. The four cases:
+
+| $\rho_t$ | $A_t$ | clipped term | $\min$ picks |
+| --- | --- | --- | --- |
+| $> 1+\epsilon$ | $> 0$ | $(1+\epsilon)A_t$ | clipped: gradient 0 |
+| $< 1-\epsilon$ | $< 0$ | $(1-\epsilon)A_t$ | clipped: gradient 0 |
+| $> 1+\epsilon$ | $< 0$ | $(1+\epsilon)A_t$ | **unclipped** $\rho_tA_t$ |
+| $< 1-\epsilon$ | $> 0$ | $(1-\epsilon)A_t$ | **unclipped** $\rho_tA_t$ (bounded, as $\rho_t < 1$) |
+
+The third row is the leak. A routing flip gives $\rho_t = 100$, a noisy reward gives
+$A_t = -1$: the unclipped term is $-100$, the clipped one $-1.2$ (with $\epsilon = 0.2$), and
+$\min(-100, -1.2) = -100$. The token pushes with a weight of 100 instead of about 1. Set
+$A = -1$ in the figure and drag the ratio past 1.2 to see the gradient keep growing; the
+**dual-clip** option ($c = 3$, used by verl's `clip_ratio_c`) caps it at $c\cdot A$.
+
+<ClipExplorer advantage={-1} ratio={1.9} dualC={3} title="PPO's clipped objective for a token with A = −1" caption="Bottom panel: the weight the token's log-probability gets. Without dual clip it grows linearly with ρ for ρ > 1 + ε." />
+
+Dual clip bounds the weight, but neither form of clipping bounds the *divergence*: the token
+still sits in a sequence whose contexts the two policies see very differently.
+
+### Token masking leaves the maximum unchanged
+
+A more aggressive fix drops the offending tokens:
+$\nabla \approx \sum_t M_t\,\rho_t\nabla\log\pi_\theta(y_t\mid c_t)\,A$ with $M_t = 0$ when
+$|\log\rho_t| > \delta$. This removes the 100× weight. It does not restore the guarantee.
+
+Go back to the exact error,
+$\sum_t\sum_{c_t}(d^{\pi_\theta}_t - d^{\pi_{\text{roll}}}_t)\,g_t$. A large divergence at
+position $k$ changes the visitation distribution $d_t$ for *every* $t > k$: the two policies
+continue from different prefixes with different probabilities. Masking token $k$ deletes one
+term of the gradient; the shift it caused still biases the contributions of tokens
+$k+1, \dots, T$, which we keep. In the bound's language, the sequence still has a large
+$D^{\text{tok,max}}_{\text{KL}}$, so the bound stays vacuous for it. Token masking changes *what
+we optimise*, not *the error bound*.
+
+| Method | Problem | Theory satisfied? |
+| --- | --- | --- |
+| keep divergent tokens (PPO) | gradient leakage through the unclipped side | no |
+| mask divergent tokens | the sequence's $D^{\text{tok,max}}_{\text{KL}}$ is unchanged | no |
+| mask divergent **sequences** | rejected sequences contribute 0; accepted ones satisfy the bound | yes |
+
+## Trust Region Masking
+
+### The rule and the gradient
+
+If *any* token of a response violates the trust region, drop the *whole* response. With a
+binary mask $M(x, y) = \mathbb{1}[(x, y)\text{ in the trust region}]$ the method optimises a
+**masked surrogate**,
+
+$$
+L_{\text{masked}} = \mathbb{E}_{\pi_{\text{roll}}}\Bigl[M\cdot A\sum_{t=1}^{T}\rho_t\Bigr],
+\qquad
+\widehat{\nabla L}_{\text{masked}} = \frac1N\sum_{i=1}^{N} M_i\,A^{(i)}\sum_{t=1}^{T}\rho^{(i)}_t\,\nabla\log\pi_\theta\bigl(y^{(i)}_t\mid c^{(i)}_t\bigr).
+$$
+
+Two details matter.
+
+- **Divide by $N$, the batch size, not by the number of accepted responses.** The $1/N$
+  estimator is unbiased for $\nabla L_{\text{masked}}$. Dividing by $\sum_i M_i$ would estimate
+  $L_{\text{masked}}/\Pr(M = 1)$ instead, silently raising the step size by $1/\Pr(M=1)$, and by a
+  different factor in every batch.
+- **Masked responses are not an error.** A rejected response contributes 0: we simply choose not
+  to learn from it. Accepted responses satisfy $\max_t D^{\text{tok}}_{\text{KL}}(c_t)\le\delta$
+  by construction, so the bound applies to everything that enters the update.
+
+The paper's guarantee (Theorem 4.2) is exactly this, with one precondition stated honestly: the
+bound $|J(\pi_\theta) - J(\pi_{\text{roll}}) - L(\pi_\theta)| \le B^*(\delta)$ holds when
+$D^{\text{tok,max}}_{\text{KL}}\le\delta$ globally, and then $M = 1$ almost surely and
+$L_{\text{masked}} = L$. If the precondition fails, $L$ and $L_{\text{masked}}$ can differ by
+order $\|A\|_\infty T$ even when few responses are rejected. The paper recommends watching the
+acceptance rate and keeping it above 70% as a diagnostic, and gives a weaker bound without the
+precondition that pays the rejection rate $r$ plus $D^{\text{seq}}_{\text{TV}}$ (Proposition G.1).
+
+### Which statistic: maximum or average
+
+A mask needs a per-token divergence score $f(\rho_t)$ and a way to aggregate it.
+
+- **Max**, $\max_t f(\rho_t) \le \delta_{\max}$: bounds exactly what the theory needs, and is
+  **length-invariant**: the maximum does not grow with $T$.
+- **Sum**, $\sum_t f(\rho_t) \le \delta$: grows linearly with $T$, so it rejects long responses
+  more often for the same per-token behaviour. With $f = 0.01$ per token, the sum is 1 at
+  $T = 100$ and 40 at $T = 4000$.
+- **Average**, $\frac1T\sum_t f(\rho_t) \le \delta_{\text{avg}}$: also length-invariant, and
+  tolerant of a single outlier; it estimates $D^{\text{seq}}_{\text{KL}}/T$. It does not bound the
+  maximum, so on its own it gives no guarantee.
+
+The maximum has its own length bias: if each token independently exceeds the threshold with
+probability $p$, a response survives with probability $(1-p)^T$. The paper's final version
+discusses length-neutral variants for this reason.
+
+The score depends on the aggregate. With exact logits stored from the rollout, the per-token KL
+can be computed over the whole vocabulary,
+$D^{\text{tok}}_{\text{KL}}(c_t) = \sum_v\pi_{\text{roll}}(v\mid c_t)\log\frac{\pi_{\text{roll}}(v\mid c_t)}{\pi_\theta(v\mid c_t)}$,
+which is what the guarantee needs. With only the sampled token's two log-probabilities, the
+estimators are:
+
+| Score | Formula | Unbiased for $D^{\text{tok}}_{\text{KL}}$? | $\ge 0$? | $\rho = 0.01$ | $\rho = 100$ | Use |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| $k_1$ | $-\log\rho$ | yes | no | 4.61 | −4.61 | neither: opposite outliers cancel |
+| $\lvert\log\rho\rvert$ or $k_2$ | $\lvert\log\rho\rvert$, $\tfrac12(\log\rho)^2$ | no | yes | 4.61 / 10.6 | 4.61 / 10.6 | max: flags both directions alike |
+| $k_3$ | $\rho - 1 - \log\rho$ | yes | yes | 3.61 | 94.4 | average |
+
+For the max criterion, symmetry matters: $\rho\ll1$ and $\rho\gg1$ both signal a context where
+the policies disagree, and $k_3$ scores $\rho = 0.01$ about 26 times lower than $\rho = 100$. For
+the average, unbiasedness and non-negativity matter: $k_1$'s outliers cancel
+($4.61 - 4.61 = 0$), and $k_3$'s large value at $\rho\gg1$ is balanced by how rarely
+$\pi_{\text{roll}}$ samples such tokens. The slides use $|\log\rho|$ for the max; the paper uses
+$k_2 = \frac12(\log\rho)^2$, the same test with $\delta_{\max}^{k_2} = \frac12(\delta^{|\log|})^2$.
+The paper's experiments use TRM-Max with $\delta = 0.05$ and TRM-Avg with $\delta = 0.001$, and,
+in the combined run, $0.1$ and $0.002$. Sample-based scores are detectors, not proofs; the
+rigorous guarantee needs the exact KL.
+
+### A batch under each rule
+
+The figure applies the four rules to a synthetic batch of six 24-token responses. Most tokens
+have $\log\rho_t \sim N(0, 0.01)$, like the implementation drizzle. Response 2 has one routing
+flip with $\rho = 100$, response 3 one with $\rho = 0.01$, response 4 a steady drift (every
+token $\log\rho\approx0.08$), and response 5 a single mild outlier ($\log\rho = -0.34$).
+Switch tabs and move the thresholds.
+
+<TrmMask batch={D.batch} mode="token" dMax={0.05} dAvg={0.003} title="Token masking vs Trust Region Masking on six responses" caption="Synthetic log-ratios (seed 3). Thresholds: δ_max on k2 = ½(log ρ)² as in the paper's TRM-Max (0.05); δ_avg on mean k3 raised to 0.003 because these responses have 24 tokens, not thousands." />
+
+What to look at, with the default thresholds:
+
+- **Token mask** cuts 3 tokens and keeps all 6 responses. The readout reports that a
+  contributing response still has $\max k_2 = 10.6$: the routing flips are gone from the gradient,
+  their effect on later contexts is not.
+- **TRM-Max** rejects responses 2, 3 and 5 (max $k_2$ = 10.6, 10.6 and 0.058, all above 0.05) and
+  keeps 1, 4 and 6. It accepts the steady drift, whose mean $k_3 = 0.0037$ is the largest of the
+  accepted ones.
+- **TRM-Avg** rejects 2, 3 and 4 and keeps the mild outlier (mean $k_3 = 0.0022$), but it lets a
+  token with $k_2 = 0.058 > \delta_{\max}$ through.
+- **Both** keep only responses 1 and 6: 48 of 144 tokens, still divided by $N = 6$. This is the
+  slides' recommended combination: the max test makes the bound apply, the average test adds
+  robustness to diffuse drift.
+
+Check one number: response 2's flipped token has $\log\rho = \log 100 = 4.605$, so
+$k_2 = \frac12\times4.605^2 = 10.6$ and $k_3 = 100 - 1 - 4.605 = 94.4$; spread over 24 tokens,
+that alone gives a mean $k_3$ of $3.93$.
+
+### The algorithm
+
+**Trust Region Masking.** Input: divergence score $f$, thresholds $\delta_{\max}$ (and optionally
+$\delta_{\text{avg}}$), a batch $\{(x^{(i)}, y^{(i)})\}_{i=1}^N$ with rollout log-probabilities.
+
+1. For each response, compute $\rho_t$ for all $t$ from the training forward pass.
+2. Compute $\hat D_{\max} = \max_t f(\rho_t)$ and optionally $\hat D_{\text{avg}} = \frac1T\sum_tk_3(\rho_t)$.
+3. Set $M_i = \mathbb{1}[\hat D_{\max}\le\delta_{\max}]$, and with the average test also require
+   $\hat D_{\text{avg}}\le\delta_{\text{avg}}$.
+4. Compute $\widehat{\nabla L}_{\text{masked}} = \frac1N\sum_i M_iA^{(i)}\sum_t\rho^{(i)}_t\nabla\log\pi_\theta(y^{(i)}_t\mid c^{(i)}_t)$.
+5. Update $\theta \leftarrow \theta + \alpha\,\widehat{\nabla L}_{\text{masked}}$.
+
+### Experiments and limits
+
+The paper's experiments train Qwen3-8B-Base from the base model ("zero-RL") with GRPO (group
+size 16, batch 32, learning rate $10^{-6}$) on deduplicated DAPO-MATH-17k, rolling out with vLLM
+and training with FSDP to create a real mismatch, and evaluate AIME25 (avg@32, temperature 1.0,
+top-p 0.95). They track the mismatch as a per-token log-perplexity gap,
+$\Delta_{\text{PPL}} = \frac1N\sum_i\bigl|\frac1{T_i}\sum_t\log\pi_\theta(y^{(i)}_t\mid c^{(i)}_t) - \frac1{T_i}\sum_t\log\pi_{\text{roll}}(y^{(i)}_t\mid c^{(i)}_t)\bigr|$.
+Reported results, all as curves without numeric tables:
+
+- token-level PPO clipping makes the instability worse (larger gap, lower score) than token-level
+  importance sampling;
+- TRM-Max ($\delta = 0.05$) and TRM-Avg ($\delta = 0.001$) each keep the gap bounded and training
+  stable;
+- with looser thresholds (0.1 and 0.002) each criterion alone fails, but the two combined
+  succeed.
+
+One model, one benchmark and one baseline is a narrow test, and the bounds remain loose in
+absolute terms. The theoretical contribution, that long-horizon guarantees must be stated per
+sequence, does not depend on either.
+
+## The optimisation view: mismatch grows with the step
+
+The second paper starts from the same symptom and asks a different question: *why does the
+mismatch grow during training*, when the kernels that cause it do not change?
+
+### What the paper observes
+
+On Qwen3-4B-Base and Qwen3-8B-Base, trained with RLOO advantages on a filtered DAPO set (about
+13k prompts) in verl with an FSDP trainer and a vLLM rollout, the paper reports, from its
+figures:
+
+- the mismatch metric and validation accuracy break together, around step 300 for the 4B model;
+- importance-sampling patches delay the collapse, and only token-level truncated IS (TIS)
+  prevents it;
+- the gradient norm rises steadily before the collapse, which the paper reads as noise
+  overwhelming signal;
+- with a 10× smaller learning rate ($10^{-7}$) the run does not simply collapse 10× later: it
+  stays stable much longer, then surges around step 1,500;
+- training on 25% of the data collapses more slowly than on all of it;
+- the **average response length surges** (from about 1,000 to 3,000–4,000 tokens) around step 100,
+  well before the collapse.
+
+The interpretation: mismatch is not a static numerical error but a dynamic one, coupled to the
+optimisation. As the policy changes, it moves into regions (longer responses, sharper
+distributions) where the two engines disagree more, and large noisy steps make that worse.
+
+The paper measures the mismatch per *sequence*, not per token:
+
+$$
+\text{logppl}(\tau, \pi) = -\sum_{t=1}^{T}\log\pi(y_t\mid c_t), \qquad
+\text{logppl\_abs\_diff} = \frac1N\sum_{i=1}^{N}\bigl|\text{logppl}(\tau_i, \pi_\theta) - \text{logppl}(\tau_i, \mu_\theta)\bigr|,
+$$
+
+with $\mu_\theta$ for the rollout policy. Because it sums over tokens, this metric grows with
+response length even if the per-token gap stays fixed; part of its rise during a length surge is
+mechanical. (TRM's $\Delta_{\text{PPL}}$ divides by $T_i$ and does not have this effect.)
+
+### The bias of the uncorrected gradient is $O(T^2)$
+
+Without any correction, training computes
+
+$$
+\nabla J_{\text{actual}} = \mathbb{E}_{x}\,\mathbb{E}_{y\sim\mu_\theta}\bigl[\nabla\log\pi_\theta(y\mid x)\,R(x, y)\bigr]
+\quad\text{instead of}\quad
+\nabla J = \mathbb{E}_{x}\,\mathbb{E}_{y\sim\pi_\theta}\bigl[\nabla\log\pi_\theta(y\mid x)\,R(x, y)\bigr].
+$$
+
+**Theorem B.1** (arXiv 2602.01826). Assume $R\in\{0, 1\}$, a per-token TV gap
+$\sup_c D_{\text{TV}}(\pi_\theta(\cdot\mid c)\,\|\,\mu_\theta(\cdot\mid c))\le\Delta_{\max}$ and a
+bounded score $\sup_{a,c}\|\nabla\log\pi_\theta(a\mid c)\|_2\le B$. Then
+
+$$
+\|\nabla J_{\text{actual}} - \nabla J\|_2 \le 2B\Delta_{\max}T^2.
+$$
+
+The proof below follows the paper's, with one step filled in.<Sidenote>The paper's proof writes the same per-step weight $R(s, a)$ under both policies. With a terminal reward that weight is the expected final reward from $(s, a)$, which depends on which policy finishes the response: $Q^{\pi}$ in one gradient, $Q^{\mu}$ in the other. Bounding the difference adds the term (i) below; the stated constant $2B\Delta_{\max}T^2$ still holds. Only $R\in[0,1]$ is used, not binary rewards. On the 12-token model (with $B = 0.975$, $\Delta_{\max} = 0.0458$) the bound is 12.9 and the actual bias 0.0044, against $\|\nabla J\| = 0.071$.</Sidenote>
+
+*Proof.* For either sampling policy $\nu\in\{\pi_\theta, \mu_\theta\}$, split the sequence score
+into tokens and condition on $(c_t, y_t)$:
+
+$$
+\mathbb{E}_{y\sim\nu}\bigl[R\,\nabla\log\pi_\theta(y\mid x)\bigr] = \sum_{t=1}^{T}\sum_{c_t}d^{\nu}_t(c_t)\sum_a\nu(a\mid c_t)\,Q^{\nu}(c_t, a)\,s(c_t, a),
+$$
+
+where $s(c, a) = \nabla\log\pi_\theta(a\mid c)$ and $Q^\nu(c, a) = \mathbb{E}_\nu[R\mid c, a]$.
+Split the difference of the two weights as
+$d^{\pi}\pi Q^{\pi} - d^{\mu}\mu Q^{\mu} = d^{\pi}\pi\,(Q^{\pi} - Q^{\mu}) + (d^{\pi}\pi - d^{\mu}\mu)\,Q^{\mu}$
+and bound each part, using $\|s\|\le B$.
+
+(i) After the token at step $t$ there are $T - t$ more tokens. By the simulation lemma, the two
+continuation distributions differ by at most $(T-t)\Delta_{\max}$ in TV, and since $R\in[0,1]$,
+$|Q^\pi(c_t, a) - Q^\mu(c_t, a)|\le(T-t)\Delta_{\max}$. Summed over $t$, this part contributes at
+most $B\Delta_{\max}\sum_t(T-t) = B\Delta_{\max}T(T-1)/2$.
+
+(ii) Adding and subtracting $d^\pi_t\mu$,
+$\sum_{c_t, a}|d^\pi_t\pi - d^\mu_t\mu| \le \sum_{c_t}d^\pi_t\sum_a|\pi - \mu| + \sum_{c_t}|d^\pi_t - d^\mu_t| \le 2\Delta_{\max} + 2(t-1)\Delta_{\max} = 2t\Delta_{\max}$,
+using the simulation lemma again ($\ell_1$ distance is twice TV). With $|Q^\mu|\le1$ this part
+contributes at most $B\sum_t2t\Delta_{\max} = B\Delta_{\max}T(T+1)$.
+
+Together, $B\Delta_{\max}\bigl(T(T+1) + T(T-1)/2\bigr) = B\Delta_{\max}\frac{3T^2+T}{2}\le2B\Delta_{\max}T^2$
+for $T\ge1$. $\square$
+
+This is the same $T^2$ as TRPO's bound, for the same reason: an error at step $t$ shifts every
+later context. The KL chain rule trick of the previous part applies here too: replacing
+$(t-1)\Delta_{\max}$ by $\sqrt{(t-1)D^{\text{tok,max}}_{\text{KL}}/2}$ in (i) and (ii) turns the
+$T^2$ into $T^{3/2}$.<Sidenote>This remark combines the two papers and is mine; neither states it. The first term of (ii), $2\Delta_{\max}$ per step, stays linear, so the result is $O(T\Delta_{\max} + T^{3/2}\sqrt{D^{\text{tok,max}}_{\text{KL}}})$.</Sidenote>
+Long responses are where the bias explodes, which is why the length surge matters.
+
+### One step of noisy, biased ascent
+
+Model one update as $\theta_{k+1} = \theta_k + \eta\hat g_k$ with
+
+$$
+\hat g_k = \nabla J + \text{Bias} + \xi,\qquad \mathbb{E}[\xi] = 0,\qquad \mathbb{E}\|\xi\|^2 = \text{Var},
+$$
+
+where Bias is the mismatch bias just bounded and $\xi$ the sampling noise of a finite batch.
+
+**Progress bound** (the paper's Appendix A). If $J$ is $L$-smooth, then
+
+$$
+\mathbb{E}[J(\theta_{k+1})] - J(\theta_k) \ge \underbrace{\eta\bigl(1 - \tfrac{L\eta}2\bigr)\|\nabla J\|^2}_{\text{progress}} + \underbrace{\eta(1 - L\eta)\langle\nabla J, \text{Bias}\rangle}_{\text{bias}} - \underbrace{\tfrac{L\eta^2}{2}\bigl(\text{Var} + \|\text{Bias}\|^2\bigr)}_{\text{noise penalty}}.
+$$
+
+*Proof.* $L$-smoothness gives the quadratic lower bound
+$J(\theta') \ge J(\theta) + \langle\nabla J, \theta' - \theta\rangle - \frac L2\|\theta' - \theta\|^2$.
+Put $\theta' - \theta = \eta\hat g$ and take the expectation over $\xi$:
+$\mathbb{E}\langle\nabla J, \hat g\rangle = \|\nabla J\|^2 + \langle\nabla J, \text{Bias}\rangle$ and
+$\mathbb{E}\|\hat g\|^2 = \|\nabla J + \text{Bias}\|^2 + \text{Var}$. Expanding
+$\|\nabla J + \text{Bias}\|^2$ and collecting terms gives the bound. $\square$
+
+The first two terms are linear in $\eta$, the penalty is quadratic. With no bias, the bound
+$f(\eta) = \eta\|\nabla J\|^2 - \frac{L\eta^2}{2}(\|\nabla J\|^2 + \text{Var})$ is a parabola. Two
+consequences follow, which the paper states qualitatively and which are easy to make exact:
+
+- the **best step** is $\eta^* = \dfrac{\|\nabla J\|^2}{L(\|\nabla J\|^2 + \text{Var})}$, so it
+  shrinks as the noise grows relative to the signal;
+- progress is guaranteed only for $\eta < \dfrac{2\|\nabla J\|^2}{L(\|\nabla J\|^2 + \text{Var})}$;
+  a learning rate that was safe early becomes unsafe once Var grows.
+
+With bias the same algebra gives
+$\eta^* = \langle\nabla J, \nabla J + \text{Bias}\rangle/\bigl(L(\|\nabla J + \text{Bias}\|^2 + \text{Var})\bigr)$,
+and no step helps at all once the bias points against the gradient enough to make the numerator
+negative.
+
+<LineChart
+	x={() => Array.from({ length: 61 }, (_, i) => i / 50)}
+	series={[
+		{ name: "Var = 0", fn: (h) => h - (h * h) / 2 },
+		{ name: "Var = ‖∇J‖²", fn: (h) => h - h * h },
+		{ name: "Var = 4‖∇J‖²", fn: (h) => h - (5 * h * h) / 2 },
+	]}
+	title="Guaranteed one-step progress against the learning rate (L = 1, ‖∇J‖² = 1, no bias)"
+	xLabel="learning rate η"
+	yLabel="lower bound on E[ΔJ]"
+	height={280}
+/>
+
+With no noise the best step is $\eta^* = 1$; with $\text{Var} = \|\nabla J\|^2$ it is $0.5$; with
+$\text{Var} = 4\|\nabla J\|^2$ it is $0.2$, and $\eta = 1$ then has a guaranteed *loss* of
+$1.5$. The bound proves nothing about final performance, and the sign of the bias term is
+unknown, but it explains why a fixed learning rate can go from helpful to harmful during one run.
+
+### The length-triggered learning-rate schedule
+
+The paper's fix is a step decay that starts when the response length surges, because the surge
+comes earlier than the collapse and is cheap to watch. As printed (Algorithm 1):
+
+**Input:** initial rate $\eta_0$, final rate $\eta_\infty$, decay period $T_{\text{decay}}$,
+total steps. Start with $\eta = \eta_0$; at every step $t$ with $t \bmod T_{\text{decay}} = 0$,
+set $\eta \leftarrow \max(\eta/2, \eta_\infty)$; then update the parameters.
+
+In words, from the text: keep $\eta_0$ until a length surge (the average length roughly tripling
+within a few steps), then halve every decay period down to a floor of $0.1\eta_0$. The decay
+period is set to about 1.8 times the step at which the surge began. For the 4B model the surge
+is near step 110 and the decay period 204; for the 8B model the surge is at step 90 and the best
+period 160.<Sidenote>The printed algorithm fires at multiples of $T_{\text{decay}}$ and has no surge test, while the text describes a surge trigger; the paper does not reconcile the two. The 1.8× rule is approximate: $204/110 = 1.85$, $160/90 = 1.78$. The text's "train batch size is 6464" is a typo for the table's 64.</Sidenote>
+The chart draws the schedule for the 4B run: $\eta_0 = 10^{-6}$, period 204, floor $10^{-7}$.
+
+<LineChart
+	x={() => Array.from({ length: 1001 }, (_, i) => i)}
+	series={[
+		{ name: "learning rate (×10⁻⁶)", fn: (t) => Math.max(0.5 ** Math.floor(t / 204), 0.1) },
+	]}
+	title="Length-triggered step decay for Qwen3-4B-Base (decay period 204, floor 10% of η₀)"
+	xLabel="training step"
+	yLabel="η / 10⁻⁶"
+	height={240}
+/>
+
+The rate halves at steps 204, 408 and 612 ($5\times10^{-7}$, $2.5\times10^{-7}$,
+$1.25\times10^{-7}$) and reaches the floor at step 816, where $6.25\times10^{-8}$ is raised to
+$10^{-7}$.
+
+### Experiments
+
+The settings, from the paper's Table 1:
+
+| Setting | Value |
+| --- | --- |
+| models | Qwen3-4B-Base, Qwen3-8B-Base |
+| data | filtered DAPO set, about 13k prompts |
+| framework | verl, FSDP trainer, vLLM rollout, 2 nodes × 8 H100 |
+| advantage | RLOO, $n = 16$ rollouts per prompt, $\gamma = 1$, no KL penalty |
+| batch | 64 prompts, PPO mini-batch 64 (fully on-policy), 1 PPO epoch |
+| optimiser | initial LR $10^{-6}$, weight decay 0.01, gradient clip 1, min LR ratio 0.1 |
+| clip range | 0.2 low, 0.28 high |
+| TIS / MIS threshold $C$ | 2 / 2 |
+| max response length | 8192, rollout temperature 1, mixed precision |
+
+The truncated and masked importance-sampling baselines are
+$\min(\rho, C)\,\nabla\log\pi_\theta\,R$ and $\rho\,\mathbb{1}[\rho\le C]\,\nabla\log\pi_\theta\,R$.
+Reported findings, all from figures:
+
+- with decay starting at step 204 (4B) or 160 (8B), the gradient norm stays stable, the mismatch
+  stays small and peak validation accuracy is higher than with a constant rate;
+- for 4B, periods 125 and 204 both stabilise (204 slightly better), while 250 only delays the
+  collapse; for 8B, 160 is best and 204 lowers AIME24 accuracy;
+- token-level masked IS alone does not stop the collapse, but the schedule does, with or without
+  it; token-level TIS prevents collapse, and adding the schedule raises accuracy further;
+- training in fp16 collapses like bf16, and the same schedule stabilises it.
+
+The evidence is single runs without error bars, on one dataset, and the schedule is not compared
+with standard cosine or linear decay. The decay-period rule is fitted from two models.
+
+## How the two fit together
+
+Both papers start from the same bound shape: error that grows with the response length times a
+per-token divergence, quadratically in the classical analysis. They pull different levers.
+
+- **TRM controls the divergence.** It refuses to learn from any response whose worst token
+  disagrees by more than $\delta$, so the bound, now $O(T^{3/2})$ or $O(T)$, applies to everything
+  in the update. It does not change how far the update moves.
+- **Length-triggered decay controls the step.** A smaller $\eta$ shrinks the noise penalty
+  quadratically, and, by the paper's observation, keeps the policy from drifting into regions
+  where the engines disagree more. It does not filter anything.
+
+The two are compatible: TRM's step is still scaled by a learning rate, and the second paper
+already shows its schedule helping on top of token-level TIS. They also disagree in one
+interesting place. The second paper finds token-level TIS the one patch that prevents collapse,
+while TRM's theory says no token-level method can satisfy the bound. Both can be true: the bound
+is a sufficient condition for guaranteed improvement, and a method can be stable in practice
+without meeting it.
+
+## Summary
+
+- The rollout policy always differs from the training policy (kernels, MoE routing, staleness),
+  so policy-gradient training of LLMs is off-policy. Whole-trajectory importance sampling has
+  variance $(1+\kappa)^T - 1$; the per-token surrogate avoids it and matches the true objective to
+  first order.
+- The surrogate's error is the same per-step advantage averaged under two context distributions.
+  Bounding the context drift by adding TV per step gives TRPO's $O(T^2)$; applying Pinsker once
+  to the exactly-additive KL gives $\frac43T^{3/2}D^{\text{tok,max}}_{\text{KL}}$, and using the
+  sequence KL gives $2T\sqrt{D^{\text{tok,max}}_{\text{KL}}D^{\text{seq}}_{\text{KL}}}$.
+- Every such bound needs the *maximum* token divergence of the sequence, and no average can
+  replace it. PPO clipping leaks on the $\rho\gg1$, $A<0$ side, and token masking leaves that
+  maximum unchanged, so neither enforces the trust region.
+- Trust Region Masking drops whole responses whose largest per-token divergence exceeds $\delta$
+  (optionally also the average $k_3$), and divides by the full batch size. The bounds then apply
+  to every response in the update, although at LLM scale they are still above the trivial bound
+  of 1.
+- The optimisation view adds that the uncorrected gradient's bias is at most $2B\Delta_{\max}T^2$,
+  and that the safe learning rate shrinks with the gradient's noise-to-signal ratio. Halving the
+  learning rate on a schedule triggered by a response-length surge kept training stable in the
+  paper's runs.
+
+## References
+
+- Y. Li, J. Liu, J. Xu, Y. Tong, Z. Li, Q. Liu, B. Wang. *Trust Region Masking for Long-Horizon
+  LLM Reinforcement Learning*. ICML 2026. [arXiv 2512.23075](https://arxiv.org/abs/2512.23075)
+  (v5 read for this post); [talk slides](https://richardli.xyz/trust_region_masking_slides_yingru.pdf)
+  (Y. Li, December 20, 2025).
+- Y. Zhang, Y. Li, J. Liu, J. Xu, Z. Li, Q. Liu, H. Li. *Beyond Precision: Training-Inference
+  Mismatch is an Optimization Problem and Simple LR Scheduling Fixes It*. 2026.
+  [arXiv 2602.01826](https://arxiv.org/abs/2602.01826) (v1).
+- S. Kakade, J. Langford. *Approximately Optimal Approximate Reinforcement Learning*. ICML 2002.
+- J. Schulman, S. Levine, P. Moritz, M. Jordan, P. Abbeel. *Trust Region Policy Optimization*.
+  ICML 2015.
+- J. Schulman, F. Wolski, P. Dhariwal, A. Radford, O. Klimov. *Proximal Policy Optimization
+  Algorithms*. [arXiv 1707.06347](https://arxiv.org/abs/1707.06347), 2017.
+- R. J. Williams. *Simple Statistical Gradient-Following Algorithms for Connectionist
+  Reinforcement Learning*. Machine Learning 8, 1992.
+- T. M. Cover, J. A. Thomas. *Elements of Information Theory*. Wiley, 2006 (chain rule for KL,
+  Pinsker's inequality).
+- L. Espeholt et al. *IMPALA: Scalable Distributed Deep-RL with Importance Weighted Actor-Learner
+  Architectures*. ICML 2018 (truncated importance weights).

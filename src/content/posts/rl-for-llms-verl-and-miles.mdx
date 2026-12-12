@@ -1,0 +1,1674 @@
+---
+title: "Reinforcement Learning for LLMs, Step by Step: From Policy Gradients to verl and miles"
+description: "A ground-up walk through the reinforcement-learning algorithms used to post-train language models (REINFORCE, PPO with GAE, GRPO, Dr. GRPO, RLOO, REINFORCE++, ReMax, DAPO, GSPO, CISPO, off-policy corrections, DPO and its relatives), each with a worked example computed by verl's own code, followed by a tour of how verl and miles implement the training loop."
+date: 2026-12-12
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import LayoutPanels from "../../utils/cute/LayoutPanels.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+import RlhfTrainingLoop from "../../utils/rl/RlhfTrainingLoop.astro";
+import PreferenceAlgorithms from "../../utils/rl/PreferenceAlgorithms.astro";
+import AdvantageSteps from "../../utils/rl/AdvantageSteps.astro";
+import GridWorld from "../../utils/rl/GridWorld.astro";
+import TdLearning from "../../utils/rl/TdLearning.astro";
+import ClipExplorer from "../../utils/rl/ClipExplorer.astro";
+import {
+	advBatch,
+	aggPanels,
+	otbPanels,
+	toySteps,
+	toySeries,
+	toyByGenerated,
+	verlNodes,
+	verlEdges,
+	verlStepParticipants,
+	verlStepMessages,
+	milesNodes,
+	milesEdges,
+	milesStepParticipants,
+	milesStepMessages,
+} from "../../utils/rl/llmRlFigures";
+
+## Background
+
+A pretrained language model is trained to predict the next token of text it is shown. That makes
+it fluent, but it does not make it solve a math problem correctly, follow an instruction, or avoid
+a harmful answer. Those goals are easy to judge on a *finished* answer ("is the final number
+right?", "which of these two replies is better?") and hard to demonstrate token by token.
+
+**Reinforcement learning** (RL) is the framework for learning from that kind of judgement. The
+model writes an answer, a reward function scores it, and the model is nudged to make high-scoring
+answers more likely. Almost every recent reasoning model (DeepSeek-R1, Qwen3, Kimi K2 and their
+successors) gets a large part of its ability this way, and the choice of algorithm decides how
+stable, how sample-efficient and how expensive that training is.
+
+This post builds the whole stack in order:
+
+1. **Foundations**: an LLM as a policy, rewards, the policy gradient, baselines, value functions
+   ($V$, $Q$, the advantage) and Q-learning.
+2. **RLHF**: learning a reward from human preferences and the KL-regularised objective.
+3. **PPO**: importance ratios, clipping, the critic and generalised advantage estimation.
+4. **Critic-free methods**: ReMax, RLOO, GRPO, Dr. GRPO, REINFORCE++, OPO and pass@k.
+5. **Fixes from large-scale reasoning RL**: loss aggregation and length bias, DAPO, GSPO, CISPO
+   and corrections for the gap between the inference engine and the trainer.
+6. **The Optimal Token Baseline**: a paper that derives the variance-optimal baseline per token,
+   and the papers it builds on.
+7. **A toy run** that trains a tiny policy with six of these algorithms.
+8. **Offline preference optimisation**: DPO, IPO, KTO, SimPO and ORPO.
+9. **The code**: how [verl](https://github.com/volcengine/verl) and
+   [miles](https://github.com/radixark/miles) run the loop, from the controller down to the loss.
+
+Every worked example uses one small batch, and every number in it was computed by calling verl's
+own functions.<Sidenote>verl at commit
+[bb7ae42](https://github.com/volcengine/verl/tree/bb7ae42ac4a935d43973ac60b1470db97e08dc49) and
+miles at commit
+[aa39f1d](https://github.com/radixark/miles/tree/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59), both of
+11 December 2026. The advantage estimators, policy losses, value loss, KL estimators and loss
+aggregation were run with torch 2.9.1 on CPU. Nothing that needs a GPU (rollout engines, Megatron,
+weight transfer) was run; those parts are described from the source.</Sidenote> The
+classical theory (Bellman equations, value iteration, TD learning) is covered in [Mathematical
+Foundations of Reinforcement Learning](/blog/mathematical-foundations-of-reinforcement-learning/),
+and a shorter overview of the same algorithms is in [From Reinforcement Learning to RLHF, PPO, DPO,
+GRPO and DRPO](/blog/reinforcement-learning-and-llm-alignment/). This post goes deeper into each
+algorithm and into the code. For the history, the papers behind every idea here (from Bellman and
+Q-learning through DQN, TRPO, AlphaGo Zero and InstructGPT to DeepSeek-R1) are explained one by
+one in [Landmark Papers in Reinforcement Learning](/blog/landmark-papers-in-reinforcement-learning/).
+
+## Foundations
+
+### An LLM is a policy
+
+In RL an **agent** looks at a **state** $s_t$, takes an **action** $a_t$, and the **environment**
+answers with a **reward** $r_t$ and the next state. The agent's behaviour is a **policy**
+$\pi_\theta(a \mid s)$: a probability distribution over actions, with parameters $\theta$.
+
+A language model fits this picture exactly. The state is the prompt $x$ plus the tokens written so
+far, $s_t = (x, y_1, \dots, y_{t-1})$. The action is the next token $y_t$. The policy is the
+model's softmax over the vocabulary. The transition is trivial: append the token. The whole answer
+$y = (y_1, \dots, y_T)$ is one **episode** (or **trajectory**), and it ends at the end-of-sequence
+token or at the length limit.
+
+Here is one episode of a model answering "3 + 4 × 2 = ?" (the probabilities are illustrative):
+
+| step $t$ | state $s_t$ (what the model sees) | action $y_t$ | $\pi_\theta(y_t \mid s_t)$ | reward $r_t$ |
+| ---: | --- | --- | ---: | ---: |
+| 1 | prompt | `4` | 0.30 | 0 |
+| 2 | prompt `4` | ` ×` | 0.55 | 0 |
+| 3 | prompt `4 ×` | ` 2` | 0.90 | 0 |
+| 4 | prompt `4 × 2` | ` = 8, + 3 = 11` | 0.70 | 0 |
+| 5 | prompt … `11` | `<eos>` | 0.95 | 1 |
+
+(Step 4 stands for several tokens to keep the table short.) Two facts about this setting shape every
+algorithm in this post:
+
+- **The probability of an answer is a product.** $\pi_\theta(y \mid x) = \prod_t
+  \pi_\theta(y_t \mid s_t)$, so its log is a sum: $\log \pi_\theta(y \mid x) = \sum_t \log
+  \pi_\theta(y_t \mid s_t)$. Training works with these per-token log-probabilities.
+- **The reward usually arrives only at the end.** A math checker or a reward model scores the
+  finished answer. Which of the 500 tokens deserved the credit is not said; this is the **credit
+  assignment** problem.
+
+### Rewards
+
+The **reward function** $R(x, y)$ is where the goal enters. Four kinds are common:
+
+- **Verifiable (rule-based) rewards.** A program checks the answer: the final number matches the
+  reference, the code passes unit tests, the proof checks. Training on these is called **RL with
+  verifiable rewards** (RLVR). The reward is cheap and hard to fool, but only exists for tasks with
+  a checker.
+- **Learned reward models.** A network trained on human (or AI) comparisons outputs a score for any
+  answer. This is how chat models are tuned for helpfulness ([next section](#rlhf-learning-a-reward-from-preferences)).
+- **Process rewards.** A model scores each reasoning step instead of only the outcome, which gives
+  denser credit at the price of a harder-to-train reward model.
+- **Shaping terms.** Penalties added to the main reward: a length penalty, a format bonus, or the
+  KL penalty that keeps the model near a reference.
+
+### The objective and the policy gradient
+
+Training maximises the expected reward over prompts from a dataset $\mathcal{D}$ and answers sampled
+from the model:
+
+$$
+J(\theta) = \mathbb{E}_{x \sim \mathcal{D}}\; \mathbb{E}_{y \sim \pi_\theta(\cdot \mid x)} \big[ R(x, y) \big].
+$$
+
+We cannot differentiate through sampling, but we can rewrite the gradient. For one prompt,
+
+$$
+\nabla_\theta J = \nabla_\theta \sum_y \pi_\theta(y \mid x) R(x, y)
+= \sum_y \pi_\theta(y \mid x)\, \nabla_\theta \log \pi_\theta(y \mid x)\, R(x, y)
+= \mathbb{E}_{y \sim \pi_\theta} \big[ R(x, y)\, \nabla_\theta \log \pi_\theta(y \mid x) \big].
+$$
+
+The middle step is the **log-derivative trick**, $\nabla \pi = \pi \nabla \log \pi$. The result is
+the **policy gradient**: an expectation we can estimate by sampling answers, scoring them and
+averaging $R \cdot \nabla \log \pi$. Because $\log \pi_\theta(y \mid x)$ is a sum over tokens, each
+token's log-probability is pushed up in proportion to the answer's reward.
+
+In code the gradient comes from a **surrogate loss** whose gradient equals the estimate:
+
+$$
+L(\theta) = -\frac{1}{N} \sum_{i=1}^{N} R(x_i, y_i) \sum_t \log \pi_\theta(y_{i,t} \mid s_{i,t}).
+$$
+
+This is **REINFORCE** (Williams, 1992). The minus sign is there because optimisers minimise.
+
+#### A worked policy-gradient step
+
+Take a toy model with a three-token vocabulary A, B, C and logits $z = (0, 0, 0)$, so each token
+has probability $1/3$. It samples B and B earns reward 1. For a softmax,
+$\nabla_z \log \pi(B) = e_B - \pi = (-\tfrac13, \tfrac23, -\tfrac13)$: raise B's logit, lower the
+others. With learning rate 0.5 the new logits are $(-\tfrac16, \tfrac13, -\tfrac16)$ and
+
+$$
+\pi(B) = \frac{e^{1/3}}{e^{1/3} + 2e^{-1/6}} = \frac{1.3956}{1.3956 + 1.6930} = 0.452.
+$$
+
+One rewarded sample moved B from 0.333 to 0.452. Had B earned reward 0, nothing would have changed.
+
+### Baselines and advantages
+
+REINFORCE has a weakness that every later algorithm tries to fix: its estimate is noisy. If every
+answer gets a positive reward (say rewards between 5 and 6), every sampled answer is pushed up, and
+only the *differences* between the pushes carry information. Many samples are needed before those
+differences show.
+
+The fix is a **baseline** $b(x)$ subtracted from the reward. Any baseline that does not depend on
+the sampled answer leaves the expected gradient unchanged, because
+
+$$
+\mathbb{E}_{y \sim \pi_\theta}\big[ b(x) \nabla_\theta \log \pi_\theta(y \mid x) \big]
+= b(x)\, \nabla_\theta \sum_y \pi_\theta(y \mid x) = b(x)\, \nabla_\theta 1 = 0,
+$$
+
+but a good baseline can reduce the variance a lot. The quantity that multiplies
+$\nabla \log \pi$ is then the **advantage**
+
+$$
+A = R(x, y) - b(x),
+$$
+
+which says how much better this answer was than expected. Positive advantage: make the answer more
+likely. Negative: make it less likely. Zero: leave it alone.
+
+The ideal baseline is the **state value** $V^\pi(s)$, and the ideal advantage of a token is
+$A(s_t, a_t) = Q^\pi(s_t, a_t) - V^\pi(s_t)$; both are defined in the [next
+subsection](#value-functions-v-q-and-the-advantage). The algorithms below differ mainly in *how they
+estimate this advantage*:
+
+| family | how the baseline is estimated | examples |
+| --- | --- | --- |
+| learned critic | a second network predicts $V(s_t)$ for every token | PPO with GAE |
+| group of samples | several answers to the same prompt, compared with each other | GRPO, RLOO, Dr. GRPO, DAPO |
+| greedy answer | the reward of one extra greedy answer | ReMax |
+| batch statistics | whiten rewards over the whole batch | REINFORCE++ |
+
+### Value functions: V, Q and the advantage
+
+A **return** $G_t = r_t + \gamma r_{t+1} + \gamma^2 r_{t+2} + \cdots$ is the (discounted) reward
+collected from step $t$ to the end of the episode; the **discount** $\gamma \in [0, 1]$ makes later
+rewards count less. Because the policy samples, the return is random. Value functions are its
+expectations:
+
+- The **state-value function** $V^\pi(s) = \mathbb{E}_\pi[G_t \mid s_t = s]$: how much reward to
+  expect from state $s$ if we follow $\pi$ from here. For an LLM: the chance that this
+  half-written answer ends up correct, if the model keeps writing.
+- The **action-value function** $Q^\pi(s, a) = \mathbb{E}_\pi[G_t \mid s_t = s, a_t = a]$: the same,
+  but the first action is fixed to $a$ and $\pi$ takes over afterwards. For an LLM: the chance of
+  success if the next token is $a$.
+- The **advantage** $A^\pi(s, a) = Q^\pi(s, a) - V^\pi(s)$: how much better $a$ is than the
+  policy's average action in $s$. Since $V^\pi(s) = \sum_a \pi(a \mid s)\, Q^\pi(s, a)$, the
+  advantage averages to zero under the policy.
+
+The two functions are tied by the **Bellman expectation equations**, which say "value now = reward
+now + value of where you land":
+
+$$
+V^\pi(s) = \sum_a \pi(a \mid s)\, Q^\pi(s, a),
+\qquad
+Q^\pi(s, a) = r(s, a) + \gamma\, \mathbb{E}_{s' \sim P(\cdot \mid s, a)} \big[ V^\pi(s') \big].
+$$
+
+Text generation makes the second equation especially simple. The next state is the old one with
+the token appended, so there is no randomness in $s'$; and the reward is 0 until the last token.
+With $\gamma = 1$ this gives $Q^\pi(s_t, y_t) = V^\pi(s_{t+1})$: *the value of choosing a token is
+the value of the prefix it creates.* That is why PPO only needs a critic for $V$: the TD error
+$\delta_t = V(s_{t+1}) - V(s_t)$ used by GAE is exactly an estimate of $Q - V$.
+
+#### A worked example on a token tree
+
+The model has just read "17 × 24 = ?" (state $s_0$) and samples one of three first tokens:
+
+| first token $a$ | $\pi(a \mid s_0)$ | what follows | $Q^\pi(s_0, a) = V^\pi(s_1)$ | $A^\pi(s_0, a)$ |
+| --- | ---: | --- | ---: | ---: |
+| `408` | 0.5 | `<eos>`, correct, reward 1 | 1.00 | +0.32 |
+| `418` | 0.3 | `<eos>`, wrong, reward 0 | 0.00 | −0.68 |
+| `Let` | 0.2 | a worked solution, correct 90% of the time | 0.90 | +0.22 |
+
+The state value is the policy-weighted average of the action values,
+$V^\pi(s_0) = 0.5 \times 1 + 0.3 \times 0 + 0.2 \times 0.9 = 0.68$. The advantages are $Q - 0.68$,
+and their policy-weighted sum is $0.5 \times 0.32 - 0.3 \times 0.68 + 0.2 \times 0.22 = 0$. A policy
+gradient with these advantages raises `408` and `Let` and lowers `418`. Every method in this post
+is a way of estimating this table without being able to enumerate the tree: PPO's critic learns $V$;
+GRPO estimates $V^\pi(s_0)$ by the mean reward of several sampled answers and $Q$ by each answer's
+own reward.
+
+#### Optimal values and Q-learning
+
+The best achievable values satisfy the **Bellman optimality equations**, with a $\max$ in place of
+the policy's average:
+
+$$
+V^*(s) = \max_a Q^*(s, a),
+\qquad
+Q^*(s, a) = r(s, a) + \gamma\, \mathbb{E}_{s'} \big[ \max_{a'} Q^*(s', a') \big].
+$$
+
+The optimal policy is greedy with respect to $Q^*$. In the tree, $V^*(s_0) = 1$: always answer `408`.
+
+**Q-learning** (Watkins, 1989) learns $Q^*$ from samples without a model of the environment. After
+each transition $(s, a, r, s')$ it moves the estimate towards the **TD target**
+$r + \gamma \max_{a'} Q(s', a')$:
+
+$$
+Q(s, a) \leftarrow Q(s, a) + \alpha \big[ r + \gamma \max_{a'} Q(s', a') - Q(s, a) \big].
+$$
+
+For example, with $\alpha = 0.5$ and $Q(s_0, \texttt{Let}) = 0$: the transition gives $r = 0$, and
+the current estimate at the new prefix is $\max_{a'} Q(s_1, a') = 0.8$, so the update gives
+$0 + 0.5 \times (0 + 0.8 - 0) = 0.4$, and a second identical transition $0.6$. The $\max$ makes
+Q-learning **off-policy**: it learns the greedy policy's values while the data come from any
+exploring behaviour. The grid world below solves the optimality equations exactly (hover a cell for
+$Q^*$), and the second figure runs Q-learning live; both come from [Mathematical Foundations of
+Reinforcement Learning](/blog/mathematical-foundations-of-reinforcement-learning/), which derives
+all of this in detail.
+
+<GridWorld mode="optimal" gamma={0.9} />
+
+<TdLearning algorithm="q-learning" eps={1} />
+
+#### Why LLM RL is policy-gradient, not Q-learning
+
+Almost every method in this post optimises the policy directly instead of learning $Q^*$. Three
+reasons:
+
+- **The action space is the vocabulary.** A $\max_{a'}$ over 150,000 tokens is cheap for one
+  forward pass, but learning accurate $Q$ values for all of them from a reward seen once per
+  answer is not; errors in the $\max$ are amplified by bootstrapping (the well-known
+  overestimation bias of Q-learning).
+- **We already have a good policy.** Pretraining gives a strong $\pi$; policy gradients improve it
+  in small steps, while Q-learning would have to turn the model into a value function first.
+- **Sparse rewards and long horizons.** The TD target propagates the final reward back one token per
+  update, which is slow over thousands of tokens; Monte Carlo returns (whole-answer rewards) reach
+  every token at once.
+
+Value-based ideas still appear. PPO's critic is a learned $V$. **ILQL** (Snell et al., 2022) does
+offline Q-learning on top of a language model, and Rafailov et al. (2024) show that in the
+token-level MDP, DPO trains the model's logits to represent an optimal (soft, entropy-regularised)
+$Q$ function. The [Optimal Token
+Baseline](#the-optimal-token-baseline-otb) later in this post shows that $V$ itself is the
+variance-optimal baseline only under assumptions that Transformers violate.
+
+## RLHF: learning a reward from preferences
+
+For chat behaviour there is no checker. **RL from human feedback** (RLHF), as in InstructGPT
+(Ouyang et al., 2022), learns one. It runs in three stages: supervised fine-tuning (SFT) on
+demonstrations, a reward model trained on comparisons, then RL against that reward model.
+
+### The Bradley–Terry reward model
+
+Labellers see two answers to the same prompt and pick the better one, the "chosen" $y_w$ over the
+"rejected" $y_l$. The **Bradley–Terry model** assumes the probability of that preference is
+
+$$
+P(y_w \succ y_l \mid x) = \sigma\big( r_\phi(x, y_w) - r_\phi(x, y_l) \big),
+\qquad \sigma(z) = \frac{1}{1 + e^{-z}},
+$$
+
+where $r_\phi$ is the reward model (usually the SFT model with its vocabulary head replaced by a
+scalar head). Training minimises the negative log-likelihood of the labels,
+$L_{\text{RM}} = -\log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))$.
+
+Check one pair: the model scores the chosen answer 1.2 and the rejected one 0.4. Then
+$P = \sigma(0.8) = 0.690$ and the loss is $-\log 0.690 = 0.371$. Training pushes the gap wider until
+the loss is near zero. Only differences matter: adding a constant to every score changes nothing.
+
+### The KL-regularised objective
+
+A learned reward model is only accurate near the answers it was trained on. A policy that drifts far
+from them finds answers the reward model overrates: very long replies, flattery, odd formatting.
+This is **reward hacking**. RLHF therefore maximises reward *minus* a penalty for moving away from a
+frozen **reference policy** $\pi_{\text{ref}}$ (the SFT model):
+
+$$
+\max_{\pi}\; \mathbb{E}_{x, \, y \sim \pi} \big[ r(x, y) \big] - \beta\, \mathbb{D}_{\mathrm{KL}}\big( \pi(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x) \big).
+$$
+
+The coefficient $\beta$ sets the trade-off. This objective has a closed-form optimum, which DPO
+will use later:
+
+$$
+\pi^*(y \mid x) = \frac{1}{Z(x)}\, \pi_{\text{ref}}(y \mid x) \exp\!\Big( \frac{r(x, y)}{\beta} \Big),
+\qquad Z(x) = \sum_y \pi_{\text{ref}}(y \mid x) \exp\!\Big( \frac{r(x, y)}{\beta} \Big).
+$$
+
+The optimal policy reweights the reference by $e^{r/\beta}$: a reward one $\beta$ higher makes an
+answer $e$ times more likely relative to the reference. We cannot compute $Z(x)$ (it sums over all
+answers), which is why the online algorithms below approach $\pi^*$ by sampling instead.
+
+The same objective is used without a learned reward. In RLVR the reward is a checker and the KL term
+is often small or dropped; DAPO, for example, removes it entirely.
+
+## PPO: proximal policy optimisation
+
+**Proximal policy optimisation** (PPO; Schulman et al., 2017) was the algorithm of InstructGPT and
+remains the reference point. It adds three things to REINFORCE: reusing a batch for several
+gradient steps, clipping so those steps stay small, and a learned critic for per-token advantages.
+
+The figure follows one PPO-based RLHF iteration: the policy writes a response, the reward model
+scores it, the critic turns the score into per-token advantages, and the update changes the policy
+that writes the next batch.
+
+<RlhfTrainingLoop />
+
+### Reusing samples: the importance ratio
+
+Generating answers is the expensive part of LLM RL: often more than half of the wall-clock time. It
+would be wasteful to take one gradient step per batch, so the batch is split into **mini-batches**
+and each gets its own optimiser step, sometimes for several passes (**epochs**). After the first
+step the policy being trained, $\pi_\theta$, is no longer the policy that wrote the data,
+$\pi_{\theta_{\text{old}}}$. The data are **off-policy**.
+
+**Importance sampling** corrects for this. An expectation under $\pi_\theta$ equals an expectation
+under $\pi_{\text{old}}$ weighted by the ratio of the two probabilities. Per token, the weight is the
+**probability ratio**
+
+$$
+r_t(\theta) = \frac{\pi_\theta(y_t \mid s_t)}{\pi_{\theta_{\text{old}}}(y_t \mid s_t)}
+= \exp\big( \log \pi_\theta(y_t \mid s_t) - \log \pi_{\theta_{\text{old}}}(y_t \mid s_t) \big),
+$$
+
+and the policy-gradient objective becomes $\mathbb{E}[r_t A_t]$. Its gradient at $r_t = 1$ is the
+REINFORCE gradient. verl computes the ratio in exactly this log form and clamps the log-ratio to
+$[-20, 20]$ before exponentiating.
+
+### The clipped objective
+
+Importance weights are unbiased but unstable: once $r_t$ is far from 1 the estimate is dominated by
+a few tokens, and a large update can wreck the policy. PPO limits how much each token can gain by
+moving. The **clipped surrogate** for one token is
+
+$$
+J^{\text{clip}}_t = \min\Big( r_t A_t,\; \operatorname{clip}\big(r_t,\, 1 - \epsilon_{\text{low}},\, 1 + \epsilon_{\text{high}}\big) A_t \Big),
+$$
+
+with $\epsilon_{\text{low}} = \epsilon_{\text{high}} = 0.2$ by default in verl and miles. Read it case by
+case:
+
+- **Good token ($A_t > 0$).** The objective grows with $r_t$ up to $1 + \epsilon_{\text{high}}$ and is flat
+  after that. Once the token is 20% more likely than when it was sampled, there is no more reward
+  for raising it on this batch: its gradient is zero.
+- **Bad token ($A_t$ below 0).** The objective is flat for $r_t$ below $1 - \epsilon_{\text{low}}$: once the
+  token is 20% less likely, it stops being pushed down.
+- The $\min$ makes the clip one-sided. A good token that became *less* likely ($r_t$ below 1) is never
+  clipped, so mistakes in the wrong direction are always corrected.
+
+Move the ratio marker in the figure. The top panel is the objective, the bottom panel the gradient
+the token's log-probability receives. The grey bands are where a clip is active and the gradient
+is zero. Switch A to −1 to see the bad-token case and the dual clip described below.
+
+<ClipExplorer title="PPO's clipped objective for one token" caption="The dashed line is the unclipped importance-weighted objective r·A. With ε = 0.2 a good token stops receiving gradient once r passes 1.2. Tick CISPO to compare a method that clips the weight instead of the gradient." />
+
+#### Per-token numbers from verl
+
+The table runs verl's `compute_policy_loss_vanilla` on single tokens. "Push" is the gradient of the
+objective with respect to that token's log-probability, $\partial J / \partial \log \pi$: positive
+means the token is made more likely.
+
+| $A$ | $r$ | PPO loss | push (ε = 0.2) | push (ε_high = 0.28) | CISPO push | what happens |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1.5 | 1.10 | −1.650 | 1.650 | 1.650 | 1.650 | inside the region: push = $rA$ |
+| 1.5 | 0.70 | −1.050 | 1.050 | 1.050 | 1.200 | good token became less likely: never clipped |
+| 1.5 | 1.25 | −1.800 | 0 | 1.875 | 1.875 | clipped at 1.2, but not at 1.28 |
+| 1.5 | 1.35 | −1.800 | 0 | 0 | 1.920 | clipped either way |
+| −0.5 | 1.30 | 0.650 | −0.650 | −0.650 | −0.640 | bad token became more likely: always corrected |
+| −0.5 | 0.70 | 0.400 | 0 | 0 | −0.400 | already 30% less likely: clipped |
+| −0.5 | 4.00 | 1.500 | 0 | 0 | −0.640 | dual clip caps the loss at $-cA = 1.5$ |
+
+Check the fourth row by hand: $\min(1.35 \times 1.5,\; 1.2 \times 1.5) = \min(2.025, 1.8) = 1.8$. The
+minimum is the clipped branch, which does not depend on $\theta$, so the gradient is 0.
+
+#### Dual clip
+
+The last row needs one more rule. For a bad token, $r_t A_t$ is unbounded below as $r_t$ grows: a
+token that became four times *more* likely contributes $-4 \times 0.5 = -2$, and a token with
+$r_t = 100$ would dominate the batch. **Dual-clip PPO** (Ye et al., 2020) caps the objective of
+negative-advantage tokens at $c A_t$ with $c = 3$:
+
+$$
+J_t = \max\big( J^{\text{clip}}_t,\; c A_t \big) \quad \text{when } A_t \lt 0.
+$$
+
+verl applies it by default (`clip_ratio_c: 3.0`); miles applies it when `--eps-clip-c` is set.
+
+### The critic and generalised advantage estimation
+
+PPO's advantage comes from a **critic**: a second network $V_\psi(s_t)$, usually initialised from
+the reward model, that predicts for every prefix the reward the answer will end with. Comparing
+consecutive predictions gives a per-token signal, the **temporal-difference (TD) error**
+
+$$
+\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t).
+$$
+
+$\delta_t > 0$ means that after token $t$ the critic expects more than it did before: the token
+helped. With the reward only at the last token, $r_t = 0$ except at $t = T$, and $V(s_{T+1}) = 0$.
+
+$\delta_t$ alone trusts the critic completely (low variance, but biased when the critic is wrong).
+The Monte Carlo advantage $R - V(s_t)$ trusts only the observed reward (unbiased, high variance).
+**Generalised advantage estimation** (GAE; Schulman et al., 2016) blends them with a parameter
+$\lambda \in [0, 1]$:
+
+$$
+\hat A_t = \sum_{k \ge 0} (\gamma \lambda)^k \delta_{t+k},
+\qquad\text{computed backwards as}\qquad
+\hat A_t = \delta_t + \gamma \lambda \hat A_{t+1}.
+$$
+
+$\lambda = 0$ gives $\hat A_t = \delta_t$; $\lambda = 1$ gives $\hat A_t = R - V(s_t)$ (with
+$\gamma = 1$). LLM training uses $\gamma = 1$ because there is no reason to prefer early tokens, and
+$\lambda$ between 0.95 and 1 (verl's default is 1.0). The critic is trained to predict the
+**returns** $\hat R_t = \hat A_t + V(s_t)$.
+
+The figure below holds the batch used for all worked examples in this post: two prompts, four
+sampled answers each, rewarded 1 if correct. The critic values are made up. Step through the GAE
+stages; hover a token to see its arithmetic.
+
+<AdvantageSteps batch={advBatch} initial="gae" estimators={["gae"]} stage={3} title="GAE on the running batch (γ = 1, λ = 0.95)" />
+
+Check the first answer of P1, which is correct and three tokens long, with values
+$(0.30, 0.58, 0.86)$. The TD errors are $\delta_3 = 1 - 0.86 = 0.14$, $\delta_2 = 0.86 - 0.58 = 0.28$
+and $\delta_1 = 0.58 - 0.30 = 0.28$. Backwards: $\hat A_3 = 0.14$, $\hat A_2 = 0.28 + 0.95 \times
+0.14 = 0.413$, $\hat A_1 = 0.28 + 0.95 \times 0.413 = 0.672$. Unlike the group methods below,
+tokens of the same answer get *different* advantages: the critic says where the answer became
+likely to succeed.
+
+verl then **whitens** the advantages: subtracts their mean and divides by their standard deviation
+over all tokens in the batch (last stage). This keeps the step size independent of the reward scale.
+
+### The value loss
+
+The critic is regressed on the returns with a clipped squared error that mirrors the policy clip:
+
+$$
+L^V_t = \tfrac12 \max\Big( \big(V_\psi(s_t) - \hat R_t\big)^2,\; \big(\operatorname{clip}(V_\psi(s_t),\, V_{\text{old}} - \epsilon_v,\, V_{\text{old}} + \epsilon_v) - \hat R_t\big)^2 \Big).
+$$
+
+Example from verl's `compute_value_loss`: old value 0.40, new prediction 0.62, return 1.0,
+$\epsilon_v = 0.2$. The clipped prediction is 0.60; the squared errors are $0.38^2 = 0.144$ and
+$0.40^2 = 0.160$; the maximum is 0.160 and the loss $0.5 \times 0.160 = 0.080$. The $\max$ means
+the critic cannot reduce its loss by jumping more than $\epsilon_v$ in one batch.
+
+### The KL penalty: in the reward or in the loss
+
+PPO-style RLHF puts the KL penalty **in the reward**. Each token's reward becomes
+
+$$
+r_t = R(x, y)\,\mathbb{1}[t = T] - \beta \big( \log \pi_{\text{old}}(y_t \mid s_t) - \log \pi_{\text{ref}}(y_t \mid s_t) \big),
+$$
+
+so the critic and GAE see a small penalty at every token where the policy is more confident than
+the reference. Example from verl's `compute_rewards` with $\beta = 0.05$: log-probs
+$(-0.2, -1.1, -0.4)$ under the policy and $(-0.3, -1.6, -0.4)$ under the reference give token
+rewards $(-0.005, -0.025, 1.0)$. verl can adapt $\beta$ to hit a target KL (`AdaptiveKLController`,
+from Ziegler et al., 2019).
+
+GRPO instead puts it **in the loss**, as a separate term $+\beta \cdot \mathrm{KL}$ averaged over
+tokens. Either way the KL between two distributions over whole answers cannot be computed exactly;
+it is estimated from the sampled tokens. The three standard estimators, with
+$\rho = \pi_{\text{ref}} / \pi_\theta$ at the sampled token, are $k_1 = -\log \rho$,
+$k_2 = \tfrac12 (\log \rho)^2$ and $k_3 = \rho - 1 - \log \rho$:
+
+| $\log \pi_\theta$ | $\log \pi_{\text{ref}}$ | $k_1$ | $k_2$ | $k_3$ (`low_var_kl`) |
+| ---: | ---: | ---: | ---: | ---: |
+| −1.0 | −1.2 | 0.200 | 0.020 | 0.019 |
+| −0.5 | −0.4 | −0.100 | 0.005 | 0.005 |
+| −2.0 | −3.0 | 1.000 | 0.500 | 0.368 |
+
+$k_1$ can be negative for a single token; $k_3$ is always non-negative and unbiased, which is why
+GRPO uses it (verl's `low_var_kl`, the default `kl_loss_type`). Which estimator gives the right
+*gradient* is a subtler question, covered with exact examples in [Estimating KL Divergence from
+Samples](/blog/kl-divergence-estimators/). verl's `k3+` variant uses $k_3$ for the value and $k_2$
+for the gradient.
+
+### One PPO step, in order
+
+1. **Rollout.** Sample answers to a batch of prompts with the current policy.
+2. **Score.** Reward each answer; compute $\log \pi_{\text{old}}$, $\log \pi_{\text{ref}}$ and $V$ for
+   every token with forward passes.
+3. **Advantage.** Add the KL penalty to the rewards, run GAE, whiten.
+4. **Update.** For each epoch and each mini-batch: recompute $\log \pi_\theta$, form the ratio,
+   take an optimiser step on the clipped loss; take a step on the critic's value loss.
+5. **Sync.** Copy the new weights into the inference engine for the next rollout.
+
+PPO keeps four models in memory: policy, reference, critic and reward model, two of them trained.
+The critic is as large as the policy and must itself learn to evaluate half-written reasoning, which
+is hard. The next family removes it.
+
+## Critic-free methods
+
+All the methods in this section give every token of an answer the same advantage, computed from the
+answer's reward and some baseline that does not need a learned network. The figure computes each
+estimator on the running batch with a TypeScript port of verl's code. Pick an estimator, step
+through its stages, hover tokens, and click a reward to flip it between 0 and 1: everything is
+recomputed.
+
+<AdvantageSteps batch={advBatch} initial="grpo" estimators={["grpo", "drgrpo", "rloo", "opo", "rpp", "rppb", "remax", "passk"]} title="Critic-free advantage estimators on the running batch" caption="Prompt P1 has one correct answer out of four, P2 three out of four. Green tokens are pushed up, red pushed down; the colour scale is shared by all stages of an estimator." />
+
+### ReMax
+
+**ReMax** (Li et al., 2023) samples one extra **greedy** answer (temperature 0) per prompt and uses
+its reward as the baseline: $A_i = R_i - R_{\text{greedy}}$. In the batch, P1's greedy answer is
+wrong and P2's is right, so P1's correct answer gets $+1$, P2's wrong answer $-1$, and every other
+answer 0. It costs one extra generation per prompt and no critic.
+
+### RLOO
+
+**REINFORCE leave-one-out** (RLOO; Kool et al., 2019, revisited for LLMs by Ahmadian et al., 2024)
+samples $G$ answers per prompt and compares each with the mean of the *other* $G - 1$:
+
+$$
+A_i = R_i - \frac{1}{G - 1} \sum_{j \ne i} R_j = \frac{G}{G - 1}\big(R_i - \bar R\big).
+$$
+
+Leaving the answer out keeps the baseline independent of it, so the gradient stays unbiased. For P1,
+answer 1's siblings average 0, so $A_1 = 1$; answer 2's siblings average $1/3$, so
+$A_2 = -1/3$. verl computes the right-hand form.
+
+### GRPO
+
+**Group relative policy optimisation** (GRPO), from DeepSeekMath (Shao et al., 2024) and made famous
+by DeepSeek-R1, also samples $G$ answers per prompt but normalises by the group's spread:
+
+$$
+A_i = \frac{R_i - \operatorname{mean}(R_1, \dots, R_G)}{\operatorname{std}(R_1, \dots, R_G) + \epsilon}.
+$$
+
+The loss is PPO's clipped objective with this advantage on every token, plus a KL term in the loss:
+
+$$
+J_{\text{GRPO}} = \mathbb{E}\Bigg[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{|y_i|} \sum_{t=1}^{|y_i|}
+\Big( \min\big( r_{i,t} A_i,\; \operatorname{clip}(r_{i,t}, 1 - \epsilon, 1 + \epsilon) A_i \big) - \beta\, k_3(i, t) \Big) \Bigg].
+$$
+
+Check P2, rewards $(1, 1, 0, 1)$: the mean is 0.75. verl uses `torch.std`, which divides by
+$G - 1$: $\sqrt{(3 \times 0.25^2 + 0.75^2)/3} = 0.5$. The advantages are $(0.5, 0.5, -1.5, 0.5)$. With
+the population std (divide by $G$, 0.433) they would be $(0.577, 0.577, -1.732, 0.577)$: same
+direction, 15% larger. Implementations differ on this; miles also uses `torch.std`.
+
+Two properties matter in practice:
+
+- **Groups with equal rewards teach nothing.** If all $G$ answers are right (or all wrong), every
+  advantage is 0. On easy prompts late in training, and on hard prompts early, most of the batch can
+  be wasted this way. DAPO's dynamic sampling (below) addresses it.
+- **The std rescales prompts.** A prompt with one correct answer out of 16 has a small std, so its
+  advantages are multiplied up. That favours very easy and very hard prompts over medium ones.
+
+### Dr. GRPO
+
+**Dr. GRPO** ("GRPO done right"; Liu et al., 2025) argues that two normalisations in GRPO are biases
+rather than features. Dividing by the std gives the prompt-difficulty weighting above. Dividing each
+answer's token sum by its own length $|y_i|$ creates a **length bias**, explained in the [loss
+aggregation](#loss-aggregation-and-length-bias) section below. Dr. GRPO drops both: $A_i = R_i -
+\bar R$, and token sums are divided by a constant. In verl it is `norm_adv_by_std_in_grpo=False`
+with `loss_agg_mode=seq-mean-token-sum-norm`.
+
+### REINFORCE++
+
+**REINFORCE++** (Hu, 2025) keeps PPO's tricks but has no per-prompt baseline: it computes each
+token's return (with a KL penalty per token if used) and whitens over *all tokens in the batch*. In
+the batch, 12 of the 32 tokens belong to correct answers, so the token mean is 0.375 and the
+unbiased std 0.492; a correct answer's tokens get $(1 - 0.375)/0.492 = 1.271$ and a wrong answer's
+$-0.762$. Note that P2's correct answers get the same advantage as P1's even though P2 was easier:
+the baseline does not know about prompts. The **REINFORCE++ baseline** variant first subtracts each
+group's mean and then whitens over the batch, combining both ideas.
+
+### OPO and pass@k
+
+**On-policy RL with optimal reward baseline** (OPO; Hao et al., 2025) weights each sibling's
+reward by its length: $b = \sum_j |y_j| R_j / \sum_j |y_j|$. For P2 that is
+$(4 + 2 + 3)/14 = 0.643$ instead of 0.75, the baseline that minimises gradient variance when the
+loss sums over tokens.
+
+**Pass@k training** (Chen et al., 2025) optimises the chance that *at least one* of $k$ answers is
+right. Only the best answer in a group matters, so only it gets an advantage,
+$(R_{\max} - R_{\text{second}})/\text{std}$; P1's single correct answer gets $1/0.5 = 2$, and P2,
+where three answers tie for best, gets nothing.
+
+### Summary of estimators
+
+| estimator | advantage of answer $i$ | per-token? | needs | verl `adv_estimator` | miles `--advantage-estimator` |
+| --- | --- | :---: | --- | --- | --- |
+| GAE (PPO) | $\sum_k (\gamma\lambda)^k \delta_{t+k}$, whitened | yes | critic | `gae` | `ppo` |
+| ReMax | $R_i - R_{\text{greedy}}$ | no | 1 greedy sample | `remax` | not built in |
+| RLOO | $\frac{G}{G-1}(R_i - \bar R)$ | no | group | `rloo` | not built in |
+| GRPO | $(R_i - \bar R)/(\sigma + \epsilon)$ | no | group | `grpo` | `grpo` |
+| Dr. GRPO | $R_i - \bar R$ | no | group | `grpo` + no std | `grpo` + `--disable-grpo-std-normalization` |
+| REINFORCE++ | return, batch-whitened | (yes with KL) | — | `reinforce_plus_plus` | `reinforce_plus_plus` |
+| REINFORCE++ baseline | $R_i - \bar R$, batch-whitened | no | group | `reinforce_plus_plus_baseline` | `reinforce_plus_plus_baseline` |
+| OPO | $R_i - \sum_j \lvert y_j\rvert R_j / \sum_j \lvert y_j\rvert$ | no | group | `opo` | not built in |
+| OTB ([below](#the-optimal-token-baseline-otb)) | $G_t - \sum_j G_t^{(j)} \hat W_t^{(j)} / \sum_j \hat W_t^{(j)}$ | yes | group + $\sum \pi^2$ | `optimal_token_baseline` | not built in |
+
+## Fixes from large-scale reasoning RL
+
+Training reasoning models with answers tens of thousands of tokens long exposed problems that short
+RLHF runs never showed: the loss's normalisation biased answer length, entropy collapsed, many
+batches carried no signal, and the numbers of the inference engine and the trainer disagreed. The
+methods in this section are fixes for those.
+
+### Loss aggregation and length bias
+
+The per-token losses form a matrix (answers × tokens) that must be reduced to one number. How it is
+reduced decides how much each token is pushed, and it is one line of config: verl's
+`loss_agg_mode`. Three choices, with $B$ answers, $N$ tokens in total and a padded horizon $H$:
+
+| mode | loss | weight of one token | used by |
+| --- | --- | --- | --- |
+| `token-mean` | $\frac{1}{N} \sum_i \sum_t \ell_{i,t}$ | $1/N$ | verl default, DAPO |
+| `seq-mean-token-mean` | $\frac{1}{B} \sum_i \frac{1}{\lvert y_i \rvert} \sum_t \ell_{i,t}$ | $1/(B \lvert y_i \rvert)$ | original GRPO, GSPO, miles default |
+| `seq-mean-token-sum-norm` | $\frac{1}{BH} \sum_i \sum_t \ell_{i,t}$ | $1/(BH)$ | Dr. GRPO |
+
+The figure shows each token's push on its log-probability (×100) for the GRPO advantages of the
+running batch, computed with verl's `agg_loss`. Compare the wrong answers of P1 (rows 2–4, lengths
+5, 4 and 6) under `seq-mean-token-mean`.
+
+<LayoutPanels panels={aggPanels} label="Loss aggregation mode" />
+
+Under `seq-mean-token-mean` every answer's tokens share a fixed budget $A_i / B$, so the 6-token wrong
+answer gets $-1.04$ per token and the 4-token one $-1.56$. Longer wrong answers are punished *less*
+per token, and shorter correct answers are rewarded *more* per token (P2·2, two tokens, gets $+3.12$
+against $+1.56$ for the four-token P2·1). The model learns that if it is going to be wrong, it
+should be wrong at length. Dr. GRPO identifies this as one reason reasoning models' wrong answers
+grow longer and longer. Under `token-mean` and `seq-mean-token-sum-norm` every token of every
+answer with the same advantage gets the same push, so a long answer's total weight grows with its
+length.
+
+### DAPO
+
+**Decoupled clip and dynamic sampling policy optimisation** (DAPO; Yu et al., 2025) is GRPO with
+four changes, found while training Qwen2.5-32B on math to 50 points on AIME 2024. It drops the KL
+term entirely.
+
+#### Clip-higher
+
+With $\epsilon = 0.2$ a token sampled with probability 0.01 can only rise to 0.012 before its
+gradient is clipped, while a token at 0.9 can rise to 1.0. Rare tokens, the ones that explore new
+reasoning paths, can barely grow. The policy's **entropy** (the spread of its token distribution)
+collapses, and with it exploration. DAPO decouples the two sides and raises only the upper one:
+$\epsilon_{\text{low}} = 0.2$, $\epsilon_{\text{high}} = 0.28$. In the per-token table above, the good
+token with $r = 1.25$ gets a push of 1.875 with clip-higher and 0 without.
+
+<ClipExplorer epsHigh={0.28} ratio={1.25} dualC={null} title="Clip-higher: ε_low = 0.2, ε_high = 0.28" />
+
+#### Dynamic sampling
+
+A group whose answers all get the same reward has zero advantages. DAPO **over-samples** prompts,
+drops groups whose rewards have zero standard deviation, and keeps sampling until the batch has
+enough informative groups. verl implements it as `algorithm.filter_groups` in the streaming
+dataloader; miles as a dynamic-sampling filter function plus over-sampling. The cost is extra
+generation, which the [toy run](#a-toy-run) measures.
+
+#### Token-level loss
+
+DAPO uses `token-mean` so that long answers count in proportion to their tokens, avoiding the
+length bias above.
+
+#### Overlong reward shaping
+
+Answers cut off at the length limit have no final answer and get reward 0, even if the reasoning was
+fine, which adds noise. DAPO filters truncated answers from the loss or applies a **soft overlong
+penalty**: zero up to $L_{\max} - L_{\text{cache}}$ tokens, then linearly down to $-1$ at
+$L_{\max}$. verl's `dapo` reward manager computes
+`min(-(length - expected_len) / buffer_len * penalty_factor, 0)`. The paper used
+$L_{\max} = 20{,}480$ with a 4,096-token buffer.
+
+### GSPO: a ratio per sequence
+
+GRPO weights each *token* by its own ratio $r_{i,t}$, but the reward and the advantage belong to the
+whole *sequence*. **Group sequence policy optimisation** (GSPO; Zheng et al., 2025, used for the
+Qwen3 models) argues that per-token ratios add noise that grows with length, and is especially
+harmful for mixture-of-experts models where a token's experts can change between rollout and
+training. GSPO uses the length-normalised sequence ratio
+
+$$
+s_i(\theta) = \Big( \frac{\pi_\theta(y_i \mid x)}{\pi_{\theta_{\text{old}}}(y_i \mid x)} \Big)^{1/|y_i|}
+= \exp\Big( \frac{1}{|y_i|} \sum_t \log \frac{\pi_\theta(y_{i,t} \mid s_{i,t})}{\pi_{\theta_{\text{old}}}(y_{i,t} \mid s_{i,t})} \Big)
+$$
+
+and clips $s_i$ instead of $r_{i,t}$: a whole sequence is in or out. The clip range must then be
+much smaller (the paper uses $3 \times 10^{-4}$ and $4 \times 10^{-4}$).
+
+Worked example from verl's `compute_policy_loss_gspo` with one answer of three tokens, per-token
+log-ratios $(0.10, -0.05, 0.30)$, advantage 1, $\epsilon = 0.2$ and `seq-mean-token-mean`. The token
+ratios are $(1.105, 0.951, 1.350)$; the sequence ratio is $e^{0.1167} = 1.124$. PPO clips the third
+token and gives the pushes $(0.368, 0.317, 0)$, i.e. $r_t / 3$ or zero. GSPO keeps the sequence
+($1.124$ is inside $[0.8, 1.2]$) and gives every token the same push $1.124 / 3 = 0.375$.
+
+### CISPO: clip the weight, not the gradient
+
+PPO's clip sets a token's gradient to zero. In long reasoning, the clipped tokens are often rare
+"fork" tokens such as *wait* or *however* that start a new line of thought, so they stop learning.
+**CISPO** (MiniMax-M1; MiniMax, 2025) keeps every token's gradient and clips only the importance
+weight, treated as a constant:
+
+$$
+J_{\text{CISPO}} = \mathbb{E}\Big[ \operatorname{sg}\big(\operatorname{clip}(r_t, 1 - \epsilon_{\text{low}}, 1 + \epsilon_{\text{high}})\big)\, A_t \log \pi_\theta(y_t \mid s_t) \Big],
+$$
+
+where $\operatorname{sg}$ is stop-gradient. The push on $\log \pi$ is the clipped ratio times $A$:
+1.920 instead of 0 for the token with $r = 1.35$ in the table above. In the figure, tick
+"CISPO weight": the green line never drops to zero.
+
+### When the inference engine and the trainer disagree
+
+The rollout is produced by an inference engine (vLLM or SGLang) and the loss by a training engine
+(FSDP or Megatron). With the same weights they still assign slightly different probabilities to the
+same tokens: different kernels, reduction orders, precision and, for MoE models, sometimes
+different experts. So the data are off-policy even at the first mini-batch, and $\pi_{\text{old}}$
+is ambiguous: the trainer's recomputed log-probs or the engine's? Where these gaps come from is
+the subject of [Why Rollout and Training
+Disagree](/blog/train-rollout-mismatch-rl-kernel/). Here are the algorithmic corrections.
+
+- **Truncated importance sampling** (TIS; Yao et al., 2025) multiplies each token's loss by
+  $\min\big(\pi_{\text{train}}(y_t) / \pi_{\text{rollout}}(y_t),\, C\big)$, with $C = 2$ by default
+  in miles. A token the trainer finds $e^{0.4} = 1.49$ times likelier than the engine did gets
+  weight 1.49; one at $e^{1.0} = 2.72$ is truncated to 2.
+- **Masked importance sampling** (MIS) and **IcePop** drop tokens whose ratio is outside a band
+  instead of truncating them (miles' `icepop_function` zeroes them).
+- **Off-policy sequence masking** (OPSM, from DeepSeek-V3.2) drops whole negative-advantage
+  sequences whose average log-ratio between old and current policy exceeds a threshold
+  $\delta$: a sequence that has drifted far is more likely to be noise than signal.
+- verl collects these under `algorithm.rollout_correction`: sequence- or token-level IS weights
+  (`rollout_is`, threshold 2.0 by default), rejection sampling (`rollout_rs`), and a **bypass mode**
+  that skips recomputing $\log \pi_{\text{old}}$ and uses the engine's log-probs directly.
+
+## The Optimal Token Baseline (OTB)
+
+[The Optimal Token Baseline: Variance Reduction for Long-Horizon
+LLM-RL](https://arxiv.org/abs/2602.07078) (Li, Xu, Li et al., ICML 2026) asks a question every
+method above answers by habit: *which baseline makes the policy gradient least noisy?* GRPO uses
+the group mean, PPO a learned $V$, OPO a length-weighted mean. The paper derives the answer for
+LLMs from first principles, gets a different baseline **for every token**, and computes it from
+quantities the forward pass already produces. verl ships it as
+`algorithm.adv_estimator=optimal_token_baseline`.
+
+### Why long answers make gradients noisy
+
+The paper starts from a failure seen in long-horizon training: a run learns for hundreds of steps,
+then the gradient norm suddenly jumps and the score collapses (its Figure 1, Qwen3-8B-Base on
+AIME25). It blames gradient **variance**. Write the REINFORCE estimate for one answer as
+$\hat g(\tau) = R(\tau)\, S(\tau)$, where $S(\tau) = \sum_t s_t$ is the sum of the per-token **score
+vectors** $s_t = \nabla_\theta \log \pi_\theta(y_t \mid x, y_{\lt t})$. Two things make it noisy:
+
+- **Long horizons accumulate noise.** $S(\tau)$ is a sum of $T$ random vectors, so its spread grows
+  with length like a random walk.
+- **Sparse rewards amplify it.** The single final reward multiplies every one of those vectors.
+
+The paper calls $\lVert S(\tau) \rVert^2$ an answer's **total energy**: how large a gradient the
+answer would produce. Answers in one group differ a lot in energy (its Figure 3). An answer written
+with confident, high-probability tokens has small score vectors; one written while the model was
+unsure has large ones.
+
+### The optimal baseline for a whole answer (OGB)
+
+Any baseline $B$ keeps the gradient unbiased, so pick the one that minimises variance. The variance
+is $\mathbb{E}\lVert \hat g \rVert^2 - \lVert \nabla J \rVert^2$ and the second term does not depend
+on $B$, so minimise
+
+$$
+\mathbb{E}_\tau\big[ (R(\tau) - B)^2\, \lVert S(\tau) \rVert^2 \big]
+\quad\Longrightarrow\quad
+B^*_{\text{global}}(x) = \frac{\mathbb{E}_\tau\big[ R(\tau)\, \lVert S(\tau) \rVert^2 \big]}{\mathbb{E}_\tau\big[ \lVert S(\tau) \rVert^2 \big]}
+$$
+
+(set the derivative $-2\,\mathbb{E}[(R - B) \lVert S \rVert^2]$ to zero). This **Optimal Global
+Baseline** (OGB) is a weighted average of rewards, weighted by energy: high-energy answers
+contribute quadratically more noise, so the baseline should fit *their* rewards best. It is classical
+(Dayan, 1991; Weaver & Tao, 2001; Greensmith et al., 2004). The plain mean is the special case where
+all answers have equal energy, and OPO is the special case where energy is proportional to length.
+
+OGB has three problems for LLMs: it needs a per-answer gradient norm (one backward pass per answer);
+it gives every token of an answer the same advantage, though energy builds up unevenly along an
+answer (its Figure 4 shows energy rankings of answers crossing as they grow); and it is
+**acausal**, because the total energy is only known once the answer is finished.
+
+### One baseline per token
+
+The paper switches to the **causal** policy gradient: a token cannot affect rewards that came before
+it, so each score is multiplied by the **reward-to-go** $G_t = \sum_{k \ge t} r_k$ instead of the
+whole return, with its own baseline $B_t$: $\tilde g_c = \sum_t s_t (G_t - B_t)$. Minimising the
+variance of this estimator exactly needs all the cross terms $\langle s_k, s_t \rangle$ between
+tokens (Appendix C, Eq. 29): intractable, since each $s_t$ has as many entries as the model has
+parameters. Two approximations make it tractable:
+
+1. **Gradient consistency.** Scores of different tokens point in similar directions
+   ($\langle s_k, s_t \rangle \approx \alpha \lVert s_k \rVert \lVert s_t \rVert$ with $\alpha > 0$,
+   after Gur-Ari et al., 2018), and advantages within an answer share a sign, so the cross terms
+   reinforce the diagonal one.
+2. **Causality.** The future energy of answers to the same prompt is assumed similar, so only the
+   energy accumulated *so far* distinguishes them.
+
+The result weights each answer at position $t$ by its **realized energy**
+$W_t = \sum_{j \le t} \lVert s_j \rVert^2$:
+
+$$
+B^*_t(x) = \frac{\mathbb{E}\big[ G_t\, W_t \big]}{\mathbb{E}\big[ W_t \big]}.
+$$
+
+Appendix C.7 places this in a hierarchy. Assume scores of different tokens are uncorrelated and
+$\lVert s_t \rVert$ depends only on the prefix, and the formula collapses to the value function
+$V(x, y_{\lt t})$: the critic's baseline is optimal only under those two assumptions. Drop the second
+and you get an "isolated energy" baseline weighted by $\lVert s_t \rVert^2$ alone (Greensmith et
+al., 2004; Peters & Schaal, 2008). OTB drops both.
+
+### The logit-gradient proxy
+
+$\lVert s_t \rVert^2$ still needs a backward pass per token. The paper replaces it with the gradient
+with respect to the **logits** $z_t$, which has a closed form: for a softmax,
+$\delta_t = \nabla_{z_t} \log \pi(y_t) = e_{y_t} - \pi_t$ (one-hot of the sampled token minus the
+probability vector), so
+
+$$
+\hat w_t = \lVert \delta_t \rVert^2 = 1 - 2\,\pi_\theta(y_t \mid x, y_{\lt t}) + \sum_{v} \pi_\theta(v \mid x, y_{\lt t})^2 .
+$$
+
+Only the sampled token's probability and the sum of squared probabilities are needed, both from the
+forward pass. Check one case: logits $(2, 1, 0, -1)$ give $\pi = (0.644, 0.237, 0.087, 0.032)$;
+sampling the second token gives $\hat w = 1 - 2(0.237) + 0.481 = 1.006$, the same as
+$\lVert e_2 - \pi \rVert^2$ computed directly. A confident token ($\pi \to 1$) has $\hat w \to 0$; an
+unlikely one can reach 2. The justification (Section 5.3) is exact for the output layer: its
+gradient is $\delta_t h_t^\top$, with norm $\lVert \delta_t \rVert \lVert h_t \rVert$, and
+$\lVert h_t \rVert \approx \sqrt{d_{\text{model}}}$ after RMSNorm. For the rest of the network the
+paper *assumes* gradients propagate isotropically. Constant factors cancel in the ratio.
+
+<LineChart
+	x={() => Array.from({ length: 101 }, (_, i) => i / 100)}
+	series={[
+		{ name: "rest of the mass on one other token", fn: (p) => 2 * (1 - p) ** 2 },
+		{ name: "rest spread over two tokens", fn: (p) => 1.5 * (1 - p) ** 2 },
+		{ name: "rest spread over many tokens", fn: (p) => (1 - p) ** 2 },
+	]}
+	title="Logit-gradient proxy ŵ against the sampled token's probability"
+	xLabel="π(y_t), probability of the sampled token"
+	yLabel="ŵ_t"
+	height={240}
+/>
+
+The practical estimator over a group of $N$ answers uses only answers still being written at
+position $t$:
+
+$$
+\hat B_t = \frac{\sum_{i=1}^{N} G^{(i)}_t\, \hat W^{(i)}_t}{\sum_{i=1}^{N} \hat W^{(i)}_t},
+\qquad \hat W^{(i)}_t = \sum_{j \le t} \hat w^{(i)}_j,
+\qquad A^{(i)}_t = G^{(i)}_t - \hat B_t .
+$$
+
+With an outcome reward, $G_t = R$ for every token, so the advantage changes along the answer only
+through the baseline.
+
+### A worked example
+
+Take prompt P2 of the running batch (rewards 1, 1, 0, 1; lengths 4, 2, 5, 3) and give each token a
+made-up probability: the correct answers were written confidently, the wrong one hesitantly. Assume
+the rest of each token's mass is split over two other tokens, so $\sum \pi^2 = p^2 + (1-p)^2/2$ and
+$\hat w = 1.5(1-p)^2$. Step through the tabs; hover a cell for its arithmetic. Every number matches
+verl's `compute_optimal_token_baseline_advantage`.
+
+<LayoutPanels panels={otbPanels} label="Optimal Token Baseline on prompt P2" />
+
+Check the first position by hand. The four answers' energies after one token are 0.015, 0.135,
+0.735 and 0.015, so $\hat B_1 = (1 \times 0.015 + 1 \times 0.135 + 0 \times 0.735 + 1 \times 0.015) /
+0.900 = 0.183$. At position 4 only P2·1 (energy 0.293) and P2·3 (1.710) are still writing:
+$\hat B_4 = 0.293 / 2.003 = 0.146$.
+
+The effect is large. A group-mean baseline (0.75) gives the correct answers $+0.25$ and the wrong one
+$-0.75$, so the biggest push lands on the answer with the noisiest gradient. OTB's baseline is near
+0.2 because the high-energy wrong answer dominates the weighted average: correct answers get about
+$+0.8$ and the wrong one about $-0.2$. In words: *trust the low-noise answers' signal and damp the
+high-noise one.* The paper's Figure 7 shows the same pattern on real answers (positive answers'
+advantages between 0.75 and 1, negative ones between −0.25 and 0).
+
+### In verl
+
+The estimator is registered like the others
+([`core_algos.py`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/trainer/ppo/core_algos.py#L871),
+trimmed):
+
+```python
+@register_adv_est(AdvantageEstimator.OPTIMAL_TOKEN_BASELINE)
+def compute_optimal_token_baseline_advantage(token_level_rewards, response_mask, index,
+        old_log_probs, sum_pi_squared, rollout_is_weights=None,
+        handle_zero_tail=True, epsilon=1e-8):
+    # G_t: reward-to-go
+    returns = (token_level_rewards * response_mask).flip(-1).cumsum(-1).flip(-1)
+    # ŵ_t = 1 − 2π(y_t) + Σπ², from the old policy's forward pass
+    w_per_timestep = 1 - 2 * torch.exp(old_log_probs) + sum_pi_squared
+    if rollout_is_weights is not None:          # off-policy: ρ̄² ŵ_t
+        w_per_timestep = w_per_timestep * rollout_is_weights**2
+    # Ŵ_t: realized energy, zero after an answer ends
+    w_cumulative = (w_per_timestep * response_mask).cumsum(-1)
+    for traj_idx in prompt_groups:              # one group per prompt
+        num = (returns[traj_idx] * w_cumulative[traj_idx] * mask[traj_idx]).sum(0)
+        den = (w_cumulative[traj_idx] * mask[traj_idx]).sum(0) + epsilon
+        baselines[traj_idx] = num / den         # B_t, shared by the group
+        # handle_zero_tail: past the second-longest answer the longest is alone, and
+        # B_t = its own G_t would zero its advantage; verl sets B_t = 0 there instead.
+    advantages = (returns - baselines) * response_mask
+```
+
+Three details are worth noting. The actor must also output $\sum_v \pi(v)^2$
+(`actor_rollout_ref.actor.calculate_sum_pi_squared=True`), computed stably from the logits as
+`exp(logsumexp(2·logits) − 2·logsumexp(logits))` and not supported with fused kernels. With
+[rollout correction](#when-the-inference-engine-and-the-trainer-disagree) on, energies are scaled
+by the squared truncated IS weight, the paper's off-policy extension (its Appendix D minimises
+mean squared error rather than variance). And `tir_optimal_token_baseline` is the variant for
+multi-turn tool use: it first drops masked tool-output tokens so that position $t$ means "the
+$t$-th token the model wrote".
+
+### Results and caveats
+
+Setup: full on-policy training (one update per rollout batch) on base models with deduplicated
+DAPO-Math-17k, batch 128, group size 16, 8,192-token responses, learning rate $10^{-6}$, no KL or
+entropy term, implemented in verl; evaluation is avg@32 at temperature 1.0, top-p 0.95. Table 1 of
+the paper, *peak* score during training:
+
+| method | AIME25 | AIME24 | AMC23 | MATH500 |
+| --- | ---: | ---: | ---: | ---: |
+| *single-turn, Qwen3-8B-Base* | | | | |
+| GRPO | 25.31 | 31.35 | 80.86 | 90.50 |
+| RLOO | 24.38 | 28.96 | 74.53 | 90.56 |
+| OPO | 27.29 | 35.31 | 84.53 | 93.31 |
+| OGB | 30.10 | 33.13 | 80.55 | 90.75 |
+| **OTB** | **30.31** | **37.29** | **85.08** | **93.43** |
+| *tool-integrated (5 turns), Qwen2.5-7B* | | | | |
+| GRPO | 18.54 | 27.60 | 59.45 | 76.88 |
+| RLOO | 20.10 | 25.00 | 62.42 | 76.06 |
+| OPO | 20.83 | 29.90 | 64.84 | 76.94 |
+| OGB | 21.15 | 30.63 | 62.50 | 75.69 |
+| SimpleTIR | 26.67 | 37.91 | 71.25 | 82.25 |
+| **OTB** | **28.13** | **41.46** | **79.45** | **84.69** |
+
+Other findings: the other methods collapse (in the tool-use runs, all but SimpleTIR within about
+100 steps) while OTB's gradient norm stays flat; OTB with $N = 4$ matches the others at $N = 32$, which
+the paper reports as 66% (single-turn) and 68% (tool-use) fewer generated tokens; TIS and MIS
+stabilise single-turn training but not tool use; OTB also keeps the training–rollout KL low.
+Replacing the logit proxy with length (OPO's proxy) makes both OGB and OTB collapse early, and the
+paper shows that within a group, longer answers can have *lower* energy.
+
+Things to keep in mind when reading it:
+
+- **Peak, not final, scores.** Table 1 reports the best checkpoint, which favours stable methods
+  over ones that collapse, but also hides how long each method stayed good.
+- **The derivation is approximate.** The step to $W_t$ rests on gradient consistency and on similar
+  future energy; the proxy is exact only for the output layer. The paper calls the variance gap
+  over OGB "strictly positive"; it is non-negative, and positive when $B^*_t$ actually varies with $t$.
+- **Group statistics bias.** Like GRPO's mean, $\hat B_t$ uses the answer's own reward, a
+  finite-sample bias of order $1/N$ that the paper accepts as standard practice.
+- **Scope.** Math with rule-based rewards, Qwen models up to 14B, dense models only.
+
+### The papers it builds on
+
+OTB sits on three lines of work. Most are explained elsewhere in this post; the links go there.
+
+**Optimal-baseline theory.**
+- Williams (1992), *Simple statistical gradient-following algorithms*: [REINFORCE](#the-objective-and-the-policy-gradient);
+  OTB uses its causal (reward-to-go) form.
+- Dayan (1991), *Reinforcement comparison*: early analysis showing the best comparison value
+  (baseline) is not simply the mean reward.
+- Weaver & Tao (UAI 2001; arXiv 1301.2315), *The optimal reward baseline for gradient-based RL*:
+  the variance-minimising baseline for policy-gradient estimates, the origin of OGB.
+- Greensmith, Bartlett & Baxter (2004), *Variance reduction techniques for gradient estimates in
+  RL*: baselines as control variates, the optimal constant baseline and per-step variants.
+- Peters & Schaal (2008), *Reinforcement learning of motor skills with policy gradients*:
+  time-dependent optimal baselines for episodic policy gradients; OTB's "isolated energy"
+  variant follows them.
+- Gur-Ari, Roberts & Dyer (2018), *Gradient descent happens in a tiny subspace*: gradients
+  concentrate in a few directions, the source of the gradient-consistency assumption.
+
+**Baselines used for LLMs**, OTB's competitors:
+- Schulman et al. (2015, 2017), [GAE and PPO](#ppo-proximal-policy-optimisation): a learned value
+  baseline, which the paper calls hard to train for LLMs.
+- [ReMax](#remax) (Li et al., 2023): greedy-answer baseline.
+- [GRPO](#grpo) (Shao et al., 2024) and [RLOO](#rloo) (Ahmadian et al., 2024): group-mean baselines.
+- [GSPO](#gspo-a-ratio-per-sequence) (Zheng et al., 2025): sequence-level ratios, cited as another group method.
+- [OPO](#opo-and-passk) (Hao et al., 2025): optimal baseline with length as the energy proxy,
+  the closest prior work.
+
+**Training instability and its other fixes.**
+- [TIS](#when-the-inference-engine-and-the-trainer-disagree) (Yao et al., 2025) and MIS (Liu et
+  al., 2025, *When speed kills stability*): importance-sampling fixes for the gap between rollout
+  and training engines, treated as baselines in the experiments. OTB's argument is that collapse is
+  also a variance problem, not only a mismatch problem; the mismatch itself is the subject of [Why
+  Rollout and Training Disagree](/blog/train-rollout-mismatch-rl-kernel/).
+- Li et al. (2025), *Trust region masking for long-horizon LLM RL* (arXiv 2512.23075), from many of
+  the same authors: masks tokens that leave a trust region.
+- Yaxiang et al. (2025, as the paper cites it), *Beyond precision: why training-inference mismatch
+  is an optimization problem and how simple LR scheduling fixes it*: learning-rate decay as a
+  variance fix.
+
+**Tasks and models.** DeepSeek-R1 (Guo et al., 2025) and SimpleRL-Zoo (Zeng et al., 2025)
+motivate RL for reasoning; Search-R1 (Jin et al., 2025) and SimpleTIR (Xue et al., 2025) are the
+agentic and tool-use settings, SimpleTIR being the multi-turn baseline, which filters out
+invalid trajectories for stability; the Qwen and Llama 3 reports are cited for RMSNorm in the
+proxy's justification.
+
+## A toy run
+
+To see these algorithms behave, I trained a tiny policy with each of them. The "language model" is a
+table of logits: given a target number (the prompt, 5 to 13) and the digits written so far, it
+chooses the next token from 0, 1, 2, 3 and `<eos>`, up to six tokens. The reward is 1 if the digits
+sum to the target and the answer ended with `<eos>`. The initial policy is random with a slight
+preference against stopping, and solves about 2% of prompts.
+
+Each step samples 16 prompts × 8 answers, splits them into two mini-batches (so the second one is
+slightly off-policy and the clip matters) and uses Adam with learning rate 0.03. Curves are the mean
+of five seeds with a 9-step trailing average.<Sidenote>The script is a 200-line PyTorch file run on
+CPU; each run takes about a second. PPO uses a tabular critic with GAE (λ = 0.95). DAPO here is
+clip-higher (0.2 / 0.28), token-mean and dynamic sampling with up to three refill rounds; it has
+no overlong penalty since no answer can exceed six tokens. With plain SGD instead of Adam the
+ranking changes, because GRPO's division by the std then acts as a larger learning rate; Adam's
+per-parameter normalisation removes most of that effect.</Sidenote>
+
+<LineChart
+	x={toySteps}
+	series={toySeries(["REINFORCE", "RLOO", "GRPO", "Dr. GRPO", "PPO (critic)", "GRPO + dynamic sampling", "DAPO"], "reward")}
+	title="Mean reward of each step's samples"
+	xLabel="training step"
+	yLabel="mean reward"
+	height={300}
+/>
+
+Three things stand out.
+
+**Early on, almost every group is silent.** With a 2% success rate and 8 answers per prompt, the
+chance that a group has no correct answer is $0.98^8 = 0.85$; the measured share of zero-variance
+groups at step 1 is 0.88. Those groups give GRPO, RLOO and Dr. GRPO nothing to learn from. The share
+falls to about 0.33 by step 75 and climbs back to 0.7–0.8 as most groups become all-correct.
+
+<LineChart
+	x={toySteps}
+	series={toySeries(["GRPO", "PPO (critic)", "GRPO + dynamic sampling"], "zeroFrac")}
+	title="Share of prompt groups whose 8 rewards are all equal (zero advantage)"
+	xLabel="training step"
+	yLabel="share of groups"
+	height={240}
+/>
+
+**Per step, dynamic sampling wins clearly.** Refilling the batch with informative groups takes
+GRPO from 0.19 to 0.36 mean reward at step 50 and from 0.90 to 0.98 at step 150. DAPO, which adds
+clip-higher and token-mean to it, lands at 0.96. The other five methods are within a few points of
+each other on this easy task.
+
+**Per generated answer, it loses.** Dynamic sampling generated 53,000 answers in 150 steps against
+19,200 for the others. At equal generation budget it is behind: at 12,800 answers GRPO has reached
+0.71 and GRPO with dynamic sampling 0.13. Whether dynamic sampling pays depends on what is
+expensive. In large-scale training the optimiser step and weight sync are expensive too, and
+generation is spread over many engines, so trading generation for fuller batches often pays; in
+this toy, generation is the only cost.
+
+<LineChart
+	x={() => Array.from({ length: 193 }, (_, i) => i / 10)}
+	series={toyByGenerated(["GRPO", "PPO (critic)", "GRPO + dynamic sampling", "DAPO"])}
+	title="Mean reward against answers generated"
+	xLabel="answers generated (thousands)"
+	yLabel="mean reward"
+	height={260}
+/>
+
+## Offline preference optimisation
+
+The online methods sample from the current policy at every step. **Offline** methods train on a
+fixed dataset of preference pairs, with no generation, no reward model and no critic in the loop.
+They are cheaper and simpler, at the price of learning from answers the current model may no longer
+write. The figure compares what each family needs.
+
+<PreferenceAlgorithms initial="dpo" />
+
+### DPO
+
+**Direct preference optimisation** (DPO; Rafailov et al., 2023) starts from the KL-regularised
+optimum above and solves it for the reward:
+
+$$
+r(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x).
+$$
+
+Substituted into the Bradley–Terry model, the intractable $\beta \log Z(x)$ appears in both
+rewards and cancels in the difference. Writing $h_\theta(y) = \log \pi_\theta(y \mid x) - \log
+\pi_{\text{ref}}(y \mid x)$ for the policy's log-ratio on a whole answer, the loss is
+
+$$
+L_{\text{DPO}} = -\log \sigma\big( \beta\, [\, h_\theta(y_w) - h_\theta(y_l) \,] \big).
+$$
+
+Its gradient is $-\beta\, \sigma(-\beta \Delta)\, [\nabla \log \pi_\theta(y_w) - \nabla \log
+\pi_\theta(y_l)]$ with $\Delta = h_\theta(y_w) - h_\theta(y_l)$: raise the chosen answer, lower the
+rejected one, with a weight $\sigma(-\beta\Delta)$ that is large when the model still ranks them
+wrongly and fades as the margin grows.
+
+Worked example with sequence log-probabilities $\log \pi_\theta(y_w) = -12$,
+$\log \pi_\theta(y_l) = -15$, $\log \pi_{\text{ref}}(y_w) = -12.5$, $\log \pi_{\text{ref}}(y_l) = -14$
+and $\beta = 0.1$: $h(y_w) = 0.5$, $h(y_l) = -1.0$, the margin is $0.1 \times 1.5 = 0.15$, the loss
+$-\log \sigma(0.15) = 0.621$, and the gradient weight $\beta\,\sigma(-0.15) = 0.046$.
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => -6 + i * 0.1)}
+	series={[
+		{ name: "DPO loss −log σ(m)", fn: (m) => Math.log1p(Math.exp(-m)) },
+		{ name: "gradient weight σ(−m)", fn: (m) => 1 / (1 + Math.exp(m)) },
+	]}
+	title="DPO loss and gradient weight against the scaled margin m = βΔ"
+	xLabel="m = β (h(y_w) − h(y_l))"
+	height={240}
+/>
+
+### IPO, KTO, SimPO and ORPO
+
+Four variants change one assumption each. The examples reuse the numbers above.
+
+- **IPO** (Azar et al., 2023) replaces the logistic loss, which keeps pushing the margin towards
+  infinity on deterministic preferences, with a squared loss towards a fixed target:
+  $(h(y_w) - h(y_l) - \tfrac{1}{2\tau})^2$. With $\tau = 0.1$ the target margin is 5 and the loss
+  $(1.5 - 5)^2 = 12.25$.
+- **KTO** (Ethayarajh et al., 2024) needs no pairs, only answers labelled good or bad. A good answer's
+  loss is $1 - \sigma(\beta(h(y) - z_{\text{ref}}))$, where $z_{\text{ref}}$ is a batch estimate of
+  the KL to the reference; with $z_{\text{ref}} = 0.2$ the chosen answer above has loss
+  $1 - \sigma(0.03) = 0.493$.
+- **SimPO** (Meng et al., 2024) drops the reference model and uses the *average* token
+  log-probability with a margin $\gamma$:
+  $-\log \sigma\big( \tfrac{\beta}{|y_w|} \log \pi_\theta(y_w) - \tfrac{\beta}{|y_l|} \log
+  \pi_\theta(y_l) - \gamma \big)$. With lengths 20 and 30, $\beta = 2$ and $\gamma = 0.5$:
+  $2(-0.6) - 2(-0.5) - 0.5 = -0.7$ and a loss of 1.103. Per token the chosen answer is *less*
+  likely than the rejected one, so SimPO pushes hard even though DPO's margin was positive.
+- **ORPO** (Hong et al., 2024) adds an odds-ratio penalty to the SFT loss, so preference learning and
+  fine-tuning happen in one stage with no reference model:
+  $L_{\text{SFT}} - \lambda \log \sigma\big(\log \tfrac{\text{odds}(y_w)}{\text{odds}(y_l)}\big)$
+  with $\text{odds}(y) = p / (1 - p)$ of the average per-token probability $p$. Here
+  $p_w = e^{-0.6}$, $p_l = e^{-0.5}$, the log odds ratio is $-0.237$ and the penalty $0.819$.
+
+## How verl runs it
+
+verl (Volcano Engine RL; Sheng et al., 2024, the HybridFlow paper) is the most widely used open
+framework for LLM RL. Its design separates *what the algorithm does* from *where the computation
+runs*.
+
+### A single controller over many workers
+
+The algorithm is ordinary Python running in one process, the **single controller**. Each model
+(actor, reference, critic, reward model) is a **worker group**: one process per GPU running FSDP or
+Megatron in SPMD style. The controller calls methods on worker groups as if they were local objects;
+each call is split across the workers, run in parallel and gathered. Click the boxes.
+
+<BoxDiagram nodes={verlNodes} edges={verlEdges} selected="ctl" title="verl's components (v1 trainer)" />
+
+### Remote methods: @register and dispatch
+
+A worker method becomes callable from the controller through the `@register` decorator. Its
+**dispatch mode** says how arguments are split and results gathered. From
+[`engine_workers.py`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/workers/engine_workers.py#L490):
+
+```python
+class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)          # same arguments to every rank
+    def init_model(self): ...
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    def compute_log_prob(self, data: TensorDict) -> TensorDict: ...
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    def update_actor(self, data: TensorDict) -> TensorDict: ...
+```
+
+`ONE_TO_ALL` copies the arguments to every rank. The `nd_compute` mode asks each worker for its
+place in the device mesh, splits the batch by **data-parallel rank** (all tensor- and
+pipeline-parallel ranks of one replica get the same shard), and gathers results only from one rank
+per replica. On the controller side, the worker group generates a function per registered method
+([`func_generator`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/single_controller/ray/base.py#L51)):
+
+```python
+def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, blocking):
+    class Functor:
+        def __call__(this, *args, **kwargs):
+            args, kwargs = dispatch_fn(self, *args, **kwargs)   # split per rank
+            output = execute_fn(method_name, *args, **kwargs)  # Ray remote call on each worker
+            if blocking:
+                output = ray.get(output)
+            output = collect_fn(self, output)                  # gather
+            return output
+```
+
+In the v1 trainer the batch itself lives in **TransferQueue**, a distributed key–value store, and
+the controller passes only keys (`KVBatchMeta`); workers read and write their shards directly.
+
+### One training step
+
+`PPOTrainer._step_once` is the algorithm. Trimmed from
+[`trainer_base.py`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/trainer/ppo/v1/trainer_base.py#L677):
+
+```python
+def _step_once(self, metrics, timing_raw, sample_batch_size):
+    batch, off_policy_metrics, _ = self._sample_replay(...)   # 1. rollouts (prompts × n)
+    self.on_sample_end()                                    #    sync trainer: sleep engines
+    if self.reward_loop_manager.reward_loop_worker_handles is None:
+        batch = self._compute_reward_colocate(batch)        # 2. reward, if not done in rollout
+    batch = self._balance_batch(batch)                      # 3. balance tokens across DP ranks
+    batch = self._compute_old_log_prob(batch)               # 4. log π_old (+ entropy)
+    if self.use_reference_policy:
+        batch = self._compute_ref_log_prob(batch)           # 5. log π_ref
+    if self.use_critic:
+        batch = self._compute_values(batch)                 # 6. V(s_t)
+    batch = self._compute_advantage(batch)                  # 7. advantages, returns
+    if self.use_critic:
+        batch = self._update_critic(batch)                  # 8. value loss
+    if self.config.trainer.critic_warmup <= self.global_steps:
+        batch = self._update_actor(batch)                   # 9. policy loss
+    return batch
+```
+
+After the step, `on_step_end` pushes the new weights to the rollout engines. Step through one
+iteration across the components:
+
+<SequenceSteps participants={verlStepParticipants} messages={verlStepMessages} title="One verl step (sync trainer, GRPO or PPO)" />
+
+### Advantages: a registry
+
+Advantage estimators are plain functions registered by name. `_compute_advantage` reads the fields
+it needs from TransferQueue, optionally applies the KL penalty to the rewards, and calls the
+function named by `algorithm.adv_estimator`. GRPO, from
+[`core_algos.py`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/trainer/ppo/core_algos.py#L268),
+with the docstring removed:
+
+```python
+@register_adv_est(AdvantageEstimator.GRPO)
+def compute_grpo_outcome_advantage(token_level_rewards, response_mask, index,
+                                   epsilon=1e-6, norm_adv_by_std_in_grpo=True, config=None):
+    scores = token_level_rewards.sum(dim=-1)          # one score per response
+    id2score, id2mean, id2std = defaultdict(list), {}, {}
+    with torch.no_grad():
+        for i in range(scores.shape[0]):
+            id2score[index[i]].append(scores[i])      # group by prompt uid
+        for idx in id2score:
+            if len(id2score[idx]) == 1:
+                id2mean[idx], id2std[idx] = torch.tensor(0.0), torch.tensor(1.0)
+            else:
+                t = torch.stack(id2score[idx])
+                id2mean[idx], id2std[idx] = torch.mean(t), torch.std(t)   # unbiased std
+        for i in range(scores.shape[0]):
+            if norm_adv_by_std_in_grpo:
+                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+            else:                                     # Dr. GRPO
+                scores[i] = scores[i] - id2mean[index[i]]
+        scores = scores.unsqueeze(-1) * response_mask # copy to every response token
+    return scores, scores
+```
+
+`index` is the prompt's `uid`, shared by its $n$ responses. Adding an estimator means writing a
+function with `@register_adv_est("my_name")`; the same registry pattern exists for policy losses
+(`@register_policy_loss`), which is how `gspo`, `cispo`, `clip_cov`, `kl_cov`, `geo_mean` and others
+are selected with `actor.policy_loss.loss_mode`.
+
+### The loss, on the workers
+
+`update_actor` lands in `TrainingWorker.train_mini_batch`, which cuts the shard into mini-batches of
+`ppo_mini_batch_size × rollout.n` sequences, runs `ppo_epochs` passes, and takes one optimiser step
+per mini-batch. Each micro-batch's forward output goes to
+[`ppo_loss`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/workers/utils/losses.py#L57),
+which assembles the objective (trimmed):
+
+```python
+def ppo_loss(config, model_output, data, dp_group=None):
+    log_prob = no_padding_2_padding(model_output["log_probs"], data)
+    # global batch sizes so the loss does not depend on how the batch was sharded
+    config.global_batch_info["dp_size"] = data["dp_size"]
+    config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
+    config.global_batch_info["global_batch_size"] = data["global_batch_size"]
+
+    policy_loss_fn = get_policy_loss_fn(config.policy_loss.get("loss_mode", "vanilla"))
+    pg_loss, pg_metrics = policy_loss_fn(
+        old_log_prob=data["old_log_probs"], log_prob=log_prob, advantages=data["advantages"],
+        response_mask=response_mask, loss_agg_mode=config.loss_agg_mode, config=config,
+        rollout_is_weights=data.get("rollout_is_weights", None))
+    policy_loss = pg_loss
+    if entropy is not None:                       # optional entropy bonus
+        policy_loss -= config.entropy_coeff * agg_loss(entropy, response_mask, ...)
+    if config.use_kl_loss:                        # GRPO-style KL in the loss
+        kld = kl_penalty(logprob=log_prob, ref_logprob=data["ref_log_prob"],
+                         kl_penalty=config.kl_loss_type)
+        policy_loss += agg_loss(kld, response_mask, ...) * config.kl_loss_coef
+    return policy_loss, metrics
+```
+
+The vanilla policy loss is the clipped objective with dual clip, written as a loss (negated), from
+[`compute_policy_loss_vanilla`](https://github.com/volcengine/verl/blob/bb7ae42ac4a935d43973ac60b1470db97e08dc49/verl/trainer/ppo/core_algos.py#L1311):
+
+```python
+negative_approx_kl = torch.clamp(log_prob - old_log_prob, min=-20.0, max=20.0)
+ratio = torch.exp(negative_approx_kl)
+pg_losses1 = -advantages * ratio
+pg_losses2 = -advantages * torch.clamp(ratio, 1 - cliprange_low, 1 + cliprange_high)
+clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)      # = −min(rA, clip(r)A)
+pg_losses3 = -advantages * clip_ratio_c                      # dual clip
+clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
+pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
+if rollout_is_weights is not None:                           # rollout correction (TIS etc.)
+    pg_losses = pg_losses * rollout_is_weights
+pg_loss = agg_loss(loss_mat=pg_losses, loss_mask=response_mask,
+                   loss_agg_mode=loss_agg_mode, **config.global_batch_info)
+```
+
+The `global_batch_info` matters. With data parallelism every rank sees only its shard, and a
+`token-mean` computed per rank would weight a rank with short answers more. verl divides by the
+token count of the *global* mini-batch and multiplies by `dp_size` (because data-parallel gradient
+averaging divides by it again), so the loss is the same however the batch was split.
+
+### Hybrid engine: sleep and wake
+
+In the default synchronous trainer the rollout engines and the training engine share the same GPUs.
+After sampling, `sleep_replicas` frees the engines' weights and KV cache; after the update,
+`update_weights` wakes them and copies the new weights in. When both live in the same process
+group the copy is local (CUDA IPC); separate pools use NCCL, NIXL or Mooncake through the
+checkpoint engine. The asynchronous trainers (`trainer_colocate_async`, `trainer_separate_async`)
+overlap rollout and training at the cost of using slightly stale weights for rollout, which is
+where the rollout corrections above earn their keep.
+
+### Choosing an algorithm in verl
+
+| algorithm | settings (Hydra overrides) |
+| --- | --- |
+| PPO | `algorithm.adv_estimator=gae`, a `critic` section, `algorithm.use_kl_in_reward=True` for RLHF |
+| GRPO | `algorithm.adv_estimator=grpo`, `actor_rollout_ref.rollout.n=G`, `actor.use_kl_loss=True`, `actor.kl_loss_type=low_var_kl` |
+| Dr. GRPO | GRPO + `algorithm.norm_adv_by_std_in_grpo=False`, `actor.loss_agg_mode=seq-mean-token-sum-norm`, no KL |
+| DAPO | `actor.clip_ratio_low=0.2`, `actor.clip_ratio_high=0.28`, `actor.loss_agg_mode=token-mean`, `algorithm.filter_groups.enable=True`, the `dapo` reward manager with an overlong buffer |
+| GSPO / CISPO | `actor.policy_loss.loss_mode=gspo` (or `cispo`) |
+| RLOO, REINFORCE++, ReMax, OPO | `algorithm.adv_estimator=rloo` (or `reinforce_plus_plus`, `remax`, `opo`) |
+| OTB | `algorithm.adv_estimator=optimal_token_baseline` (or `tir_optimal_token_baseline`), `actor.calculate_sum_pi_squared=True` |
+| rollout correction | `algorithm.rollout_correction.rollout_is=token` (or `sequence`), `rollout_is_threshold=2.0`, `bypass_mode` |
+
+Defaults worth knowing (`actor.yaml`, `ppo_trainer.yaml`): `clip_ratio=0.2`, `clip_ratio_c=3.0`,
+`loss_agg_mode=token-mean`, `ppo_epochs=1`, `kl_loss_coef=0.001`, `gamma=1.0`, `lam=1.0`,
+`adv_estimator=gae`.
+
+## How miles runs it
+
+miles (RadixArk) is an RL framework built on SGLang for rollout and Megatron-LM for training (FSDP2
+and torchtitan backends also exist). It grew out of [slime](https://github.com/THUDM/slime), the RL framework from Zhipu AI
+(THUDM), as its NOTICE file records. Its emphasis is large models: MoE routing replay, low-precision training, fault tolerance
+and fast weight updates for trillion-parameter models.
+
+### Architecture
+
+miles has no general-purpose controller abstraction. A short async driver script, `train.py`, owns
+the loop and calls a rollout executor, an inference controller for the SGLang fleet, and Ray actor
+groups that run Megatron. Click the boxes.
+
+<BoxDiagram nodes={milesNodes} edges={milesEdges} selected="drv" title="miles's components" />
+
+### The training loop
+
+The whole loop fits on a screen. Trimmed from
+[`train.py`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/train.py#L112):
+
+```python
+for rollout_id in range(args.start_rollout_id, args.num_rollout):
+    await inference_controller.prepare_rollout(rollout_id)
+    rollout_data_pack = await rollout_executor.get(rollout_id)      # generate + reward + filter
+
+    if args.offload_rollout:                                         # colocated: free engine memory
+        await inference_controller.offload(tags=offload_tags)
+
+    if args.use_critic:                                              # PPO: critic first
+        values = await critic_model.train(rollout_id, rollout_data_pack)
+        await actor_model.train(rollout_id, rollout_data_pack, external_data=values)
+    else:                                                            # GRPO, GSPO, REINFORCE++
+        await actor_model.train(rollout_id, rollout_data_pack)
+
+    if should_run_periodic_action(rollout_id, args.save_interval, ...):
+        await save(rollout_id)
+    await offload_train()
+    await inference_controller.onload_weights()
+    await update_weights(args, actor_model, rollout_executor, inference_controller,
+                         rollout_id=rollout_id)                     # push θ to SGLang
+    await inference_controller.onload_kv()
+```
+
+`train_async.py` runs the next rollout while the current step trains, so rollouts lag the weights
+by one step (or more, under `--fully-async`).
+
+<SequenceSteps participants={milesStepParticipants} messages={milesStepMessages} title="One miles iteration (colocated, GRPO)" />
+
+### Rollout: generation, filters and the advantage
+
+The default rollout function keeps submitting groups to SGLang until it has `rollout_batch_size`
+groups that pass the filter. From
+[`generate_rollout_async`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/rollout/sglang_rollout.py#L497)
+(trimmed):
+
+```python
+target_data_size = args.rollout_batch_size
+data = []
+while len(data) < target_data_size:
+    while state.remaining_batch_size < target_data_size:
+        samples = data_source(args.over_sampling_batch_size)   # over-sample prompts
+        state.submit_generate_tasks(samples)                   # n_samples_per_prompt each
+    done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
+    for task in done:
+        group = task.result()                                  # generated and rewarded
+        filter_output = apply_preput_filters(args, dynamic_filter, group, ...)
+        if not filter_output.keep:                             # e.g. zero reward std (DAPO)
+            state.remaining_batch_size -= 1
+            continue
+        if len(data) < target_data_size:
+            data.append(group)
+```
+
+Each request asks SGLang for `return_logprob: True`, so every token comes with the engine's
+log-probability, which TIS and `--use-rollout-logprobs` need. With
+`--dynamic-sampling-filter-path miles.rollout.filter_hub.common_filters.apply_reward_nonzero_std_filter`
+this is DAPO's dynamic sampling.
+
+A notable difference from verl: for GRPO and GSPO, miles **normalises rewards on the rollout side**,
+when converting samples to training data, in
+[`_normalize_rewards_by_rollout`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/ray/rollout/train_data_conversion.py#L334)
+(trimmed):
+
+```python
+rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
+normalized_rollout_rewards = rollout_rewards - rollout_rewards.mean()
+if (args.advantage_estimator in ["grpo", "gspo"] and args.grpo_std_normalization
+        and len(rollout_rewards) > 1 and not length_only):
+    rollout_std = rollout_rewards.std()
+    if rollout_std > 0:
+        normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
+```
+
+The guard `length_only` skips the std division when every answer in the group is correct and only a
+length penalty separates them, so tiny penalties are not blown up to full-size advantages. On the
+training side the GRPO "estimator" is then just a broadcast
+([`get_grpo_returns`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/loss/hub/math_utils.py#L552)):
+
+```python
+def get_grpo_returns(rewards, kl):
+    returns = []
+    for i in range(len(rewards)):
+        returns.append(torch.ones_like(kl[i]) * rewards[i])
+    return returns
+```
+
+### Training: reference swap, advantages, loss
+
+On each Megatron rank, `_train_actor` computes everything the loss needs before the first optimiser
+step, because advantages may be normalised over the whole rollout. The reference model is not a
+separate set of GPUs: its weights are backed up in CPU memory and swapped into the same Megatron
+model for one forward pass. Trimmed from
+[`actor.py`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/megatron_utils/actor.py#L783):
+
+```python
+if "ref" in self.weights_backuper.backup_tags:
+    self._switch_model("ref")                                 # copy ref weights in
+    rollout_data.update(self._compute_log_prob(data_iterator, ..., store_prefix="ref_"))
+self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
+if not skip_actor_forward_only and (not self.args.use_rollout_logprobs or ...):
+    rollout_data.update(self._compute_log_prob(data_iterator, ..., store_prefix=""))  # π_old
+compute_advantages_and_returns(self.args, rollout_data)       # KL, estimator, optional whitening
+train_step_outcome = train(self.args, rollout_id, self.model, self.optimizer, ...)
+```
+
+`--skip-actor-forward-only` skips the π_old pass when it would be redundant: with one optimiser step
+per rollout, π_old equals π_θ at the start of the step and the ratio is exactly 1.
+
+The loss is
+[`policy_loss_function`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/loss/hub/losses.py#L81).
+Its core is the same clipped objective as verl's, but miles expresses it with
+`ppo_kl = old_log_probs − log_probs` ([`compute_policy_loss`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/loss/hub/math_utils.py#L255)):
+
+```python
+def compute_policy_loss(ppo_kl, advantages, eps_clip, eps_clip_high, eps_clip_c=None):
+    ratio = _safe_exp_neg_ppo_kl(ppo_kl)                    # exp(log π − log π_old)
+    pg_losses1 = -ratio * advantages
+    pg_losses2 = -ratio.clamp(1 - eps_clip, 1 + eps_clip_high) * advantages
+    clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
+    clipfrac = torch.gt(pg_losses2, pg_losses1).float()
+    if eps_clip_c is not None:                              # dual clip, off by default
+        pg_losses3 = -eps_clip_c * advantages
+        clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
+        pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
+    else:
+        pg_losses = clip_pg_losses1
+    return pg_losses, clipfrac
+```
+
+Around it, `policy_loss_function` adds the variants from earlier sections:
+
+- **GSPO**: with `--advantage-estimator gspo`, `ppo_kl` is replaced by the per-sequence mean
+  log-ratio (gathered across context-parallel ranks first) and broadcast to every token, so the ratio
+  is GSPO's $s_i$ ([`compute_gspo_kl`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/loss/hub/math_utils.py#L225)).
+- **OPSM**: `--use-opsm` masks negative-advantage sequences whose mean log-ratio exceeds `--opsm-delta`.
+- **TIS**: `--use-tis` multiplies by `clamp(exp(log π_train − log π_rollout), tis_clip_low, tis_clip)`
+  ([`truncated_importance_sampling`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/loss/hub/corrections.py#L25)); a custom function (e.g. IcePop or MIS) can replace it.
+- **Entropy and KL**: `- entropy_coef · entropy` and `+ kl_loss_coef · KL(π_θ ‖ π_ref)`, with
+  `--use-unbiased-kl` multiplying the KL by the importance ratio (from DeepSeek-V3.2).
+- It also logs `train_rollout_logprob_abs_diff` and a $k_3$ estimate of KL(rollout ‖ train), the
+  numbers to watch for engine mismatch.
+
+### Loss normalisation in miles
+
+Per-token losses are reduced by `sum_of_sample_mean`: each sample's masked token *mean*, summed over
+the micro-batch, and later divided by the global number of samples
+([`get_sum_of_sample_mean`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/data/context_parallel.py#L248)).
+That is verl's `seq-mean-token-mean`, the length-biased mode. Megatron's `--calculate-per-token-loss`
+switches to token-level normalisation (DAPO's choice), and
+`--custom-pg-loss-reducer-function-path` plugs in another reducer; the repository ships a Dr. GRPO
+reducer in `examples/experimental/DrGRPO`.
+
+### Weight updates
+
+After training, the new weights must reach every SGLang engine.
+[`get_weight_transfer_protocol`](https://github.com/radixark/miles/blob/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59/miles/backends/training_utils/weight_update/protocol.py#L80)
+picks the mechanism: with `--colocate`, CUDA IPC handles let an engine read the trainer's tensors on
+the same GPU without a copy over the network; otherwise the weights are broadcast over NCCL (one
+group per pipeline stage, sent by the rank with DP = TP = 0), sent point-to-point over RDMA, or
+shipped as on-disk deltas. Megatron's sharded parameters are first converted to the Hugging Face
+layout SGLang expects, in buckets so the peak memory stays bounded.
+
+### Choosing an algorithm in miles
+
+| algorithm | flags |
+| --- | --- |
+| GRPO | `--advantage-estimator grpo --n-samples-per-prompt G`, optionally `--use-kl-loss --kl-loss-coef … --kl-loss-type low_var_kl` |
+| Dr. GRPO | GRPO + `--disable-grpo-std-normalization` and the Dr. GRPO pg-loss reducer |
+| DAPO | `--eps-clip 0.2 --eps-clip-high 0.28`, `--dynamic-sampling-filter-path …apply_reward_nonzero_std_filter`, `--over-sampling-batch-size`, per-token loss |
+| GSPO | `--advantage-estimator gspo` with small `--eps-clip` / `--eps-clip-high` |
+| PPO | `--advantage-estimator ppo` (turns on the critic), `--kl-coef` for KL in the reward, `--gamma`, `--lambd` |
+| REINFORCE++ | `--advantage-estimator reinforce_plus_plus` (or `reinforce_plus_plus_baseline`) |
+| off-policy fixes | `--use-tis --tis-clip 2.0`, `--use-opsm --opsm-delta …`, `--use-rollout-logprobs` |
+
+Defaults (`algo.py`): `eps_clip=0.2`, `eps_clip_high=None` (same as low), no dual clip,
+`advantage_estimator=grpo`, `kl_coef=0`, `kl_loss_coef=0`, `kl_loss_type=k1`, `gamma=lambd=1.0`.
+
+### verl and miles side by side
+
+| | verl | miles |
+| --- | --- | --- |
+| control | single-controller trainer class, worker groups with `@register` dispatch | async driver script calling Ray actors |
+| data path | TransferQueue (keys through the controller) | object store references |
+| training backends | FSDP / FSDP2, Megatron, VeOmni, torchtitan, MindSpeed | Megatron (main), FSDP2, torchtitan |
+| rollout engines | vLLM, SGLang, TensorRT-LLM | SGLang |
+| where GRPO's advantage is computed | controller, after old/ref log-probs | rollout side (reward normalisation); trainer only broadcasts |
+| default loss aggregation | `token-mean` | per-sample mean (`seq-mean-token-mean`) |
+| default dual clip | on (`c = 3`) | off |
+| reference model | separate worker group, or base model with LoRA off | CPU weight backup swapped into the actor |
+| algorithm breadth | 14 advantage estimators, 12+ policy losses | 5 estimators, hooks for custom losses and reducers |
+
+## Summary
+
+- An LLM is a policy over tokens; RL raises the log-probability of each token in proportion to its
+  answer's **advantage**, the reward minus a baseline. The baseline does not bias the gradient but
+  decides how noisy it is.
+- PPO reuses each batch with an **importance ratio** and **clips** it so a token stops receiving
+  gradient once it has moved 20%; a **critic** with **GAE** gives per-token advantages.
+- **Value functions** say how good a prefix ($V$) or a next token ($Q$) is; their difference is the
+  advantage. LLM RL estimates it with a critic or with sampled groups rather than by Q-learning.
+- Critic-free methods take the baseline from **other answers to the same prompt** (GRPO, RLOO,
+  Dr. GRPO), a greedy answer (ReMax) or batch statistics (REINFORCE++). Groups whose rewards all
+  agree carry no signal.
+- At scale, small choices dominate: the **loss aggregation** mode biases length, symmetric clipping
+  collapses entropy (DAPO's **clip-higher**), per-token ratios are noisy (GSPO's **sequence
+  ratio**), clipped gradients silence rare tokens (**CISPO**), and the inference engine and trainer
+  disagree (**TIS**, **IcePop**, **OPSM**). The **Optimal Token Baseline** weights each answer by the
+  gradient energy it has accumulated, computed from forward-pass probabilities, and gives every
+  token its own baseline.
+- verl and miles implement the same loop (rollout, score, advantage, update, sync) with different
+  structure: verl as a single controller over SPMD worker groups with registries of estimators and
+  losses, miles as a lean driver over SGLang and Megatron tuned for very large models.
+
+## References
+
+- R. J. Williams, [Simple statistical gradient-following algorithms for connectionist reinforcement learning](https://link.springer.com/article/10.1007/BF00992696), 1992 (REINFORCE).
+- J. Schulman et al., [High-Dimensional Continuous Control Using Generalized Advantage Estimation](https://arxiv.org/abs/1506.02438), 2016.
+- J. Schulman et al., [Proximal Policy Optimization Algorithms](https://arxiv.org/abs/1707.06347), 2017.
+- D. Ye et al., [Mastering Complex Control in MOBA Games with Deep Reinforcement Learning](https://arxiv.org/abs/1912.09729), 2020 (dual-clip PPO).
+- D. Ziegler et al., [Fine-Tuning Language Models from Human Preferences](https://arxiv.org/abs/1909.08593), 2019.
+- L. Ouyang et al., [Training language models to follow instructions with human feedback](https://arxiv.org/abs/2203.02155), 2022.
+- Z. Li et al., [ReMax: A Simple, Effective, and Efficient Reinforcement Learning Method for Aligning Large Language Models](https://arxiv.org/abs/2310.10505), 2023.
+- A. Ahmadian et al., [Back to Basics: Revisiting REINFORCE Style Optimization for Learning from Human Feedback in LLMs](https://arxiv.org/abs/2402.14740), 2024 (RLOO).
+- Z. Shao et al., [DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models](https://arxiv.org/abs/2402.03300), 2024 (GRPO).
+- DeepSeek-AI, [DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning](https://arxiv.org/abs/2501.12948), 2025.
+- J. Hu, [REINFORCE++: A Simple and Efficient Approach for Aligning Large Language Models](https://arxiv.org/abs/2501.03262), 2025.
+- Z. Liu et al., [Understanding R1-Zero-Like Training: A Critical Perspective](https://arxiv.org/abs/2503.20783), 2025 (Dr. GRPO).
+- Q. Yu et al., [DAPO: An Open-Source LLM Reinforcement Learning System at Scale](https://arxiv.org/abs/2503.14476), 2025.
+- C. Zheng et al., [Group Sequence Policy Optimization](https://arxiv.org/abs/2507.18071), 2025.
+- MiniMax, [MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention](https://arxiv.org/abs/2506.13585), 2025 (CISPO).
+- Y. Hao et al., [On-Policy RL with Optimal Reward Baseline](https://arxiv.org/abs/2505.23585), 2025 (OPO).
+- Z. Chen et al., [Pass@k Training for Adaptively Balancing Exploration and Exploitation](https://arxiv.org/abs/2503.19595), 2025.
+- F. Yao et al., [Your Efficient RL Framework Secretly Brings You Off-Policy RL Training](https://fengyao.notion.site/off-policy-rl), 2025 (TIS).
+- J. Schulman, [Approximating KL Divergence](http://joschu.net/blog/kl-approx.html), 2020.
+- C. J. C. H. Watkins, *Learning from Delayed Rewards*, PhD thesis, Cambridge, 1989 (Q-learning).
+- C. Snell et al., [Offline RL for Natural Language Generation with Implicit Language Q Learning](https://arxiv.org/abs/2206.11871), 2022 (ILQL).
+- R. Rafailov et al., [From r to Q*: Your Language Model is Secretly a Q-Function](https://arxiv.org/abs/2404.12358), 2024.
+- Y. Li, J. Xu, Z. Li et al., [The Optimal Token Baseline: Variance Reduction for Long-Horizon LLM-RL](https://arxiv.org/abs/2602.07078), ICML 2026.
+- L. Weaver and N. Tao, [The Optimal Reward Baseline for Gradient-Based Reinforcement Learning](https://arxiv.org/abs/1301.2315), UAI 2001.
+- E. Greensmith, P. L. Bartlett and J. Baxter, [Variance Reduction Techniques for Gradient Estimates in Reinforcement Learning](https://www.jmlr.org/papers/v5/greensmith04a.html), JMLR 2004.
+- J. Peters and S. Schaal, [Reinforcement learning of motor skills with policy gradients](https://doi.org/10.1016/j.neunet.2008.02.003), Neural Networks 2008.
+- G. Gur-Ari, D. A. Roberts and E. Dyer, [Gradient Descent Happens in a Tiny Subspace](https://arxiv.org/abs/1812.04754), 2018.
+- Z. Xue et al., [SimpleTIR: End-to-End Reinforcement Learning for Multi-Turn Tool-Integrated Reasoning](https://arxiv.org/abs/2509.02479), 2025.
+- R. Rafailov et al., [Direct Preference Optimization: Your Language Model is Secretly a Reward Model](https://arxiv.org/abs/2305.18290), 2023.
+- M. G. Azar et al., [A General Theoretical Paradigm to Understand Learning from Human Preferences](https://arxiv.org/abs/2310.12036), 2023 (IPO).
+- K. Ethayarajh et al., [KTO: Model Alignment as Prospect Theoretic Optimization](https://arxiv.org/abs/2402.01306), 2024.
+- Y. Meng, M. Xia and D. Chen, [SimPO: Simple Preference Optimization with a Reference-Free Reward](https://arxiv.org/abs/2405.14734), 2024.
+- J. Hong, N. Lee and J. Thorne, [ORPO: Monolithic Preference Optimization without Reference Model](https://arxiv.org/abs/2403.07691), 2024.
+- G. Sheng et al., [HybridFlow: A Flexible and Efficient RLHF Framework](https://arxiv.org/abs/2409.19256), 2024 (verl).
+- verl source at [bb7ae42](https://github.com/volcengine/verl/tree/bb7ae42ac4a935d43973ac60b1470db97e08dc49); miles source at [aa39f1d](https://github.com/radixark/miles/tree/aa39f1daaf6432b8dfc8c91d1db40d6b83ab7e59).

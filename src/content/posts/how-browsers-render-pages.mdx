@@ -1,0 +1,1728 @@
+---
+title: "From HTML to Pixels: How Chromium and V8 Render a Web Page"
+description: "Follow one small page through Chromium and V8: navigation across processes, the HTML tokenizer and tree builder, CSS matching and the cascade, LayoutNG, paint, layers, tiles, raster and the GPU compositor, then Ignition bytecode, feedback, tiering, hidden classes and inline caches. Every figure is checked against Chrome 158 or V8."
+date: 2026-12-05
+tags: [Systems, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import BytecodeSteps from "../../utils/browser/BytecodeSteps.astro";
+import LayoutSteps from "../../utils/browser/LayoutSteps.astro";
+import MapSteps from "../../utils/browser/MapSteps.astro";
+import PaintSteps from "../../utils/browser/PaintSteps.astro";
+import ParseSteps from "../../utils/browser/ParseSteps.astro";
+import StageIO from "../../utils/browser/StageIO.astro";
+import StyleExplorer from "../../utils/browser/StyleExplorer.astro";
+import TraceTimeline from "../../utils/browser/TraceTimeline.astro";
+import {
+	archEdges,
+	archNodes,
+	codeEdges,
+	codeNodes,
+	navMessages,
+	navParticipants,
+	traceEvents,
+	traceLanes,
+	traceMarkers,
+	v8Edges,
+	v8Nodes,
+} from "../../utils/browser/browserFigures";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+
+## Background
+
+You type a URL, and about a frame later a page appears. In between, the browser has
+downloaded bytes, turned them into a tree of elements, matched every element against every
+style rule, computed the position of each box and line of text, recorded drawing commands,
+split the page into layers and tiles, rasterized those tiles on the GPU and handed the result to
+the operating system. JavaScript can change any of it at any moment, so a second engine compiles
+and runs scripts in between these steps.
+
+Knowing this pipeline explains most of web performance. It is why a `<script>` in the
+`<head>` delays the first paint, why animating `transform` is smooth while animating `left` is
+not, why reading `offsetHeight` right after writing a style can be slow, and why a function
+that always sees objects of the same shape runs faster than one that does not.
+
+This post follows **one small page** through **Chromium** (the open-source browser behind Chrome
+and Edge) and **V8** (its JavaScript engine), step by step:
+
+1. the processes and threads involved, and the navigation that brings the bytes in;
+2. **parsing HTML** into the DOM, and how scripts interrupt it;
+3. **style**: parsing CSS, matching selectors and the cascade;
+4. **layout** with LayoutNG, including margin collapsing and text;
+5. **paint and compositing**: property trees, display lists, layers, tiles, raster and the GPU
+   draw, with a measured trace of the first frame;
+6. **V8**: bytecode, the interpreter, feedback, the optimising tiers, hidden classes and inline
+   caches;
+7. a map of where each step lives in the source tree.
+
+Every number in the figures was either computed by a small model that was checked against
+Chrome, or measured in Chrome itself.<Sidenote>Measurements: Chrome 158.0.8127.108 headless on an
+Apple-silicon Mac, a 320 × 240 viewport at device scale factor 1, driven over the DevTools
+protocol (DOM snapshots, computed styles, `LayerTree`, Skia picture logs and tracing). Source
+links point at Chromium commit
+[`5ff9b21`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:)
+(the 158.0.8127.108 tag) and V8 commit
+[`87d7094`](https://chromium.googlesource.com/v8/v8/+/87d7094b57ea42ac78cc43b88db46808eca9829f)
+(15.8.62.84). The bytecode experiments ran in Node 26.11.1, which ships V8 14.6; where the two V8
+versions could differ, the text says so.</Sidenote>
+
+### The running example
+
+Here is the page. It is small enough to follow by hand but has a little of everything: a style
+sheet, a class selector and a descendant selector, an element hidden with `display: none`, an
+element promoted to its own layer, and a script that changes the DOM.
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+<title>Cart</title>
+<style>
+body { margin: 0; font: 16px/20px sans-serif; }
+.card { width: 200px; margin: 16px; padding: 12px; border: 2px solid #345; }
+.card h1 { font-size: 20px; margin: 0 0 8px; }
+#total { color: #b00; font-weight: bold; }
+.hidden { display: none; }
+.badge { width: 24px; height: 24px; background: #fc0; will-change: transform; }
+</style>
+</head>
+<body>
+<div class="card">
+<h1>Cart</h1>
+<p>Total: <span id="total">0</span></p>
+<p class="hidden">Empty</p>
+<div class="badge"></div>
+</div>
+<script>
+const cart = [{ name: "pen", price: 3 }, { name: "ink", price: 4 }];
+document.getElementById("total").textContent = cart[0].price + cart[1].price;
+</script>
+</body>
+</html>
+```
+
+In a 320 × 240 window it shows a bordered card with the heading "Cart", the line "Total: **7**"
+in red (the script replaced the `0`) and a yellow square.
+
+### The pipeline at a glance
+
+Each stage below is a program with a clear contract: it takes one data structure in and hands
+another one on. Every section starts with a card that states that contract:
+
+- **Input**: the data the stage receives;
+- **Process**: what it does, in order;
+- **Code**: the functions that do it, linked to the exact line at the pinned commit;
+- **Output**: the data structure it produces for the next stage.
+
+The section then walks through the important parts of the code and shows the output for our
+page. The overview below lists all stages; click one to see its card.
+
+<StageIO />
+
+The chain is: a URL becomes a **response** (headers + byte stream), bytes become the **DOM**,
+style sheets become a **RuleSet**, DOM + RuleSet become **computed styles** and the **layout
+tree**, layout produces **fragments**, pre-paint produces **property trees**, paint produces a
+**paint artifact** (display items in chunks), layerization produces **cc layers**, the commit
+copies them to the compositor, raster produces **GPU textures**, and draw produces a
+**compositor frame** of quads, which Viz turns into pixels on the screen.
+
+## The processes and threads
+
+Chromium splits the browser into several operating-system **processes** that talk over
+**Mojo**, Chromium's message-passing system. A crash or an exploit in one process cannot read
+the memory of another, and each can run with only the permissions it needs.
+
+- The **browser process** owns the window, the tabs and the address bar, and decides which
+  process shows which site.
+- The **network service** fetches resources.
+- A **renderer process** turns one site's HTML, CSS and JavaScript into compositor frames. It
+  runs **Blink** (the rendering engine) and **V8** on its main thread, plus a **compositor thread**
+  (code in `cc/`) and **raster worker** threads. With **site isolation**, pages from different
+  sites get different renderer processes.
+- The **GPU process** owns the graphics device. Its **Viz** compositor combines frames from every
+  renderer and from the browser UI into one image per display refresh, and draws it with **Skia**,
+  the 2D graphics library.
+
+Click a box below for what it does and where its code lives.
+
+<BoxDiagram
+	nodes={archNodes}
+	edges={archEdges}
+	selected="main"
+	grid={{ cellW: 150, cellH: 50, gapX: 52, gapY: 40 }}
+	title="Processes and threads that render one tab"
+/>
+
+The split into threads matters as much as the split into processes. The **main thread** runs
+everything that can touch the DOM: parsing, scripts, style, layout and paint. It can only do one
+thing at a time, so a long script delays the next frame. The compositor thread holds a copy of
+the layers and can scroll or animate them on its own, which is why scrolling stays smooth while
+the main thread is busy.<Sidenote>The thread names are the ones that appear as lanes in a Chrome
+trace: `CrRendererMain`, `Compositor`, `CompositorTileWorker`, and in the GPU process
+`VizCompositorThread` and `CrGpuMain`.</Sidenote>
+
+## Navigation: from URL to a committed document
+
+A **navigation** is the browser's object for "go to this URL in this frame"
+(`NavigationRequest` in `content/browser/renderer_host/navigation_request.cc`). It runs in the
+browser process, not in the renderer, because the browser must see the response before it knows
+which process may show it.
+
+Step through the messages:
+
+<SequenceSteps
+	participants={navParticipants}
+	messages={navMessages}
+	title="Loading the example page, from BeginNavigation to the first frame"
+/>
+
+The important moment is **commit**. Until then, the old page is still on screen. The browser has
+read the response headers, chosen a renderer process for the site and now sends
+`CommitNavigation`, with a data pipe that carries the body. In the renderer,
+`RenderFrameImpl::CommitNavigation` hands it to Blink's `DocumentLoader`, which creates a new
+`Document` and an `HTMLDocumentParser`, and creates a fresh V8 context for the page's scripts.
+
+Three programs take part. Here they are one at a time.
+
+### The browser: NavigationRequest
+
+<StageIO only="navigate" />
+
+A `NavigationRequest` is a small state machine (`state_` goes from `NOT_STARTED` through
+`WILL_START_REQUEST`, `WILL_PROCESS_RESPONSE` to `READY_TO_COMMIT`). At each step it asks a list
+of **navigation throttles** whether to proceed, defer or cancel; that is how extensions, Safe
+Browsing and enterprise policies can block a navigation. Only after the response headers arrive
+does it know the final URL (after redirects) and so the **site** that will own the page. That is
+when it asks `RenderFrameHostManager::GetFrameHostForNavigation` for a frame host, which may
+reuse the current renderer process or pick (or start) another one, as site isolation requires.
+
+The output is a single Mojo call. This is where the bytes leave the browser process; note that
+the body is not a buffer but a **data pipe** handle, so the renderer reads it straight from the
+network service:
+
+```cpp
+// content/browser/renderer_host/navigation_request.cc, NavigationRequest::CommitNavigation
+GetRenderFrameHost()->CommitNavigation(
+    this, std::move(common_params), std::move(commit_params),
+    std::move(response_head), std::move(response_body_),
+    std::move(url_loader_client_endpoints_), std::move(controller),
+    std::move(subresource_overrides_),
+    std::move(service_worker_container_info), document_token_,
+    devtools_navigation_token_);
+```
+
+`common_params` holds the URL, the navigation type and the method; `commit_params` holds the
+history state and timing; `response_head` is the `URLResponseHead` from the network service.
+
+### The network service: URLLoader
+
+<StageIO only="network" />
+
+The network service runs Chromium's network stack (`//net`) in its own process. For each request
+a `network::URLLoader` drives a `net::URLRequest` through DNS, the connection pool, TLS and the
+HTTP cache. When the headers arrive (`URLLoader::OnResponseStarted`) it creates a Mojo **data
+pipe**, a shared-memory ring buffer with a producer end and a consumer end, and passes the
+consumer end on with the headers. From then on it runs a simple loop: wait until the pipe has
+room, read from the socket into it (`ReadMore`), account for the bytes (`DidRead`), repeat. If the
+renderer is slow to read, the pipe fills up and the loader simply stops reading the socket, so
+back-pressure costs nothing.
+
+The `URLResponseHead` it produces has fields such as `headers` (the parsed status line and
+headers), `mime_type`, `charset`, `load_timing` (DNS, connect, TLS, send and receive times,
+which `performance.getEntriesByType("navigation")` later exposes), `remote_endpoint` and
+`ssl_info`.
+
+### The renderer: DocumentLoader
+
+<StageIO only="commit" />
+
+`DocumentLoader::CommitNavigation` is where a page is born. It calls
+`LocalDOMWindow::InstallNewDocument`, which creates the `Document` object and a new V8 context
+(the JavaScript global object for the page); then `CreateParserPostCommit` attaches an
+`HTMLDocumentParser`, and the renderer answers the browser with `DidCommitNavigation`, which
+updates the address bar and the session history. As the network service fills the pipe,
+`BodyDataReceived` hands each chunk of bytes to the parser with
+`HTMLDocumentParser::AppendBytes`.
+
+In the trace of our page, the commit took 1.19 ms, of which creating the V8 context took
+0.39 ms. From then on, all the work in the next three sections happens on the renderer's main
+thread.
+
+## Parsing HTML
+
+The **HTML parser** turns bytes into the **DOM** (Document Object Model), the tree of nodes that
+scripts and the rest of the engine work on. Its code lives in
+`third_party/blink/renderer/core/html/parser/`. It runs in three stages.
+
+1. A **decoder** turns bytes into characters. The encoding comes from the HTTP header, a
+   byte-order mark or a `<meta charset>` tag; Blink looks for that tag in the first 1024 bytes
+   (`kBytesToCheckUnconditionally` in `html_meta_charset_parser.cc`) and defaults to a
+   locale-dependent guess otherwise.
+2. The **tokenizer** (`HTMLTokenizer`) turns characters into **tokens**: DOCTYPE, start tag,
+   end tag, characters, comment, end of file.
+3. The **tree builder** (`HTMLTreeBuilder`) turns tokens into DOM nodes.
+
+<StageIO only="parse" />
+
+The decoder's input is bytes and its output is a `SegmentedString`: a queue of UTF-16 string
+pieces that the tokenizer can consume character by character, even when a token is split across
+two network packets. The tokenizer keeps its state between calls, so a chunk can end in the
+middle of a tag and the next chunk continues where it stopped.
+
+### Tokenizer and tree builder
+
+The tokenizer is a **state machine** defined by the HTML standard: about 80 states with names
+like *Data*, *Tag open* and *Attribute value (double-quoted)*. Each character moves it to a next
+state and may emit a token. Blink's implementation uses the same names
+(`HTMLTokenizer::kDataState`, `kTagOpenState`, ...).
+
+The tree builder is a second state machine whose states are **insertion modes**: *initial*,
+*before html*, *in head*, *text*, *in body*, *after body* and so on. It keeps a **stack of open
+elements**, the elements started but not yet ended. A start tag usually creates an element,
+appends it to the element on top of the stack and pushes it; an end tag pops.
+
+Step through our page one token at a time. Watch three things:
+
+- the **tokenizer states** each token passes through;
+- the **mode** and **stack** of the tree builder;
+- the **DOM** on the right, where the nodes that this token created or changed are marked.
+
+<ParseSteps />
+
+Three steps are worth stopping at.
+
+- **The `<style>` start tag (step 11).** The tree builder tells the tokenizer to switch to the
+  **RAWTEXT** state. Until `</style>`, the `<` and `{` characters are text, so the whole style
+  sheet arrives as one character token. `<title>` switches to RCDATA (character references
+  still work, tags do not) and `<script>` to the *script data* state for the same reason.
+- **The whitespace between tags.** The newline between `</head>` and `<body>` becomes a text
+  node. Of the 33 DOM nodes the parser creates, 12 are whitespace-only text nodes; the layout
+  step will ignore them.
+- **`</script>`.** When the tree builder sees the end tag of a script, it stops, hands the script
+  to V8 and runs it before it reads one more token. Our script replaced the text of `span#total`
+  with "7", so the DOM after the parser finishes differs from the source.
+
+The parser is never confused by bad HTML: the standard says what to do with every input. A
+`<p>` inside a `<p>` closes the first one, a `</p>` without a start tag creates an empty
+paragraph, and table content in the wrong place is moved in front of the table ("foster
+parenting").<Sidenote>The model behind the figure (`htmlParse.ts`) implements only the
+insertion modes this page needs. Its DOM is identical to parse5 7.3.0's (a standard-conforming
+parser) and to the DOM Chrome built, after dropping whitespace-only text nodes, which the
+DevTools protocol leaves out.</Sidenote>
+
+#### Inside the tokenizer
+
+`HTMLTokenizer::NextToken` is one large `switch` over the state, with one `case` per state. To
+avoid going back through the `switch` on every character, the macros jump straight to the next
+state's label with `goto` (`HTML_ADVANCE_TO` in `markup_tokenizer_inlines.h`). These are the
+states the `<div class="card">` tag passes through:
+
+```cpp
+// third_party/blink/renderer/core/html/parser/html_tokenizer.cc
+HTML_BEGIN_STATE(kDataState) {
+  if (cc == '&')
+    HTML_ADVANCE_PAST_NON_NEWLINE_TO(kCharacterReferenceInDataState);
+  else if (cc == '<') {
+    if (HaveBufferedCharacterToken()) {
+      // We have a bunch of character tokens queued up that we
+      // are emitting lazily here.
+      return true;
+    }
+    HTML_ADVANCE_PAST_NON_NEWLINE_TO(kTagOpenState);
+  } else if (cc == kEndOfFileMarker)
+    return EmitEndOfFile(source);
+  else {
+    return EmitData(source, cc);
+  }
+}
+
+HTML_BEGIN_STATE(kTagOpenState) {
+  if (IsAsciiAlpha(cc)) {
+    token_.BeginStartTag(ToLowerCase(cc));
+    HTML_ADVANCE_PAST_NON_NEWLINE_TO(kTagNameState);
+  } else if (cc == '!') {
+    HTML_ADVANCE_PAST_NON_NEWLINE_TO(kMarkupDeclarationOpenState);
+  } else if (cc == '/') {
+    HTML_ADVANCE_PAST_NON_NEWLINE_TO(kEndTagOpenState);
+  } // ... '?' and parse errors
+}
+
+HTML_BEGIN_STATE(kTagNameState) {
+  while (!CheckScanFlag(cc, ScanFlags::kTagNameSpecial)) {
+    token_.AppendToName(ToLowerCaseIfAlpha(cc));
+    if (!input_stream_preprocessor_.AdvancePastNonNewline(source, cc))
+      return HaveBufferedCharacterToken();
+  }
+  if (cc == '/') {
+    HTML_ADVANCE_PAST_NON_NEWLINE_TO(kSelfClosingStartTagState);
+  } else if (cc == '>') {
+    return EmitAndResumeInDataState(source);
+  } // ... whitespace: go to kBeforeAttributeNameState
+}
+```
+
+Three things to notice. The token is built in place in `token_` and handed out only when it is
+complete (`EmitAndResumeInDataState`). Text is not emitted one character at a time: characters
+are buffered and leave as one character token when the next `<` arrives (the
+`HaveBufferedCharacterToken()` check). And when a chunk of input runs out in the middle of a tag
+name, `NextToken` returns and the state is kept for the next chunk.
+
+For `<div class="card">` the path is *Data* → *Tag open* (`<`) → *Tag name* (`div`) → *Before
+attribute name* → *Attribute name* (`class`) → *Before attribute value* → *Attribute value
+(double-quoted)* (`card`) → *After attribute value (quoted)* → emit at `>`, back to *Data*.
+
+#### Inside the tree builder
+
+The tree builder's input is that token. `HTMLTreeBuilder::ConstructTree` dispatches on the token
+type and the insertion mode; for a start tag in the *in body* mode, it lands in a `switch` on the
+tag name. Here is the case our `<p>` and `<div>` take:
+
+```cpp
+// third_party/blink/renderer/core/html/parser/html_tree_builder.cc
+void HTMLTreeBuilder::ProcessStartTagForInBody(AtomicHTMLToken* token) {
+  switch (token->GetHTMLTag()) {
+    // ...
+    case HTMLTag::kDiv:
+    // ... address, article, aside, ..., nav, ol, section, ul
+    case HTMLTag::kP:
+      ProcessFakePEndTagIfPInButtonScope();
+      tree_.InsertHTMLElement(token);
+      break;
+```
+
+`ProcessFakePEndTagIfPInButtonScope` is the rule that makes `<p>a<p>b` produce two sibling
+paragraphs: if a `<p>` is open, close it first. `InsertHTMLElement` (in
+`HTMLConstructionSite`) creates the element, pushes it on the stack of open elements and attaches
+it to the current node, unless the current node is a table, in which case it is "foster
+parented" in front of the table:
+
+```cpp
+// third_party/blink/renderer/core/html/parser/html_construction_site.cc
+void HTMLConstructionSite::InsertHTMLElement(AtomicHTMLToken* token) {
+  Element* element = CreateElement(token, html_names::xhtmlNamespaceURI);
+  HTMLStackItem* item = HTMLStackItem::Create(element, token);
+  AttachOrFosterParent(item);
+}
+
+void HTMLConstructionSite::AttachOrFosterParent(Node* child,
+                                                HTMLStackItem* item,
+                                                bool self_closing) {
+  const bool should_foster_parent = ShouldFosterParent();
+  const InsertionLocation location = CurrentInsertionLocation();
+  if (item) {
+    open_elements_.Push(item);
+  }
+  if (should_foster_parent) {
+    FosterParent(child);
+  } else {
+    Attach(location, child, self_closing);
+  }
+}
+```
+
+The output is DOM nodes. Every `Node` has a parent, previous and next sibling pointers, and a
+`ContainerNode` also has first and last child pointers; an `Element` adds its tag name, its
+attributes and, later, a pointer to its `ComputedStyle` and its `LayoutObject`. Inserting a node
+also does the bookkeeping that later stages rely on: an element with an `id` is added to the
+document's id map (which makes `getElementById` a hash lookup), and a `<style>` element hands its
+text to the CSS parser when its end tag is processed.
+
+### Scripts, the preload scanner and the parse budget
+
+A classic `<script>` without attributes is **parser-blocking**: the parser cannot continue,
+because the script may call `document.write` and insert markup right after itself. If the script
+is external, the parser waits for the download too. Blink sorts every script into one of the
+scheduling types of the standard (`ScriptLoader::GetScriptSchedulingTypePerSpec`):
+
+| Script | Fetch | Runs | Blocks the parser |
+| --- | --- | --- | --- |
+| inline `<script>` | none | immediately, at `</script>` | yes, while it runs |
+| `<script src>` | blocking | when downloaded, at its place | yes, download + run |
+| `<script defer src>` | in parallel | after parsing, in document order | no |
+| `<script async src>` | in parallel | as soon as downloaded, any order | only while it runs |
+| `<script type="module">` | in parallel | like `defer` (or `async` if marked) | no |
+
+Pages are full of external resources, and waiting for each blocking script one by one would
+leave the network idle. Two scanners prevent that. The **preload scanner** (`HTMLPreloadScanner`)
+tokenizes ahead of the real parser, looks only for URLs (`<img src>`, `<link rel=stylesheet>`,
+`<script src>`) and starts fetching them early. A **background scanner**
+(`BackgroundHTMLScanner`) does similar look-ahead on a worker thread and starts compiling inline
+scripts there, so V8 can reuse the result.
+
+The parser also has to share the main thread with everything else. The loop that drives it is
+`HTMLDocumentParser::PumpTokenizer`. Its input is the decoded characters queued so far; each turn
+takes one token, builds the tree from it, and then decides whether to give the thread back:
+
+```cpp
+// third_party/blink/renderer/core/html/parser/html_document_parser.cc (shortened)
+base::TimeDelta timed_budget =
+    GetTimedBudget(task_runner_state_->TimesYielded());
+while (true) {
+  const auto next_token_status = CanTakeNextToken(time_executing_script);
+  if (next_token_status == kNoTokens) break;   // wait for more bytes
+  HTMLToken* token = tokenizer_.NextToken(input_.Current());
+  if (!token) break;
+  AtomicHTMLToken atomic_html_token(*token);
+  tokenizer_.ClearToken();
+  ConstructTreeFromToken(atomic_html_token);   // may run a script
+  // ...
+  if (!should_run_until_completion && !IsPaused()) {
+    should_yield = chunk_parsing_timer.Elapsed() >= timed_budget;
+    should_yield |= scheduler_->ShouldYieldForHighPriorityWork();
+    should_yield &= task_runner_state_->HaveExitedHeader();
+    if (should_yield) break;                   // post a task to continue
+  }
+}
+```
+
+So the parser checks the clock after every token and yields once its time slice is used up, or
+earlier if the scheduler has input or a frame waiting. The time slice is 10 ms; after the parser
+has yielded 6 times (2 on Android) it grows to 500 ms (50 ms on Android), because by then the user
+has seen something and throughput matters more. It does not yield on time inside `<head>`:
+nothing in the head can be shown, so stopping there would only delay the first paint. (The one
+exception is to dispatch queued preload requests as early as possible.)<Sidenote>Constants from
+`html_document_parser.cc` at the pinned commit (`GetTimedBudget`,
+`kNumYieldsWithDefaultBudgetDefaultValue`, `kLongParserBudgetDefaultValue`). The file also has a
+token budget, `kDefaultMaxTokenizationBudget` = 250, but outside a testing flag it no longer
+decides when to yield.</Sidenote> Our page is tiny: the whole parse, including running the
+script, took 0.66 ms.
+
+### Running the script
+
+<StageIO only="script" />
+
+When the tree builder processes `</script>`, it hands the element to `HTMLParserScriptRunner`.
+The script runner asks the element's `ScriptLoader` to prepare it, which decides the scheduling
+type from the table above, and acts on it:
+
+```cpp
+// third_party/blink/renderer/core/script/html_parser_script_runner.cc (shortened)
+PendingScript* pending_script = script_loader->PrepareScript(
+    (reentry_permit_->ScriptNestingLevel() == 1u && !is_parsing_fragment_)
+        ? ScriptLoader::ParserBlockingInlineOption::kAllow
+        : ScriptLoader::ParserBlockingInlineOption::kDeny,
+    script_start_position);
+switch (pending_script->GetSchedulingType()) {
+  case ScriptSchedulingType::kDefer:
+    scripts_to_execute_after_parsing_.push_back(pending_script);
+    break;
+  case ScriptSchedulingType::kParserBlocking:
+  case ScriptSchedulingType::kParserBlockingInline:
+    parser_blocking_script_ = pending_script;
+    if (!parser_blocking_script_->IsReady())
+      parser_blocking_script_->WatchForLoad(this);   // parser pauses
+    // ... otherwise run it now
+```
+
+Our script is inline, so it is ready at once. Blink compiles it with
+`v8::ScriptCompiler::Compile` and runs it with `script->Run(context)`
+(`V8ScriptRunner`). The script's two DOM calls cross from V8 into Blink through **bindings**,
+C++ functions generated at build time from Web IDL files such as `node.idl`. The `textContent`
+attribute is declared there as `(DOMString or TrustedScript)? textContent`, so the binding
+converts the number `7` to the string `"7"` before calling Blink:
+
+```cpp
+// third_party/blink/renderer/core/dom/node.cc, Node::setTextContent (element case)
+auto* container = To<ContainerNode>(this);
+if (container->HasOneTextChild() &&
+    To<Text>(container->firstChild())->data() == text && !text.empty() &&
+    !GetDocument().MayHaveMutationObservers()) {
+  return;
+}
+ChildListMutationScope mutation(*this);
+container->RemoveChildren();
+if (!text.empty()) {
+  container->AppendChild(GetDocument().createTextNode(text),
+                         ASSERT_NO_EXCEPTION);
+}
+```
+
+So setting `textContent` does not edit the old text node: it removes the `"0"` node and inserts a
+new `Text` node `"7"`. Inserting it marks `span#total` as needing a style recalc and asks for a
+new frame; nothing is laid out or painted yet. That work waits for the lifecycle described next.
+
+## CSS: from text to ComputedStyle
+
+Before anything can be drawn, every element needs a value for every CSS property: its
+**computed style** (`ComputedStyle` in Blink). Getting there takes four
+steps.
+
+1. **Parse** each style sheet into rules (`CSSParserImpl`, `core/css/parser/`). Our `<style>`
+   element took 35 µs.
+2. **Index** the rules in a **RuleSet** so each element only looks at rules that might apply.
+3. **Match** the candidate rules' selectors against the element.
+4. **Cascade**: sort the matching declarations by origin, specificity and order, take the winner
+   for each property, then inherit or default the rest.
+
+### Parsing and indexing style sheets
+
+<StageIO only="cssparse" />
+
+The CSS parser reads tokens and builds a `StyleRule` for each rule: a flat array of
+`CSSSelector`s and a `CSSPropertyValueSet` of parsed declarations. Shorthands are expanded here:
+`margin: 16px` becomes four longhands, and `font: 16px/20px sans-serif` becomes `font-size`,
+`line-height`, `font-family` and the reset values of the other font longhands.
+
+Parsing declarations is the expensive part, and most rules on a real site never match anything.
+So for style sheets loaded from the network, the parser parses the selector but only skims the
+declaration block to find where it ends, and stores the offset:
+
+```cpp
+// third_party/blink/renderer/core/css/parser/css_parser_impl.cc, ConsumeStyleRule
+if (!observer_ && lazy_state_) {
+  StringView text(stream.RemainingText(), 1);
+  wtf_size_t len = static_cast<wtf_size_t>(
+      FindLengthOfDeclarationList(text));      // AVX2 variant on x86
+  if (len != 0) {
+    wtf_size_t block_start_offset = stream.Offset();
+    stream.SkipToEndOfBlock(len + 2);  // +2 for { and }.
+    return StyleRule::Create(selector_vector, lazy_state_,
+                             block_start_offset);
+  }
+}
+CSSParserTokenStream::BlockGuard guard(stream);
+return ConsumeStyleRuleContents(selector_vector, stream, has_visited_pseudo);
+```
+
+The declarations are parsed the first time the rule matches an element.
+`FindLengthOfDeclarationList` even has an AVX2 version on x86 for this scan. Our sheet is an inline
+`<style>`, which is parsed eagerly: the lazy path for inline sheets sits behind the runtime
+feature `LazyParseInlineStyleSheets`, which is not enabled by default at this commit.
+
+**Indexing.** Blink files each selector under its **rightmost compound selector**, the part after
+the last combinator, because that is the part that must match the element itself. In
+`.card h1` the rightmost compound is `h1`, so the rule goes in the `h1` tag bucket. A selector
+is filed under its most specific part: id first, then class, attribute, ..., tag, and finally the
+universal bucket (`RuleSet::AddToBucket` in `rule_set.cc`). To style an element, Blink only looks
+at the buckets for its id, its classes, its tag and the universal bucket.
+
+In code, `RuleSet::AddRule` wraps the rule in a `RuleData` (rule, selector index, position in
+the cascade, precomputed Bloom-filter hashes of the ancestors it needs) and
+`FindBestBucketAndAdd` picks the bucket. After the special cases (`::slotted`, `:focus`,
+scrollbars, ...), the order is:
+
+```cpp
+// third_party/blink/renderer/core/css/rule_set.cc, FindBestBucketAndAdd (shortened)
+if (!values.id.empty()) {
+  MarkAsCoveredByBucketing(component, /* the #id selector */);
+  AddToBucket(values.id, id_rules_, rule_data);
+  return;
+}
+if (!values.class_name.empty()) {
+  MarkAsCoveredByBucketing(component, /* the .class selector */);
+  AddToBucket(values.class_name, class_rules_, rule_data);
+  return;
+}
+if (!values.attr_name.empty()) {
+  // ... input[type=x] gets its own bucket
+  AddToBucket(values.attr_name, attr_rules_, rule_data);
+  return;
+}
+// ... pseudo-elements, link pseudo-classes, then tag, then universal
+```
+
+`MarkAsCoveredByBucketing` is a small but effective trick. A rule like `.hidden` that is filed
+under class `hidden` and has nothing else in its selector does not need to be checked at all for
+an element found through that bucket: being in the bucket *is* the match. Such a rule is
+"entirely covered by bucketing", and the matcher skips straight to adding it.
+
+The output for our page has 4 id and class entries and the tag buckets (see the figure below): the
+user-agent sheet's `html`, `head`, `script`, `style`, `title`, `body`, `p`, `div`, `h1` rules,
+and the page's `body` and `.card h1`.
+
+**Matching** goes **right to left** (`SelectorChecker` in `selector_checker.cc`). For `.card h1`,
+Blink checks that the element is an `h1`, then walks up the ancestors looking for `.card`. Right
+to left is faster because most rules fail on the first compound, before any tree walk. To make
+the ancestor walk rarer too, every rule carries hashes of the ids, classes and tags it needs
+among the ancestors, and Blink keeps a Bloom filter of those of the current element's
+ancestors: if a needed hash is missing, the rule cannot match and is skipped without walking.
+
+**The cascade** (`StyleCascade`) gives each declaration a priority. The **user-agent style
+sheet** (the browser's defaults, `html.css` in Blink) comes before the page's own rules; within
+an origin, higher **specificity** wins, written (ids, classes, types); equal specificity goes to
+the later rule. Properties that no rule sets are **inherited** from the parent if the property is
+inherited (`color`, `font-*`, `line-height`) and set to their **initial value** otherwise
+(`margin: 0`, `width: auto`).
+
+Pick an element below. The top shows the RuleSet's buckets; below are the buckets probed for the
+element, each candidate's matching trace, the cascade with overridden declarations struck
+through, and the resulting computed values with where each came from.
+
+<StyleExplorer />
+
+Check `h1` by hand. Two rules match: the user-agent rule `h1` (`font-size: 2em`,
+`margin: 0.67em 0`, `font-weight: bold`) with specificity (0,0,1), and the page's `.card h1`
+(`font-size: 20px; margin: 0 0 8px`) with specificity (0,1,1). For `font-size` and the margins,
+(0,1,1) beats (0,0,1), so the page wins: 20px and a bottom margin of 8px. Nothing in the page sets
+`font-weight`, so the user-agent's `bold` survives and computes to `700`. The `line-height` of 20px
+and the font family come from `body` by inheritance.<Sidenote>The model (`styleResolve.ts`)
+includes only the part of Blink's `html.css` this page touches. Its 183 computed values for the
+reported properties equal what Chrome returned from `CSS.getComputedStyleForNode` for all 8
+elements.</Sidenote>
+
+### Style recalc: from rules to ComputedStyle
+
+<StageIO only="style" />
+
+Style recalc starts at the document and walks down to every element marked dirty. For each, it
+calls `StyleResolver::ResolveStyle`, whose core is `ApplyBaseStyleNoCache`. Its steps map
+directly onto the four steps above:
+
+```cpp
+// third_party/blink/renderer/core/css/resolver/style_resolver.cc (shortened)
+void StyleResolver::MatchAllRules(StyleResolverState& state,
+                                  ElementRuleCollector& collector,
+                                  bool include_smil_properties) {
+  Element& element = state.GetElement();
+  MatchUARules(element, collector);              // html.css (and quirks, forced colors)
+  MatchUserRules(collector);                     // user style sheets
+  MatchPresentationalHints(state, collector);    // e.g. <td width=100>
+  MatchAuthorRules(element, collector);          // the page's sheets, then style=""
+  // ...
+}
+
+// in ApplyBaseStyleNoCache:
+MatchAllRules(state, collector, ...);
+CacheSuccess cache_success = ApplyMatchedCache(state, style_request, match_result, ...);
+if (cache_success.IsHit()) {
+  // copy the cached ComputedStyle, then adjust
+} else {
+  ApplyPropertiesFromCascade(state, cascade);    // StyleCascade::Apply
+  MaybeAddToMatchedPropertiesCache(state, cache_success.key, ...);
+  StyleAdjuster::AdjustComputedStyle(state, element);
+}
+```
+
+Inside the rule collector, each candidate `RuleData` from a probed bucket passes three filters
+before any real selector matching:
+
+```cpp
+// third_party/blink/renderer/core/css/element_rule_collector.cc (shortened)
+for (const RuleData& rule_data : rules) {
+  if (rule_data.RejectElement(element_filter) ||             // element's class/attr filter
+      (can_use_fast_reject_ &&
+       selector_filter_.FastRejectSelector(                  // ancestors' Bloom filter
+           rule_data.DescendantSelectorIdentifierHashes(...)))) {
+    continue;
+  }
+  if (can_use_easy_selector_matching &&
+      rule_data.IsEntirelyCoveredByBucketing()) {            // the bucket was the match
+    // add the rule without running SelectorChecker
+  } else {
+    // SelectorChecker::Match, right to left
+  }
+}
+```
+
+For our `h1`, the collector probes the `h1` tag bucket and the universal bucket and finds two
+candidates. Both go through `SelectorChecker`: a tag bucket only counts as the match for a
+selector that matches any namespace, and Blink's `html.css` starts with
+`@namespace "http://www.w3.org/1999/xhtml"`, so its `h1` still checks the namespace. `.card h1`
+passes the ancestor Bloom filter (`.card` is an ancestor) and `SelectorChecker` confirms it by
+walking up to the `div`. The page's `.hidden` rule, in contrast, is entirely covered by its
+class bucket and is never checked.
+
+The **output** is a `ComputedStyle`, an immutable object with a value for every property. Its
+fields are grouped into sub-structures (`box`, `surround`, `visual`, `background`, `inherited`,
+...; the grouping is declared per property in `css_properties.json5`) that are shared
+copy-on-write, so two elements whose box properties (width, margins, padding) are all equal
+point at the same "box" block, and a child shares its parent's "inherited" block (`color`, `font`)
+until it changes one of them. Computed styles are compared after a recalc, and the result decides how much later work
+is needed: a changed `color` only needs a repaint, a changed `width` needs layout, and a changed
+`display` rebuilds the layout tree.
+
+Two details make this fast in practice. Elements that end up with the same matched declarations
+share one computed style through the **MatchedPropertiesCache**. And when the DOM changes,
+**invalidation sets** record which classes, ids and attributes each selector depends on, so
+adding a class only restyles the elements that a rule with that class could affect.
+
+## Layout
+
+A frame is produced by the **document lifecycle**, a fixed sequence of phases on the main thread
+(`DocumentLifecycle` in `core/dom/document_lifecycle.h`): style recalc, layout, compositing
+inputs, pre-paint and paint. Each phase reads the output of the previous one, and
+`LocalFrameView::UpdateLifecyclePhasesInternal` drives them in order. A phase only runs if
+something it depends on is dirty, and DOM or style changes mark things dirty again.
+
+The driver is a loop, not a straight line. After style and layout it runs the `ResizeObserver`
+callbacks and post-layout `IntersectionObserver` steps; those run script, which can dirty style
+again, so the loop goes back to style and layout (`continue`) until nothing more changes, with a
+depth limit so a callback that always resizes cannot loop forever. Only then does it continue to
+compositing inputs, pre-paint and paint (`RunPrePaintLifecyclePhase`, `RunPaintLifecyclePhase`).
+The states it passes through are named in `DocumentLifecycle`: `kInStyleRecalc` →
+`kStyleClean` → `kInPerformLayout` → `kLayoutClean` → `kInCompositingInputsUpdate` →
+`kCompositingInputsClean` → `kInPrePaint` → `kPrePaintClean` → `kInPaint` → `kPaintClean`.
+
+This also explains **forced synchronous layout**. Reading a layout value such as `offsetHeight`
+from JavaScript makes Blink run style and layout right away, so that the answer is up to date.
+Alternating writes and reads in a loop therefore runs layout once per iteration instead of once
+per frame.
+
+### The layout tree
+
+Layout works on the **layout tree**, built during style recalc. It has one `LayoutObject` per
+DOM node that generates a box. Nodes with `display: none` (here `<head>` and the hidden `<p>`)
+and their subtrees get no layout object, and neither do whitespace-only text nodes between block
+elements, since they would collapse to nothing. Of our 33 DOM nodes, the layout tree keeps 11,
+counting the `LayoutView` at the root that stands for the viewport.
+
+### Block layout and margin collapsing
+
+<StageIO only="layout" />
+
+**LayoutNG**, Blink's layout engine (`core/layout/`), treats layout as a function. Its input is
+a node and a **constraint space** (the available width, the position of floats, the pending
+margins); its output is an immutable **fragment** with a size and the positions of its child
+fragments. Because the output depends only on the input, a fragment can be reused as long as the
+node and its constraint space have not changed: this is LayoutNG's layout cache.
+
+The cache check is the first thing `BlockNode::Layout` does:
+
+```cpp
+// third_party/blink/renderer/core/layout/block_node.cc, BlockNode::Layout (shortened)
+const LayoutResult* layout_result = box_->CachedLayoutResult(
+    constraint_space, fragmentation, &fragment_geometry, &cache_status);
+if (cache_status == LayoutCacheStatus::kHit) {
+  // ... small updates
+  if (!box_->NeedsLayout())
+    return layout_result;          // same input, same output: reuse it
+}
+// ...
+PrepareForLayout();
+LayoutAlgorithmParams params(*this, *fragment_geometry, constraint_space);
+layout_result = LayoutWithAlgorithm(params);
+```
+
+`LayoutWithAlgorithm` picks the algorithm from the box type, a chain of `if`s ending with block
+layout:
+
+```cpp
+// block_node.cc, DetermineAlgorithmAndRun (shortened)
+if (box.IsFlexibleBox()) {
+  CreateAlgorithmAndRun<FlexLayoutAlgorithm>(params, callback);
+} else if (box.IsTable()) {
+  CreateAlgorithmAndRun<TableLayoutAlgorithm>(params, callback);
+} else if (box.IsLayoutGrid()) {
+  CreateAlgorithmAndRun<GridLayoutAlgorithm>(params, callback);
+} else if (box.IsMulticolContainer()) {
+  CreateAlgorithmAndRun<ColumnLayoutAlgorithm>(params, callback);
+} // ... tables rows/sections, custom, MathML, replaced, fieldset, frameset
+else {
+  CreateAlgorithmAndRun<BlockLayoutAlgorithm>(params, callback);
+}
+```
+
+`BlockLayoutAlgorithm::Layout` then loops over the children. A child that starts a new
+formatting context (a flow-root, a flex container, an element with `overflow: hidden`) cannot
+share margins or floats with its parent and goes through `HandleNewFormattingContext`; all others
+go through `HandleInflow`:
+
+```cpp
+// third_party/blink/renderer/core/layout/block_layout_algorithm.cc (shortened)
+if (child.CreatesNewFormattingContext()) {
+  status = HandleNewFormattingContext(To<BlockNode>(child), ...,
+                                      &previous_inflow_position);
+} else {
+  status = HandleInflow(child, child_break_token, &previous_inflow_position, ...);
+}
+if (status != LayoutResult::kSuccess) {
+  return container_builder_.Abort(status);
+}
+```
+
+`previous_inflow_position` carries the cursor and the margin strut from one child to the next.
+`Abort` is how margin collapsing is solved without guessing: if a block does not yet know its
+final vertical position (its top margin might still collapse with an ancestor's), it lays out
+with an unknown offset, and as soon as the offset is resolved the layout is aborted with
+`kBfcBlockOffsetResolved` and run again from the parent with the now-known offset.
+
+In block layout, children are stacked downwards and each child's width is the available width
+unless it says otherwise. The subtle part is **margin collapsing**: adjacent vertical margins
+merge into one, as large as the largest of them. LayoutNG tracks the margins it has passed but
+not yet placed in a **margin strut**, which holds the largest positive and the most negative
+margin; when content arrives, the strut is resolved and the content is placed below
+it.<Sidenote>`MarginStrut::Sum()` in `core/layout/margin_strut.h`; there is also a "quirky"
+part for quirks mode, which this page does not use.</Sidenote>
+
+Step through the layout of our page. The dashed line is the block-direction cursor, the tinted
+band below it is the pending strut.
+
+<LayoutSteps />
+
+Follow the numbers.
+
+1. `body` has `margin: 0`. Its first child, `div.card`, has a top margin of 16. There is no
+   border or padding between body and card, so the two top margins collapse: both start at
+   y = 16.
+2. The card's border (2) and padding (12) separate it from its children, so `h1` starts at
+   16 + 2 + 12 = **30**, and at x = 16 + 2 + 12 = 30. Its width is the card's 200px content
+   width.
+3. `h1` is one line tall: `line-height` 20, so it ends at 50. Its bottom margin is 8 and the next
+   `p` has a top margin of 1em = 16 (from the user-agent sheet). They collapse to
+   max(8, 16) = 16, so `p` starts at 50 + 16 = **66**.
+4. `p` ends at 86. The hidden `p` has no layout object, so the next sibling is `div.badge`, with
+   no margins: the strut holds only p's bottom 16, and the badge starts at **102**.
+5. The badge is 24 tall and ends at 126; the card adds padding and border: 126 + 12 + 2 = 140.
+   The card's border box runs from 16 to 140, **124** pixels tall.
+
+All 11 fragment rectangles computed this way equal the bounds Chrome reports for the page.
+
+**The output** is a tree of `PhysicalBoxFragment`s. Each fragment stores its `size_`, a
+`children_` vector of `PhysicalFragmentLink`s (an offset and a pointer to the child fragment),
+baselines, ink overflow and a `break_token_` if the box continues in the next column or page. A
+block that contains text, like our `h1` and `p`, does not store a tree of line and text
+fragments: it stores a flat `FragmentItems` array, in which each item is a line, a text run (a
+range of the block's text plus a `ShapeResultView`, the glyphs HarfBuzz produced) or an inline
+box such as `span#total`. For `p` the array is: line box, text item "Total: ", box item for the
+span, text item "7". Flat arrays are cheaper to walk during paint and hit testing than a tree.
+
+### Inline layout and text shaping
+
+Inside `h1` and `p`, the children are text and inline elements, which flow into **line boxes**.
+Inline layout is the most expensive part of layout. Blink runs it in steps
+(`core/layout/inline/`):
+
+1. **Collect inlines**: concatenate the text of the block into one string and record which
+   element each range came from (`InlineNode::CollectInlines`). For our `p` that is "Total: 7",
+   with "7" belonging to `span#total`.
+2. **Segment**: split it into runs of one direction (the Unicode bidirectional algorithm), one
+   script and one font.
+3. **Shape** each run with **HarfBuzz**, which turns characters into positioned glyphs of a font,
+   applying kerning and ligatures; characters the font lacks trigger **font fallback**.
+4. **Break lines**: `LineBreaker` fits the shaped glyphs into the available width, breaking only
+   at allowed break opportunities.
+5. Build the **line box** and fragments; align the text on its baseline and centre it vertically
+   in the line height.
+
+On our page, "Total: " shapes to 42.6875px wide, so `span#total` starts at x = 30 + 42.6875 =
+**72.6875**, and the text box is 18px tall inside a 20px line, leaving 1px above and below: y =
+66 + 1 = **67**. The layout of our tiny page took 3.19 ms in the trace, most of it the first use of
+the font; shaping itself took 0.05 ms.
+
+## Paint and compositing
+
+Layout says where everything is. The rest of the pipeline turns that into pixels without doing
+all the work again each frame. Step through it below; each frame of the figure is one stage,
+described in the subsections that follow.
+
+<PaintSteps />
+
+### Pre-paint and paint
+
+<StageIO only="prepaint" />
+
+**Pre-paint** walks the layout tree and builds four **property trees**. They record, for every
+part of the page, which transform, clip, visual effect (opacity, filters, blend modes) and scroll
+offset apply to it. Separating these from the drawing commands means that changing a transform
+or scrolling only updates a tree node instead of repainting.
+
+A box only gets a node of its own when it needs one. For the transform tree the test is
+`NeedsTransform`:
+
+```cpp
+// third_party/blink/renderer/core/paint/paint_property_tree_builder.cc
+static bool NeedsTransform(const LayoutObject& object,
+                           CompositingReasons direct_compositing_reasons) {
+  if (object.IsText() || object.IsSVGChild())
+    return false;
+  if (object.Style().BackfaceVisibility() == EBackfaceVisibility::kHidden) {
+    return true;
+  }
+  if (direct_compositing_reasons.HasAny(
+          CompositingReasonsForTransformProperty())) {
+    return true;                      // e.g. will-change: transform
+  }
+  if (!object.IsBox())
+    return false;
+  if (object.Style().HasTransformOperations() ||
+      object.Style().HasCurrentTransformAnimation() ||
+      object.Style().Preserves3D()) {
+    return true;
+  }
+  return false;
+}
+```
+
+On our page only `div.badge` passes, through its direct compositing reason
+`WillChangeTransform`. So the transform tree is the root, the root scroller's scroll translation
+and one node for the badge, with an identity matrix. Every other box uses its ancestor's nodes.
+The output of pre-paint is these trees plus, for each object, its **property tree state**: the
+triple (transform node, clip node, effect node) that applies to everything it paints.
+
+<StageIO only="paint" />
+
+**Paint** walks the fragments in **paint order**, defined by CSS 2.1 Appendix E: backgrounds and
+borders of blocks first, then floats, then inline content and text, then positioned or stacked
+descendants. Each painter records **display items**, lists of drawing commands such as "fill this
+rectangle" or "draw this text blob"; it does not produce pixels. Consecutive items with the same
+property-tree state are grouped into **paint chunks**.
+
+Every painter follows the same pattern. Here it is in `BoxFragmentPainter`, for a mask:
+
+```cpp
+// third_party/blink/renderer/core/paint/box_fragment_painter.cc (shortened)
+if (DrawingRecorder::UseCachedDrawingIfPossible(
+        paint_info.context, GetDisplayItemClient(), paint_info.phase))
+  return;                                       // unchanged: reuse last frame's item
+DrawingRecorder recorder(paint_info.context, GetDisplayItemClient(),
+                         paint_info.phase, VisualRect(paint_offset));
+// ... draw into paint_info.context (a GraphicsContext over a PaintRecorder)
+```
+
+The first line is why repainting is cheap: if an object was not invalidated, its display item
+from the last frame is copied over instead of being recorded again. The `DrawingRecorder`
+collects whatever is drawn into the context into a `PaintRecord` (a list of Skia-like
+`PaintOp`s) and, when it goes out of scope, appends a `DrawingDisplayItem` holding that record.
+
+A `DisplayItem` is small: the id of the object that painted it, its type (which paint phase), its
+visual rect and, for a drawing, the `PaintRecord`. The `PaintController` groups display items into
+`PaintChunk`s. A chunk records the range of items it covers (`begin_index`, `end_index`), its
+`properties` (the property tree state), its `bounds`, the part of it known to be opaque, whether
+it has text and its **background colour**: if a chunk is a single drawing whose background colour
+covers the whole chunk, it is marked as solid colour
+(`PaintChunker::FinalizeLastChunkProperties`). The output of paint is the `PaintArtifact`: all
+display items plus all chunks.
+
+On our page, paint records seven Skia commands, shown in the figure's first frame: six for the
+document (clear, the white background, the card's border and three text blobs) and the badge's
+yellow fill, which sits in its own chunk because `will-change: transform` gives it its own
+transform node. That chunk is one drawing that fills it completely, so it is a solid-colour
+chunk. Paint took 0.18 ms.<Sidenote>The commands are the Skia picture logs Chrome returned for
+each layer (`LayerTree.makeSnapshot` and `snapshotCommandLog`). The chunk boundaries are inferred
+from the layers, the property trees and the rules above; Chrome does not report them.</Sidenote>
+
+### Layerization and commit
+
+<StageIO only="layerize" />
+
+A **composited layer** is a part of the page that the GPU can move, fade or clip without
+repainting. **Layerization** (`PaintArtifactCompositor`) decides which paint chunks get their own
+layer. Some reasons are **direct**: `will-change: transform`, a 3D transform, video, a running
+transform or opacity animation. Otherwise, chunks are merged into a layer below them whenever
+that does not change how they look.
+
+Chrome reported five layers for our page:
+
+| Layer | Size | Draws content | Reason |
+| ---: | --- | --- | --- |
+| 6 | 0 × 0 | no | root of the layer list |
+| 5 | 320 × 240 | no | visual viewport (pinch zoom) |
+| 7 | 320 × 240 | no | root scroller's container |
+| 8 | 320 × 240 | yes | the scrolling document: background, border, text |
+| 9 | 24 × 24 | yes | `div.badge`, `will-change: transform` |
+
+Inside `PaintArtifactCompositor::Update`, each chunk first becomes a `PendingLayer`. The layerizer
+then tries to merge each pending layer into an earlier one. `PendingLayer::CanMerge` refuses when
+the two property tree states cannot be combined (for example, one is under a composited
+transform the other is not), and the layerizer also refuses when a layer in between overlaps, since
+merging would change the drawing order. The badge's chunk has its own composited transform node,
+so it cannot merge into layer 8 and stays separate.
+
+Each surviving pending layer then gets a `cc::Layer`. Usually that is a `cc::PictureLayer` that
+holds the chunks' display items and will be rastered into tiles. But a pending layer whose content
+is a single solid-colour chunk gets a cheaper `cc::SolidColorLayer`:
+
+```cpp
+// third_party/blink/renderer/platform/graphics/compositing/pending_layer.cc
+void PendingLayer::UpdateSolidColorLayer(PendingLayer* old_pending_layer) {
+  // ...
+  if (!cc_layer_) {
+    cc_layer_ = cc::SolidColorLayer::Create();
+  }
+  auto [layer_offset, layer_bounds] = Bounds();
+  cc_layer_->SetOffsetToTransformParent(layer_offset);
+  cc_layer_->SetBounds(layer_bounds);
+  cc_layer_->SetHitTestOpaqueness(GetHitTestOpaqueness());
+  cc_layer_->SetBackgroundColor(GetSolidColor());
+  cc_layer_->SetIsDrawable(draws_content_);
+}
+```
+
+That is what the badge becomes: layer 9 is a solid-colour layer of `#FFCC00`, with no display
+list to raster. Finally, `PropertyTreeManager` converts the Blink property nodes these layers use
+into cc's own `TransformTree`, `ClipTree`, `EffectTree` and `ScrollTree`, and each layer stores
+four node ids into them. The output is this flat layer list plus the cc property trees, owned by
+the main thread's `LayerTreeHost`.<Sidenote>The trace supports this: the renderer ran exactly one
+solid-colour analysis and one raster task for this frame, both for layer 8's tile; layer 9 had
+none. The solid-colour rule is read from the source (`PaintChunker::FinalizeLastChunkProperties`,
+`PendingLayer::UsesSolidColorLayer`); Chrome's layer list does not say which layer class it
+used.</Sidenote>
+
+<StageIO only="commitcc" />
+
+The compositor thread runs a **scheduler** whose state machine decides, each time something
+changes, the single next action to take:
+
+```cpp
+// cc/scheduler/scheduler_state_machine.cc
+SchedulerStateMachine::Action SchedulerStateMachine::NextAction() const {
+  if (ShouldSendBeginMainFrame())
+    return Action::SEND_BEGIN_MAIN_FRAME;
+  if (ShouldRunPostCommit())
+    return Action::POST_COMMIT;
+  if (ShouldActivateSyncTree())
+    return Action::ACTIVATE_SYNC_TREE;
+  if (ShouldCommit())
+    return Action::COMMIT;
+  if (ShouldDraw()) {
+    // ... DRAW_ABORT / DRAW_FORCED
+    return Action::DRAW_IF_POSSIBLE;
+  }
+  if (ShouldPerformImplSideInvalidation())
+    return Action::PERFORM_IMPL_SIDE_INVALIDATION;
+  if (ShouldPrepareTiles())
+    return Action::PREPARE_TILES;
+  // ... frame sink actions
+  return Action::NONE;
+}
+```
+
+The order is the priority: finishing a commit and activating come before drawing, and drawing
+comes before preparing more tiles. `SEND_BEGIN_MAIN_FRAME` is what starts the main thread's
+lifecycle for a frame; when it is done, `ProxyMain::BeginMainFrame` posts the commit to the
+compositor thread and blocks on a `CompletionEvent` until `ProxyImpl::ScheduledActionCommit` has
+copied everything (`LayerTreeHostImpl::FinishCommit`).
+
+Then comes the **commit**. The main thread blocks while the compositor thread copies the layers,
+property trees and display lists into its own **pending tree**. From then on, the main thread is
+free to run scripts or prepare the next frame, and the compositor works on the copy. On our page
+the commit took 0.05 ms.
+
+### Tiles, raster and draw
+
+The compositor does not rasterize whole layers. It divides each layer into **tiles** and
+rasterizes only those near the viewport, in priority order (`TileManager`). With GPU raster, the
+tile size comes from the viewport (`cc/layers/tile_size_calculator.cc`): four tiles cover the
+viewport vertically, but no tile is shorter than 256 pixels, and a layer smaller than a tile gets
+one tile rounded up to a multiple of 64.
+
+Worked example for our 320 × 240 viewport.
+
+- **Layer 8 (320 × 240).** The base tile is the viewport. Height 240 / 4 = 60; adding 1 border
+  texel on each side and rounding up to a multiple of 32 gives 352 × 64; the 256-pixel minimum
+  raises the height to 256. The layer is narrower and shorter than that tile, so the tile shrinks
+  to the layer rounded up to multiples of 64: 320 × 256. **One tile**, hanging 16 pixels below the
+  layer.
+- **Layer 9 (24 × 24)** is a solid-colour layer and has **no tiles**. Had it been a picture
+  layer, the same rule would have given one 64 × 64 tile (24 rounded up to 64).
+- For comparison, a 1280 × 4000 page in a 1280 × 800 window gets 1280 × 256 tiles, 16 rows of
+  them.<Sidenote>Computed with a Python port of `TileSizeCalculator::CalculateTileSize` and the
+  constants at the pinned commit (`kTileRoundUp` 64, `kGpuDefaultTileRoundUp` 32,
+  `min_height_for_gpu_raster_tile` 256). On Mac and ChromeOS at device scale factor 2 or more the
+  CPU-raster default tile is 512 instead of 256.</Sidenote>
+
+<StageIO only="raster" />
+
+Before scheduling a raster task, `TileManager` checks whether a tile is cheap to skip: if the
+first few paint ops (at most 5, `kMaxOpsToAnalyze`) fill the tile with one colour, the tile just
+records that colour and is never rastered. Layer 8's tile has text on it, so it is rastered.
+
+**Raster** turns a tile's display items into pixels. In Chrome this is **out-of-process GPU
+raster**: a raster worker in the renderer serialises the tile's paint operations and sends them
+to the GPU process, where `RasterDecoderImpl` replays them through Skia into a GPU texture. The
+renderer never touches the GPU directly. On the renderer side, the worker issues three commands
+into the GPU command buffer:
+
+```cpp
+// cc/raster/gpu_raster_buffer_provider.cc (shortened)
+ri->BeginRasterCHROMIUM(
+    raster_source->background_color(), mailbox_needs_clear,
+    playback_settings.msaa_sample_count, msaa_mode,
+    playback_settings.use_lcd_text, backing_->shared_image()->color_space(),
+    playback_settings.hdr_headroom, backing_->shared_image()->mailbox().name);
+ri->RasterCHROMIUM(raster_source->GetDisplayItemList().get(),
+                   playback_settings.image_provider, content_size, raster_full_rect,
+                   playback_rect, transform.translation(), recording_to_raster_scale,
+                   /* ... */);
+ri->EndRasterCHROMIUM();
+```
+
+`RasterCHROMIUM` serialises the display list's paint ops into shared memory. In the GPU process,
+the command buffer's decoder reads them back one by one and draws each on a Skia canvas whose
+backing is the tile's texture (a **shared image**, named by the `mailbox`):
+
+```cpp
+// gpu/command_buffer/service/raster_decoder.cc, DoRasterCHROMIUM (shortened)
+while (!paint_buffer.empty()) {
+  size_t skip = 0;
+  cc::PaintOp* deserialized_op =
+      cc::PaintOp::Deserialize(paint_buffer, data, &skip, options);
+  if (!deserialized_op) {
+    LOCAL_SET_GL_ERROR(GL_INVALID_OPERATION, "glRasterCHROMIUM",
+                       "RasterCHROMIUM: serialization failure");
+    return;
+  }
+  deserialized_op->Raster(raster_canvas_, playback_params);
+  deserialized_op->DestroyThis();
+  paint_buffer = paint_buffer.subspan(skip);
+}
+```
+
+The deserialiser is also a security boundary: the GPU process does not trust the renderer, so a
+malformed op is rejected rather than executed. The output of raster is a GPU texture per tile.
+
+When the tiles needed for the viewport are ready, the pending tree is **activated**: it becomes
+the **active tree**, the one that is drawn. Keeping two trees lets the compositor keep drawing the
+old frame while the new one rasterizes, so the user never sees half-finished tiles.
+
+<StageIO only="draw" />
+
+**Draw** produces a **compositor frame**: a list of render passes, each a list of **quads**
+(rectangles with a transform, clip and opacity), one per visible tile. Each layer appends its own
+quads; for a tiled layer the choice of quad is made per tile:
+
+```cpp
+// cc/layers/tile_based_layer_impl.h (shortened)
+if (tile && tile->IsReadyToDraw()) {
+  if (auto resource_id = tile->GetResourceId()) {
+    auto* quad = render_pass->CreateAndAppendDrawQuad<viz::TileDrawQuad>();
+    quad->SetNew(shared_quad_state, offset_geometry_rect, offset_visible_geometry_rect,
+                 needs_blending, *resource_id, iter.texture_rect(), /* ... */);
+  } else if (auto color = tile->GetSolidColor()) {
+    auto* quad = render_pass->CreateAndAppendDrawQuad<viz::SolidColorDrawQuad>();
+    quad->SetNew(shared_quad_state, offset_geometry_rect, offset_visible_geometry_rect,
+                 *color, /* ... */);
+  }
+}
+if (!has_draw_quad) {
+  // Checkerboard due to missing raster: a SolidColorDrawQuad in the background colour.
+}
+```
+
+The last branch is **checkerboarding**: when a tile is not ready (for example during a fast
+scroll), cc draws the layer's background colour in its place rather than wait.
+
+The output is a `viz::CompositorFrame`: `metadata` (device scale factor, scroll offsets, latency
+info), a `resource_list` of the textures it uses, and a `render_pass_list`. Each render pass has an
+`output_rect`, a `damage_rect` (the part that changed since the last frame) and a list of quads;
+each quad points at a `SharedQuadState` that holds the transform to the target, the clip, the
+opacity and the blend mode it shares with its neighbours. For our page that means two quads in
+the root pass, drawn back to front: a `TileDrawQuad` for layer 8's tile and a `SolidColorDrawQuad`
+for the badge (derived from the layer list and the code above, not read out of Chrome).
+
+The renderer submits the frame to **Viz** in the GPU process. At the next display refresh,
+`Display::DrawAndSwap` calls `SurfaceAggregator::Aggregate`, which replaces each embedded
+surface (the renderer's frame inside the browser UI's frame) with its quads to make one frame;
+the occlusion culler removes quads hidden behind opaque ones; then `SkiaRenderer` draws every
+quad (`SkiaRenderer::DoDrawQuad` switches on the quad's material: solid colour, tiled content,
+texture, render pass, ...), and `SwapBuffers` hands the image to the operating system, on macOS
+through Core Animation.
+
+## One frame, measured
+
+The trace below is the first frame of our page, from Chrome's own tracing. Bars are drawn at
+their real start times and durations; hover one for what it is. The **first contentful paint**
+mark is when the first pixels with content reached the screen.
+
+<TraceTimeline
+	lanes={traceLanes}
+	events={traceEvents}
+	markers={traceMarkers}
+	to={17}
+	title="First frame of the example page, Chrome 158 (ms after the request)"
+/>
+
+Zoom in on the part between the main thread's paint and the GPU raster:
+
+<TraceTimeline
+	lanes={traceLanes}
+	events={traceEvents}
+	from={6.1}
+	to={7.7}
+	title="One frame's pipeline across threads"
+	hint="From BeginMainFrame on the main thread to raster in the GPU process. Hover a bar."
+/>
+
+Read it from top to bottom.
+
+- The **main thread** commits the navigation (from 0.03 ms), parses (from 1.49 ms, for 0.66 ms,
+  with the CSS parse and the script nested inside), recalculates style (from 2.32 ms, 0.20 ms),
+  lays out (from 2.80 ms, 3.19 ms) and, when the
+  compositor asks for a frame at 6.18 ms (**BeginMainFrame**), runs pre-paint, paint, layerize
+  and commit, which together take about 0.4 ms.
+- The **compositor thread** takes the commit, schedules tiles (**PrepareTiles**), activates the
+  pending tree once raster is done, and draws.
+- A **raster worker** serialises the tile's paint ops (0.35 ms) and the **GPU main thread**
+  replays them.
+- **Viz** waits for the next display refresh (14.67 ms) and swaps the buffers at 16.05 ms. First
+  contentful paint is 16.22 ms after the request.
+
+The main thread's work for this page took about 6 ms; the rest of the 16 ms is waiting for the
+next refresh of the display.
+
+### Why some animations are cheap
+
+The split into main thread and compositor is why animating `transform` is cheap and animating
+`left` is not. A transform only changes a node of the transform tree, which the compositor owns;
+`left` changes the geometry, which means style, layout, paint and commit on the main thread
+every frame. Measured over one second at 60 Hz on our badge:
+
+| Animated property | Main-thread frames | Layouts | Paints | Main-thread time |
+| --- | ---: | ---: | ---: | ---: |
+| `transform: translateX(...)` | 1 | 0 | 0 | 0.50 ms |
+| `left: ...` | 60 | 60 | 120 | 42.29 ms |
+
+Both ran 60 compositor draws. For `left`, each of the 60 main-thread frames ran style recalc,
+layout, pre-paint, two paints and a commit, plus a raster task.<Sidenote>The 42.29 ms is the sum
+of the `BeginMainFrame` events; inside it, the layouts took 4.54 ms in all and style 6.70 ms.
+On a page with more content the cost per frame grows with what has to be laid out and
+repainted, while the transform animation stays on the compositor.</Sidenote>
+
+### The event loop and the rendering opportunity
+
+Scripts and rendering share the main thread through the **event loop** of the HTML standard. The
+loop runs one task (a script, an event handler, a timer), then the microtasks it queued (promise
+callbacks), and then, if it is time for a new frame, **updates the rendering**: it runs
+`requestAnimationFrame` callbacks, then style, layout, `ResizeObserver` and
+`IntersectionObserver`, and paint. In Chromium the "time for a new frame" signal is the
+compositor's **BeginMainFrame**, sent once per display refresh when something needs a new frame.
+
+Two consequences follow. Changes made in a `requestAnimationFrame` callback appear in the very
+next frame, because style and layout run right after it. And a task that runs for 50 ms blocks
+three frames at 60 Hz: neither input handlers nor rendering can run until it returns.
+
+## JavaScript in V8
+
+Our script is two lines, but V8 runs it through the same machinery as a large application. This
+section follows a slightly bigger function through it:
+
+```js
+function total(items) {
+  let sum = 0;
+  for (let i = 0; i < items.length; i++) {
+    sum += items[i].price;
+  }
+  return sum;
+}
+total(cart); // 7
+```
+
+The pipeline below has a **parser**, an **interpreter** and three **compilers**, each slower to
+compile but faster to run than the one before. Click a box for its source file.
+
+<BoxDiagram
+	nodes={v8Nodes}
+	edges={v8Edges}
+	selected="ign"
+	grid={{ cellW: 150, cellH: 50, gapX: 46, gapY: 40 }}
+	title="V8's pipeline: from source to optimised code and back"
+/>
+
+### Parsing and bytecode
+
+<StageIO only="v8" />
+
+V8's **scanner** turns characters into tokens, and the **parser** builds an abstract syntax tree
+(AST). Most functions on a page are never called, so V8 parses **lazily**: a function that is not
+called right away is only **pre-parsed** (`PreParser`), which checks the syntax and records which
+outer variables it uses, but builds no AST. It is fully parsed when first called. Our inline
+script compiled in 0.12 ms and ran in 0.26 ms.
+
+The decision is made per function literal, from a compile hint the parser sets while reading the
+code:
+
+```cpp
+// src/parsing/parser.cc, Parser::ParseFunctionLiteral
+const bool is_lazy =
+    eager_compile_hint == FunctionLiteral::kShouldLazyCompile;
+const bool is_top_level = AllowsLazyParsingWithoutUnresolvedVariables();
+const bool is_eager_top_level_function = !is_lazy && is_top_level;
+// ...
+const bool can_preparse = parse_lazily();
+```
+
+The hint is "eager" for a function that looks immediately invoked, such as one preceded by `(`
+in `(function () { ... })()`, because pre-parsing it and then parsing it again a moment later
+would do the work twice. Everything else is pre-parsed, and the full parse, the
+`BytecodeGenerator` run and the allocation of the function's bytecode happen on its first call.
+
+The **BytecodeGenerator** walks the AST and emits **bytecode** for **Ignition**, V8's
+interpreter. Ignition is a **register machine with an accumulator**: most instructions read or
+write one implicit register, the accumulator, and name other registers explicitly. `Star0` stores
+the accumulator into register `r0`; `Ldar r1` loads `r1` into it; `Add r0` adds `r0` to it.
+
+Step through `total(cart)`. The listing is the real output of `node --print-bytecode`; each step
+shows the accumulator, the registers and the function's **feedback vector**.
+
+<BytecodeSteps />
+
+A few things to notice.
+
+- The loop condition `i < items.length` is bytecodes @4 to @12; the body is @14 to @30; `i++` and
+  the jump back are @31 to @36. The 20 instructions take 43 bytes.
+- Every instruction that could run faster with knowledge of the types, such as a property load,
+  an addition or a comparison, carries a **feedback slot** number (`FBV[n]`). The first time it
+  runs, the interpreter records what it saw: for `items[i].price`, the **map** (shape) of the
+  object and where `price` was found; for `+`, that both operands were small integers
+  (**SignedSmall**).
+- The second iteration finds the same map in each slot and records nothing new. This is the
+  signal the optimising compilers wait for.
+
+#### Inside an Ignition handler
+
+Each bytecode has a **handler**, a small piece of machine code generated when V8 is built from
+a description in `src/interpreter/interpreter-generator.cc`. The input of a handler is the
+interpreter state passed in machine registers: the accumulator, the bytecode array, the offset of
+the current bytecode and a pointer to the **dispatch table** (one handler address per bytecode).
+Here is the handler for `GetNamedProperty`, which runs `items.length` and `items[i].price`:
+
+```cpp
+// src/interpreter/interpreter-generator.cc
+// GetNamedProperty <object> <name_index> <slot>
+//
+// Calls the LoadIC at FeedBackVector slot <slot> for <object> and the name at
+// constant pool entry <name_index>.
+IGNITION_HANDLER(GetNamedProperty, InterpreterAssembler) {
+  TNode<HeapObject> feedback_vector = LoadFeedbackVector();
+  TNode<JSAny> recv = CAST(LoadRegisterAtOperandIndex(0));
+  LazyNode<TaggedIndex> lazy_slot = [=, this] {
+    return BytecodeOperandFeedbackSlotTaggedIndex(2);
+  };
+  LazyNode<Name> lazy_name = [=, this] {
+    return CAST(LoadConstantPoolEntryAtOperandIndex(1));
+  };
+  // ...
+  AccessorAssembler accessor_asm(state());
+  auto lazy_p = accessor_asm.MakeLazyLoadICParameters(
+      lazy_context, recv, lazy_name, lazy_slot, feedback_vector);
+  accessor_asm.LoadIC_BytecodeHandler(&lazy_p, &exit_point);
+  BIND(&done);
+  {
+    SetAccumulator(var_result.value());
+    Dispatch();
+  }
+}
+```
+
+The handler reads its operands from the bytecode, runs the **load IC** (which checks the
+feedback slot for a known map, and on a miss calls into the runtime to look the property up and
+update the slot), puts the result in the accumulator and calls `Dispatch()`. Dispatch is a tail
+call: it reads the next bytecode, loads its handler from the dispatch table and jumps to it, so
+the interpreter never returns to a central loop:
+
+```cpp
+// src/interpreter/interpreter-assembler.cc
+void InterpreterAssembler::DispatchToBytecode(
+    TNode<WordT> target_bytecode, TNode<IntPtrT> new_bytecode_offset) {
+  TNode<RawPtrT> target_code_entry = Load<RawPtrT>(
+      DispatchTablePointer(), TimesSystemPointerSize(target_bytecode));
+  DispatchToBytecodeHandlerEntry(target_code_entry, new_bytecode_offset);
+}
+```
+
+`JumpLoop` and `Return` also update the function's **interrupt budget**, which lives in its
+`FeedbackCell`, and call into the runtime when it drops below zero:
+
+```cpp
+// src/interpreter/interpreter-assembler.cc, UpdateInterruptBudget
+TNode<Int32T> old_budget = LoadObjectField<Int32T>(
+    feedback_cell, offsetof(FeedbackCell, interrupt_budget_));
+TNode<Int32T> new_budget = Int32Sub(old_budget, weight);
+StoreObjectFieldNoWriteBarrier(
+    feedback_cell, offsetof(FeedbackCell, interrupt_budget_), new_budget);
+```
+
+The `weight` is the number of bytecode bytes executed since the last update, so a function's
+budget measures the bytecode it has run, not just how often it was called.
+
+The function returns 7, the same number the page's script writes into `span#total`.<Sidenote>V8
+allocates the feedback vector only after a function has run a few times (lazy feedback
+allocation, `invocation_count_for_feedback_allocation` = 8). The figure shows the slots as they
+are once the vector exists. The `TestLessThan` feedback is embedded in the bytecode
+(`EmbeddedFeedback`) in this V8 version.</Sidenote>
+
+### Tiering up
+
+Each function has an **interrupt budget**. Back edges of loops (`JumpLoop`) and returns charge it
+in proportion to the bytecode executed, and when it runs out, V8 decides whether to move the
+function to a faster tier. The first interrupt allocates the feedback vector and, since
+Sparkplug code does not depend on feedback, also queues the function for Sparkplug
+(`TieringManager::OnInterruptTick` in `src/execution/tiering-manager.cc`). The thresholds are written as a number of calls times the bytecode
+length:
+
+| Tier | What it does | Flag (V8 15.8) | Budget for `total` (43 bytes) |
+| --- | --- | --- | ---: |
+| feedback vector + **Sparkplug** | start recording types; compile bytecode → machine code in one pass, no optimisation | `invocation_count_for_feedback_allocation` = 8 | 344 |
+| **Maglev** | SSA graph + feedback → fast optimised code | `invocation_count_for_maglev` = 400 (1000 on Android) | 17,200 |
+| **Turbofan** | full speculative optimisation | `invocation_count_for_turbofan` = 3000, raised to 16,000 by `maglev_overwrite_budget` | 688,000 |
+
+Our loop runs two iterations and spends about 92 budget units per call, so it reached each tier
+after this many calls, measured with V8's `%GetOptimizationStatus` and background compilation
+turned off:
+
+| Tier reached | After call |
+| --- | ---: |
+| Sparkplug | 3 |
+| Maglev (compiled) | 191 |
+| Turbofan (running) | 7,670 |
+
+With background compilation on (the default), Maglev code was ready after call 728: the main
+thread keeps interpreting while a worker thread compiles.<Sidenote>Measured in Node 26.11.1 (V8
+14.6) with `--allow-natives-syntax`, then once more with `--no-concurrent-recompilation
+--no-baseline-batch-compilation` for the first table. The thresholds are the defaults in
+`src/flags/flag-definitions.h` at the pinned V8 15.8 commit; V8 14.6 uses the same values. Budget
+spent per call depends on the loop's length, which is why the call counts are not
+threshold ÷ 43.</Sidenote>
+
+When the budget runs out, `TieringManager::OnInterruptTick` resets the budget for the next
+tier and asks `ShouldOptimize` what to do:
+
+```cpp
+// src/execution/tiering-manager.cc, TieringManager::ShouldOptimize (shortened)
+if (current_code_kind == CodeKind::TURBOFAN_JS) {
+  return OptimizationDecision::DoNotOptimize();       // already at the top
+}
+if (TiersUpToMaglev(current_code_kind) &&
+    shared->PassesFilter(v8_flags.maglev_filter) &&
+    !shared->maglev_compilation_failed()) {
+  return OptimizationDecision::Maglev();
+}
+if (!v8_flags.turbofan || /* ... */ isolate_->BatterySaverModeEnabled()) {
+  return OptimizationDecision::DoNotOptimize();
+}
+Tagged<BytecodeArray> bytecode = shared->GetBytecodeArray(isolate_);
+if (bytecode->length() > v8_flags.max_optimized_bytecode_size) {
+  return OptimizationDecision::DoNotOptimize();       // over 60 KB of bytecode
+}
+return OptimizationDecision::TurbofanHotAndStable();
+```
+
+Two details explain behaviour you can observe. In battery-saver mode, Turbofan is skipped and code
+stays in Maglev. And when an inline cache changes state (`NotifyICChanged`), the budget is reset,
+so a function whose types are still changing waits longer before it is optimised: optimising on
+unstable feedback would only lead to a deoptimisation.
+
+The output of a tier-up is a `Code` object installed on the function, so the next call runs the
+new code directly. Optimised code also keeps **deoptimisation data**: for every point where it
+checks an assumption, a description of how to rebuild the interpreter's registers and
+accumulator from the optimised frame.
+
+The optimising compilers **speculate**. Maglev's code for `items[i].price` checks that the
+object has the map seen in the feedback and then loads `price` from a fixed offset, instead of
+looking it up by name. Its `+` assumes small integers and checks for overflow. If a check fails,
+the code **deoptimizes**: the deoptimizer rebuilds the interpreter's frame from the optimised
+frame and execution continues in Ignition, which records the new type. Calling the optimised
+`total` with `{ price: 2.5, name: "x" }` deoptimized with reason **"wrong map"** at bytecode
+offset 4. The function can be optimised again later with the wider feedback.
+
+### Hidden classes and inline caches
+
+A JavaScript object can gain properties at any time, so a property lookup by name in a hash
+table would be the obvious implementation, and a slow one. V8 instead gives every object a
+**map** (also called a **hidden class**): a description of its layout, saying which properties
+it has and at which offset each is stored. Objects built the same way share a map. Adding a
+property moves the object along a **transition** to a new map, and the transitions form a tree,
+so the next object built the same way finds the existing maps.
+
+Creating a property follows that tree. `Map::TransitionToDataProperty` takes the object's
+current map and the new property's name and first looks for an existing transition; only if there
+is none does it copy the map, add a field descriptor and record the new transition:
+
+```cpp
+// src/objects/map.cc, Map::TransitionToDataProperty (shortened)
+MaybeHandle<Map> maybe_transition = TransitionsAccessor::SearchTransition(
+    isolate, map, *name, PropertyKind::kData, attributes);
+Handle<Map> transition;
+if (maybe_transition.ToHandle(&transition)) {
+  InternalIndex descriptor = transition->LastAdded();
+  return UpdateDescriptorForValue(isolate, transition, descriptor, constness,
+                                  value);                // reuse the existing map
+}
+// ...
+if (!map->TooManyFastProperties(store_origin)) {
+  Representation representation = Object::OptimalRepresentation(*value);
+  DirectHandle<FieldType> type =
+      Object::OptimalType(*value, isolate, representation);
+  maybe_map = Map::CopyWithField(isolate, map, name, type, attributes,
+                                 constness, representation, flag);
+}
+// ... too many properties: switch the object to dictionary (hash table) mode
+```
+
+A map also records each field's **representation**: a small integer (Smi), a double or a
+pointer. `price: 3` creates a field with Smi representation; storing `2.5` into it later
+generalises the field to double, which changes what optimised code may assume. With too many
+properties, an object leaves the map system altogether and becomes a **dictionary-mode** object
+backed by a hash table, which is slower to read.
+
+An **inline cache** (IC) is the feedback slot of one property access. It remembers the maps it
+has seen and, for each, a **handler**: how to get the property (for example "load in-object field
+1"). It moves through these states:
+
+- **uninitialized (0)**: never ran;
+- **monomorphic (1)**: one map seen, the fastest case;
+- **polymorphic (P)**: 2 to 4 maps (`max_valid_polymorphic_map_count` = 4);
+- **homomorphic (H)**: new in V8 15.8. Many maps, but they all use the *same* handler, for
+  example because `price` is always the first field. The IC keeps a small cache of maps (8 by
+  default, `homomorphic_ic_count`) and one handler;
+- **megamorphic (N)**: many maps with different handlers. V8 stops tracking maps for this access
+  and uses an isolate-wide lookup cache instead.
+
+The transitions are in `IC::SetCache`, which runs on every IC miss. Each state tries its own
+update and falls through to the next, more general state when it cannot:
+
+```cpp
+// src/ic/ic.cc, IC::SetCache (shortened)
+switch (state()) {
+  case UNINITIALIZED:
+    UpdateMonomorphicIC(handler, name);
+    break;
+  case RECOMPUTE_HANDLER:
+  case MONOMORPHIC:
+    // ...
+    [[fallthrough]];
+  case POLYMORPHIC:
+    if (UpdatePolymorphicIC(name, handler)) break;   // fails at 4 maps
+    // ...
+    [[fallthrough]];
+  case HOMOMORPHIC:
+    if (UpdateHomomorphicIC(handler, name)) break;   // needs one shared handler
+    // ...
+    CopyICToMegamorphicCache(name);
+    // ... becomes MEGAMORPHIC
+```
+
+Step through the creation of a few objects, then one property load that sees more and more
+shapes:
+
+<MapSteps />
+
+What the figure shows, each checked in V8:
+
+- `new Item("pen", 3)` and `new Item("ink", 4)` end up with the **same map**
+  (`%HaveSameMap` returns true). The constructor's initial map reserves room for 10 in-object
+  properties (instance size 104 bytes) until V8 has seen enough constructions to shrink it
+  (**slack tracking**).
+- Adding `color` to one of them moves only that object to a new map.
+- Two object literals with the same properties in a different order have **different maps**:
+  the order is part of the shape.
+- `getPrice(o)` called with five objects of five shapes goes `0 → 1 → P → P → P → N` in V8's IC
+  log. The first object stores `price` in field 0 and the others in field 1, so the handlers
+  differ and the homomorphic state cannot be used.
+
+To see the homomorphic state, I ran the same experiment in Chrome 158 with six objects that all
+store `price` first (`{ price: 1, a: 1 }`, `{ price: 2, b: 1 }`, ...). Its IC went
+`0 → 1 → P → P → P → H` and stayed there for the sixth object, while the five shapes above still
+went `... → P → N`:
+
+| Receivers seen by `o.price` | Node 26 (V8 14.6) | Chrome 158 (V8 15.8) |
+| --- | --- | --- |
+| 5 shapes, `price` at different offsets | `0 → 1 → P → P → P → N` | `0 → 1 → P → P → P → N` |
+| 6 shapes, `price` always first | `0 → 1 → P → P → P → N` | `0 → 1 → P → P → P → H` |
+
+<Sidenote>Logged with `--log-ic --no-lazy-feedback-allocation` (in Chrome via `--js-flags`, which
+writes one log per V8 isolate); without the second flag the first calls run before the feedback
+vector exists and are not logged. The Chrome log reports V8 15.8.62.84. In V8 15.8 the
+`homomorphic_ic` feature is in the shipped list of `src/flags/feature-flags.h`, so it is on by
+default; Node 26's V8 does not have it.</Sidenote>
+
+The practical rule: create objects of one kind in one place (a constructor, a class, or one
+literal shape), add all properties up front in the same order, and avoid deleting properties.
+Code that touches objects of one shape stays monomorphic and lets Maglev and Turbofan load
+fields from fixed offsets.
+
+### Memory
+
+Two garbage collectors share the renderer's heap. V8's collector (**Orinoco**) handles JavaScript
+objects. New objects are allocated in a small **young generation** that is collected often by
+copying the survivors, because most objects die young; objects that survive move to the **old
+generation**, which is marked and compacted mostly on background threads. Blink's C++ objects
+(DOM nodes, layout objects, `ComputedStyle`) live in **Oilpan**, a C++ garbage-collected heap that
+is now part of V8 as `cppgc`. Because both live in one process, V8 can trace a reference from a
+JavaScript wrapper to a DOM node and back in one marking pass, so a cycle between a node and a
+closure is still collected.
+
+## A map of the codebase
+
+The pieces above live in a handful of directories. Click one for what it contains and where to
+start reading.
+
+<BoxDiagram
+	nodes={codeNodes}
+	edges={codeEdges}
+	selected="layout"
+	grid={{ cellW: 150, cellH: 50, gapX: 46, gapY: 40 }}
+	title="Where the pipeline lives in chromium/src"
+/>
+
+A good first reading path follows one frame:
+
+| Step | Start reading |
+| --- | --- |
+| Navigation | `content/browser/renderer_host/navigation_request.cc` |
+| Commit in the renderer | `content/renderer/render_frame_impl.cc`, `core/loader/document_loader.cc` |
+| HTML parsing | `core/html/parser/html_document_parser.cc`, `html_tokenizer.cc`, `html_tree_builder.cc` |
+| Style | `core/css/resolver/style_resolver.cc`, `core/css/selector_checker.cc`, `core/css/rule_set.cc` |
+| Lifecycle | `core/frame/local_frame_view.cc` (`UpdateLifecyclePhasesInternal`) |
+| Layout | `core/layout/block_layout_algorithm.cc`, `core/layout/inline/` |
+| Pre-paint and paint | `core/paint/pre_paint_tree_walk.cc`, `core/paint/` |
+| Layerization | `platform/graphics/compositing/paint_artifact_compositor.cc` |
+| Compositor | `cc/trees/layer_tree_host_impl.cc`, `cc/scheduler/scheduler.cc`, `cc/tiles/tile_manager.cc` |
+| Display | `components/viz/service/display/display.cc`, `surface_aggregator.cc` |
+| V8 | `src/parsing/`, `src/interpreter/`, `src/maglev/`, `src/compiler/`, `src/ic/` |
+
+Paths under `core/` and `platform/` are relative to `third_party/blink/renderer/`; V8 paths are
+relative to the `v8/` repository.
+
+## Practical consequences
+
+- **Put blocking scripts at the end, or mark them `defer` or `async`.** A blocking script in the
+  head stops the parser until it is downloaded and run; the preload scanner fetches later
+  resources early but cannot build the DOM.
+- **CSS blocks rendering.** A style sheet in the head must be loaded before the first frame,
+  because painting without it would show unstyled content. Keep the critical CSS small.
+- **Batch DOM reads and writes.** Reading `offsetHeight`, `getBoundingClientRect()` or
+  `getComputedStyle()` after a write forces style and layout immediately.
+- **Animate `transform` and `opacity`.** They change property trees on the compositor; geometry
+  properties rerun layout and paint each frame. Use `will-change` sparingly: each layer costs
+  GPU memory for its tiles.
+- **Keep object shapes stable** and functions monomorphic, and split long tasks so the main thread
+  can produce a frame every 16 ms.
+
+## Summary
+
+- Chromium runs a page across processes: the browser process navigates, the network service
+  fetches, a renderer turns HTML, CSS and JavaScript into compositor frames, and the GPU process
+  draws them.
+- On the renderer's main thread, the HTML tokenizer and tree builder build the DOM; scripts can
+  stop the parser; style resolves every property through buckets, right-to-left matching and
+  the cascade; LayoutNG turns styles into immutable fragments.
+- Paint records display lists, not pixels; property trees and layers let the compositor thread
+  scroll and animate without the main thread; tiles are rasterized on the GPU and drawn by Viz.
+- V8 parses lazily, interprets bytecode with Ignition while recording type feedback, and moves
+  hot functions to Sparkplug, Maglev and Turbofan, which speculate on that feedback and
+  deoptimize when it is wrong.
+- Hidden classes and inline caches make property access fast when objects share shapes.
+
+## References
+
+- Chromium source at
+  [158.0.8127.108](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:),
+  in particular
+  [`html_document_parser.cc`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:third_party/blink/renderer/core/html/parser/html_document_parser.cc),
+  [`rule_set.cc`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:third_party/blink/renderer/core/css/rule_set.cc),
+  [`selector_filter.h`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:third_party/blink/renderer/core/css/selector_filter.h),
+  [`document_lifecycle.h`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:third_party/blink/renderer/core/dom/document_lifecycle.h),
+  [`margin_strut.h`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:third_party/blink/renderer/core/layout/margin_strut.h),
+  [`paint_artifact_compositor.cc`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.cc)
+  and
+  [`tile_size_calculator.cc`](https://source.chromium.org/chromium/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605:cc/layers/tile_size_calculator.cc).
+- V8 source at
+  [15.8.62.84](https://chromium.googlesource.com/v8/v8/+/87d7094b57ea42ac78cc43b88db46808eca9829f),
+  in particular
+  [`flag-definitions.h`](https://chromium.googlesource.com/v8/v8/+/87d7094b57ea42ac78cc43b88db46808eca9829f/src/flags/flag-definitions.h)
+  and
+  [`bytecodes.h`](https://chromium.googlesource.com/v8/v8/+/87d7094b57ea42ac78cc43b88db46808eca9829f/src/interpreter/bytecodes.h).
+- WHATWG, [HTML Standard](https://html.spec.whatwg.org/multipage/parsing.html): parsing HTML
+  documents, and [event loops](https://html.spec.whatwg.org/multipage/webappapis.html#event-loops).
+- W3C, [CSS 2.1 Appendix E](https://www.w3.org/TR/CSS21/zindex.html): elaborate description of
+  stacking contexts (paint order).
+- Chromium, [RenderingNG architecture](https://developer.chrome.com/docs/chromium/renderingng-architecture)
+  and [RenderingNG data structures](https://developer.chrome.com/docs/chromium/renderingng-data-structures).
+- Chromium, [Life of a Pixel](https://bit.ly/lifeofapixel) (slides by the rendering team).
+- V8 blog: [Ignition](https://v8.dev/blog/ignition-interpreter),
+  [Sparkplug](https://v8.dev/blog/sparkplug), [Maglev](https://v8.dev/blog/maglev),
+  [Fast properties](https://v8.dev/blog/fast-properties) and
+  [Oilpan in V8](https://v8.dev/blog/oilpan-library).
