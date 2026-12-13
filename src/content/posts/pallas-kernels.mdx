@@ -1,0 +1,1170 @@
+---
+title: "Writing Kernels in Pallas: From a Grid of Blocks to Flash Attention"
+description: "Pallas is JAX's kernel language. This post builds it up from the ground: Refs, the grid, BlockSpecs and the HBM-to-VMEM pipeline that Pallas generates on TPUs, then uses them to write softmax, layer norm (forward and backward), GEMV, GEMM and flash attention, with the cost of each kernel worked out on a roofline. Every kernel was run and checked in interpret mode with JAX 0.12.1."
+date: 2026-12-13
+tags: [DL Frameworks, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import LayoutPanels from "../../utils/cute/LayoutPanels.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import OnlineSoftmax from "../../utils/gpu/OnlineSoftmax.astro";
+import PallasGridSteps from "../../utils/pallas/PallasGridSteps.astro";
+import PipelineTimeline from "../../utils/pallas/PipelineTimeline.astro";
+import {
+	compileEdges,
+	compileNodes,
+	memoryEdges,
+	memoryNodes,
+	programIdPanels,
+	vregTiling,
+} from "../../utils/pallas/pallasFigures";
+
+## Background
+
+In JAX you usually describe *what* to compute, `jnp.exp(x) / jnp.sum(jnp.exp(x))`, and the XLA
+compiler decides *how*: which operations to fuse, which tiles to move into fast memory and in
+what order. That works well for most programs. It fails when the best schedule needs knowledge
+the compiler does not have. Flash attention is the classic example: XLA will not, on its own,
+invent the trick of never writing the $N \times N$ score matrix to memory.
+
+**Pallas** is JAX's answer: a way to write the kernel yourself, in Python, with `jnp` operations,
+while still controlling the parts that decide speed: how the arrays are cut into blocks, which
+block each step of the kernel sees, what stays in fast on-chip memory and what is accumulated
+where. The same kernel compiles for TPUs (through the **Mosaic** compiler) and for NVIDIA GPUs
+(through Triton or Mosaic GPU), and runs on a CPU in **interpret mode** for testing. Pallas is
+to JAX roughly what [Triton](/blog/triton-jit/) is to PyTorch, but its programming model was
+designed around the TPU, where one core walks through the work *in order*, not thousands of
+threads at once.
+
+This post builds Pallas up from the basics and then uses it on the kernels that matter in a
+transformer:
+
+1. **The programming model**: `Ref`s, the grid, `BlockSpec`s and interpret mode.
+2. **From Python to a TPU kernel**: what `pallas_call` traces and what Mosaic receives.
+3. **The TPU underneath**: memory spaces, (8, 128) vector registers, the pipeline Pallas
+   builds around every kernel, and the rules for revisiting output blocks.
+4. **How fast can a kernel be?** Arithmetic intensity and the roofline.
+5. **Softmax**, one row block at a time and then for rows too long for memory.
+6. **Layer norm**, forward and a hand-derived backward pass wired up with `custom_vjp`.
+7. **GEMV**, the textbook memory-bound kernel.
+8. **GEMM**, with an accumulator and a choice of block sizes worked out from the traffic.
+9. **Flash attention**, including causal masking that skips both compute and memory traffic.
+10. A short tour of **Pallas on GPUs** and a list of **sharp edges**.
+
+If you have not seen how JAX traces Python into a jaxpr, [Inside JAX](/blog/jax-internals/)
+explains it; Pallas reuses that machinery. The flash attention algorithm itself is derived in
+[FlashAttention, from Online Softmax to a CuTe DSL Kernel](/blog/flash-attention/); here we
+focus on how it maps onto Pallas.
+
+Every kernel below was run with JAX 0.12.1 on a CPU in two interpret modes (`interpret=True`
+and the TPU simulator `pltpu.InterpretParams()`) and compared with a plain-JAX reference. All
+of them also lower to Mosaic for a TPU v5e target. None was run on a real TPU or GPU, so
+the performance statements are derived from the hardware numbers, not measured.<Sidenote>The
+largest deviations from the references: 0 for add, 9 × 10⁻⁸ for both softmaxes, 7 × 10⁻⁷ for
+layer norm forward and 3 × 10⁻⁶ for its gradients, 3 × 10⁻⁵ for GEMV (K = 1024 terms in
+float32), one bfloat16 rounding for GEMM, and 5 × 10⁻⁷ for flash attention, causal or not. The
+flash kernel also agrees with JAX's own TPU flash attention (run in interpret mode) to
+2.4 × 10⁻⁷. Source links point at JAX commit
+[f89b64d](https://github.com/jax-ml/jax/tree/f89b64d60e936e8612f15d8d5dd0c0003d5007fb), the
+`jax-v0.12.1` tag.</Sidenote>
+
+## The programming model
+
+### Kernels see Refs, not arrays
+
+Here is a complete Pallas kernel that adds two matrices:
+
+```python
+import functools, math
+import jax, jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu   # TPU-specific: VMEM, CompilerParams
+
+def add_kernel(x_ref, y_ref, o_ref):
+    o_ref[...] = x_ref[...] + y_ref[...]
+
+def add(x, y, *, bm=8, bn=128):
+    M, N = x.shape
+    spec = pl.BlockSpec((bm, bn), lambda i, j: (i, j))
+    return pl.pallas_call(
+        add_kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid=(M // bm, N // bn),
+        in_specs=[spec, spec],
+        out_specs=spec,
+    )(x, y)
+```
+
+Two functions, two worlds. `add` works on ordinary `jax.Array`s and can sit inside any jitted
+program. `add_kernel` is the **kernel**: it receives one **`Ref`** per input and per output. A
+`Ref` is a *mutable reference to a buffer in memory*, not a value. Reading it, `x_ref[...]`,
+loads the buffer's contents into registers and gives you an array you can use with `jnp` and
+`lax`. Writing it, `o_ref[...] = value`, stores into the buffer. The kernel returns nothing:
+its only effect is what it writes into the output `Ref`s.<Sidenote>`x_ref[...]` reads the whole
+buffer. You can also read a slice: `x_ref[0:4, :]`, or with a dynamic start,
+`x_ref[pl.ds(start, size), :]`, where `pl.ds` means "dynamic slice". `x_ref.at[...]` makes a
+view of a sub-buffer without reading it, which is what you pass to copy operations.</Sidenote>
+
+Why `Ref`s instead of values? Because a kernel's whole job is managing memory. A value has no
+location; a `Ref` does, and the location decides the speed. On a TPU the kernel's `Ref`s point
+into **VMEM**, a fast on-chip memory, while the full arrays stay in the slow, large **HBM**.
+Somebody has to move data between the two. In the kernel above that somebody is Pallas, driven
+by two arguments we have not explained yet: `grid` and the `BlockSpec`s.
+
+### The grid: a kernel in a loop
+
+`pallas_call` does not run the kernel once. It runs it once per point of the **grid**, a tuple
+of loop bounds. `grid=(n, m)` means
+
+```python
+for i in range(n):
+    for j in range(m):
+        add_kernel(...)   # one "program"
+```
+
+Each invocation is called a **program**. Inside the kernel, `pl.program_id(axis)` returns the
+current loop index along `axis` and `pl.num_programs(axis)` the loop bound. On a TPU the loops
+really run in this order, one after another, on one core (we will meet the exceptions). On a GPU
+each program becomes a CUDA thread block and they run in parallel. That difference will matter
+when we write reductions.
+
+### BlockSpecs: which block each program sees
+
+The kernel never sees the whole array. A **`BlockSpec`** says which piece it sees. It has two
+parts:
+
+- a **block shape**, the shape of the buffer the kernel gets, for example `(bm, bn)`;
+- an **index map**, a function from the program's grid indices to a **block index**, one
+  integer per array axis.
+
+The block index is in units of blocks: Pallas multiplies it by the block shape to find the first
+element. For a 2-D array, block index $(b_0, b_1)$ with block shape $(s_0, s_1)$ selects
+
+$$
+\text{rows } b_0 s_0, \ldots, b_0 s_0 + s_0 - 1, \qquad
+\text{columns } b_1 s_1, \ldots, b_1 s_1 + s_1 - 1.
+$$
+
+The figure below is produced by a Pallas kernel that writes its own `program_id` into its output
+block, run in interpret mode. Look at the first tab: the array is $8 \times 6$, the block shape
+$(2, 3)$, the grid $(4, 2)$, and the index map returns $(i, j)$. Program $(2, 1)$ gets block
+index $(2, 1)$, so by the formula it owns rows $2 \cdot 2 = 4$ to $5$ and columns
+$1 \cdot 3 = 3$ to $5$: the six cells labelled `2,1`.
+
+<LayoutPanels panels={programIdPanels} label="Index maps" />
+
+The other tabs show three things to remember:
+
+- **The index map is arbitrary code.** Swapping its outputs (second tab) changes which program
+  owns which block, without touching the kernel. This is how a matmul kernel reads `x` by rows
+  and `y` by columns from the same grid.
+- **Ragged edges are allowed** (third tab). If the block shape does not divide the array, the
+  last blocks hang over the edge. Pallas pads them on input with unspecified values (NaN in
+  interpret mode) and drops the out-of-range part on output. Your kernel must not let padding
+  leak into results, for example into a row sum.
+- **Several programs can map to the same block** (fourth tab). With a 3-D grid whose index map
+  ignores `k`, programs $(i, j, 0)$, $(i, j, 1)$ and $(i, j, 2)$ all get output block $(i, j)$.
+  Run in order, the last write wins. This is the hook for **reductions**: if the programs that
+  share an output block are consecutive, they can accumulate into it.
+
+`None` in a block shape means "size 1, and squeeze this axis away", so a block shape
+`(None, bq, d)` on a `(heads, seq, d)` array gives the kernel a 2-D `(bq, d)` `Ref`. Omitting
+`in_specs` gives every program the whole array.
+
+### Running without a TPU: interpret mode
+
+Pass `interpret=True` to `pallas_call` and the kernel runs on any backend, CPU included, as a
+plain JAX loop over the grid. Out-of-bounds padding and uninitialised outputs come out as NaN,
+which makes bugs visible. Passing `interpret=pltpu.InterpretParams()` instead turns on the TPU
+simulator: it models HBM, VMEM, DMAs and semaphores, copies blocks only when a real TPU would,
+and raises an error on races and on illegal revisits of output blocks. It is the best way to
+develop TPU kernels without a TPU, and it is how every kernel in this post was tested.
+
+## From Python to a TPU kernel
+
+What does `pallas_call` do with `add_kernel`? It traces it, like `jax.jit` traces a function,
+but with `Ref`s of the **block** shape as arguments
+([`_trace_kernel_to_jaxpr`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/pallas/pallas_call.py#L812)).
+With `debug=True` it prints the result. For `add` with $(8, 128)$ blocks:
+
+```text
+{ lambda ; a:Ref<default>{f32[8,128]} b:Ref<default>{f32[8,128]} c:Ref<default>{f32[8,128]}. let
+    d:f32[8,128] <- a[...]
+    e:f32[8,128] <- b[...]
+    f:f32[8,128] = add d e
+    c[...] <- f
+  in () }
+```
+
+The arrows are the `Ref` operations: `d <- a[...]` is a read, `c[...] <- f` a write. The body
+is an ordinary jaxpr in between. In the program that *calls* the kernel, the whole thing becomes a
+single `pallas_call` equation carrying this jaxpr, the grid and the `BlockSpec`s. Its lowering
+rule ([`_pallas_call_lowering`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/pallas/pallas_call.py#L863))
+then picks a backend by platform. Click the boxes:
+
+<BoxDiagram
+	nodes={compileNodes}
+	edges={compileEdges}
+	selected="tpu"
+	grid={{ cellW: 160, cellH: 58, gapX: 22, gapY: 34 }}
+	title="One kernel, four ways to run it"
+/>
+
+On a TPU, the jaxpr is lowered to an MLIR module for Mosaic. Here is the module for `add` with
+$(8, 128)$ blocks on a $(16, 256)$ array, as printed by `debug=True` (lowered on a CPU for a TPU
+target; long lines wrapped and the other two `window_params` entries elided):
+
+```mlir
+func.func @add_kernel(%arg0: i32, %arg1: i32,
+    %x_ref: memref<8x128xf32, #tpu.memory_space<vmem>>,
+    %y_ref: memref<8x128xf32, #tpu.memory_space<vmem>>,
+    %o_ref: memref<8x128xf32, #tpu.memory_space<vmem>>)
+    attributes {dimension_semantics = [#tpu.dimension_semantics<arbitrary>, #tpu.dimension_semantics<arbitrary>],
+                iteration_bounds = array<i64: 2, 2>,
+                window_params = [{transform_indices = @transform_0, window_bounds = array<i64: 8, 128>}, ...]} {
+  %c0 = arith.constant 0 : index
+  %get3A = vector.load %x_ref[%c0, %c0] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+  %get3A_0 = vector.load %y_ref[%c0, %c0] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+  %add3A = arith.addf %get3A, %get3A_0 : vector<8x128xf32>
+  tpu.vector_store %o_ref[%c0, %c0], %add3A <strides = []> : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>,
+  return
+}
+func.func @transform_0(%arg0: i32, %arg1: i32) -> (i32, i32) {
+  return %arg0, %arg1 : i32, i32
+}
+```
+
+Read it from the signature. The first two arguments are the grid indices. The `Ref`s became
+`memref`s **in VMEM**. The body is a vector load, an add and a vector store. What is missing is
+just as telling: there is no copy from HBM anywhere. The grid is recorded as
+`iteration_bounds`, and each `BlockSpec` became a `window_params` entry whose
+`transform_indices` function is the index map. The pipeline that moves blocks between HBM and
+VMEM is generated later, by the Mosaic compiler in libtpu, from these annotations. The module
+is serialized into a `tpu_custom_call` in the surrounding XLA program, so XLA treats the kernel
+as one opaque operation.<Sidenote>`pallas_call` has a batching rule, so `jax.vmap` of a kernel
+works (it adds a grid axis), and a JVP rule that differentiates the kernel body, so `jax.jvp`
+works too. `jax.grad` does not: it fails with "Linearization failed to produce known values for
+all output primals". Reverse mode needs a backward kernel written by hand and attached with
+`jax.custom_vjp`, as we do for layer norm below. All three were checked on the softmax
+kernel.</Sidenote>
+
+## The TPU underneath
+
+To write fast Pallas kernels you need a rough model of the machine. A TPU TensorCore is, in the
+words of the Pallas docs, a "sequential machine with a very wide vector register": closer to a
+CPU with huge SIMD units than to a GPU with thousands of threads.
+
+### Memory spaces and registers
+
+<BoxDiagram
+	nodes={memoryNodes}
+	edges={memoryEdges}
+	selected="vmem"
+	grid={{ cellW: 190, cellH: 56, gapX: 26, gapY: 30 }}
+	title="A TensorCore's memories and compute units"
+/>
+
+Data flows down this picture. The kernel's inputs start in **HBM**. A **DMA** (direct memory
+access, a copy done by a separate engine while the core keeps working) moves a block into
+**VMEM**. A `Ref` read loads from VMEM into **vector registers**, where the **VPU** (vector
+unit) does elementwise work and the **MXU** (matrix unit) does matrix products. Scalars, such as
+`program_id` and loop counters, live in **SMEM** and scalar registers and run on the scalar
+unit, which also issues the DMAs. The numbers for four recent chips, as JAX itself records them
+in [`jax/_src/tpu_info.py`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/tpu_info.py):
+
+| Chip   |    VMEM | HBM bandwidth | bf16 FLOP/s | MXUs per core |
+| ------ | ------: | ------------: | ----------: | ------------: |
+| v5e    | 128 MiB |      820 GB/s |      197 T  |    4 × 128²   |
+| v5p    |  64 MiB |    1,230 GB/s |    229.5 T  |    4 × 128²   |
+| v6e    | 128 MiB |    1,640 GB/s |      920 T  |    2 × 256²   |
+| TPU7x  |  64 MiB |    3,700 GB/s |    1,155 T  |    2 × 256²   |
+
+A vector register holds an $8 \times 128$ tile of 32-bit values: 8 **sublanes** by 128
+**lanes**. When you load an array, its *last two* axes are cut into such tiles; any leading
+axes just mean more registers. The figure shows the idea scaled down by 4 in rows and 32 in
+columns: a $(3, 10)$ array in $(2, 4)$ "registers" stands for the $(12, 320)$ array in
+$(8, 128)$ registers from the Pallas TPU guide. Both need $2 \times 3 = 6$ registers.
+
+<LayoutPanels panels={vregTiling} label="Register tiling" />
+
+Count the padding: $3 \times 10 = 30$ real elements occupy $4 \times 12 = 48$ slots, so 37.5%
+of the work is wasted, exactly as for $(12, 320)$ in $(16, 384)$ slots. Three rules follow:
+
+- **Make the last two block dimensions multiples of 8 and 128** (or equal to the full array
+  dimension). Pallas TPU enforces this for `BlockSpec`s.
+- **Avoid size-1 trailing axes.** A `(bm, 1)` array uses one lane out of 128. Adding two
+  $1 \times 1$ arrays costs as much as adding two $8 \times 128$ arrays.
+- **Reductions along the last axis are the slowest**, because they combine values across lanes.
+  Reductions over leading axes are plain elementwise adds of registers.
+
+### The pipeline Pallas builds
+
+Suppose the grid has $N$ steps and each step copies a block in (time $t_\text{in}$), computes
+($t_c$) and copies a block out ($t_\text{out}$). Done naively, one after another, the total is
+
+$$
+T_1 = N\,(t_\text{in} + t_c + t_\text{out}).
+$$
+
+The core sits idle during every copy. Pallas instead **double-buffers** every `BlockSpec`: it
+keeps two VMEM buffers per operand, and while the kernel computes on block $i$ in one buffer, a
+DMA fills the other with block $i + 1$. The loop it generates, from the
+[pipelining guide](https://docs.jax.dev/en/latest/pallas/pipelining.html), is
+
+```python
+copy_in_start(A[0], X[0])                    # prologue
+for i in range(N):
+    copy_in_start(A[i + 1], X[(i + 1) % 2])  # prefetch the next block
+    copy_in_wait(X[i % 2])
+    Y[i % 2] = kernel(X[i % 2])
+    copy_out_start(Y[i % 2], A[i])
+    copy_out_wait(Y[(i + 1) % 2])            # before the next step reuses it
+```
+
+Drag the sliders. Each row of the chart is a resource: the DMA engine moving blocks, and the
+core running the kernel body.
+
+<PipelineTimeline buffers={2} tIn={1} tCompute={2} tOut={1} steps={6} title="Copy and compute overlap with two buffers" />
+
+In steady state each step needs $t_c$ of compute and $t_\text{in} + t_\text{out}$ of DMA time
+(both copies share HBM bandwidth), and the two overlap, so a step costs
+$\max(t_c,\ t_\text{in} + t_\text{out})$. Only the first copy-in and the last copy-out have
+nothing to hide behind. For a compute-bound kernel that gives
+
+$$
+T_2 \approx t_\text{in} + N\, t_c + t_\text{out}.
+$$
+
+With the defaults ($t_\text{in} = t_\text{out} = 1$, $t_c = 2$, $N = 6$): one buffer takes
+$6 \times 4 = 24$ time units, two buffers take $1 + 12 + 1 = 14$. A third buffer (click the tab)
+does not help here, because the compute unit is already busy all the time. Now make the copies
+slower than the compute (copy-in 2, compute 0.5, copy-out 2): the DMA lane is busy without a gap
+and the total becomes $N (t_\text{in} + t_\text{out})$. That kernel is **memory-bound**, and no
+amount of buffering helps; only moving fewer bytes does.<Sidenote>The chart is a model, not a
+measurement: one DMA channel at full bandwidth serves copies in the order the loop starts them,
+which is how the pipeline guide reasons about it. Extra buffers help when the *latency* of a
+copy, not the bandwidth, is the bottleneck; `pl.BlockSpec(..., pipeline_mode=pl.Buffered(3))`
+asks for them.</Sidenote>
+
+### Grid order, revisiting and dimension semantics
+
+Pallas adds one optimisation to this loop, and it is what makes reductions work. Before copying,
+it compares the block index with the previous step's. **If an input block is the same as in the
+previous step, it is not copied again**; if an output block is the same as in the next step, it
+is **not written back yet**. The TPU interpreter implements exactly this rule:
+it copies an input when the step is the first or the start index changed
+([line 2441](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/pallas/mosaic/interpret/interpret_pallas_call.py#L2441)),
+and writes an output back when the step is the last or the next start index differs
+([line 2524](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/pallas/mosaic/interpret/interpret_pallas_call.py#L2524)).
+
+Two consequences:
+
+1. **An output block that stays put across consecutive steps lives in VMEM the whole time**, so
+   the kernel can read it, add to it and write it again. It is an accumulator for free.
+2. **An output block must not be revisited after it has been left.** Its partial result has
+   already been written to HBM, and the next visit starts from an uninitialised buffer, not from
+   that partial result.
+
+The figure steps through a wrong sum kernel that breaks rule 2. It reduces a $(3, 16, 128)$
+array over its first axis, with the reduction axis `r` as the *outer* grid axis:
+
+<PallasGridSteps preset="badSum" step={2} />
+
+At step 3, program $(1, 0)$ returns to output block $(0, 0)$, which was left after step 1. The
+TPU interpreter stops right there with "Revisited block … of output 0 in iteration (1, 0). The
+block was previously visited in iterations (0, 0) through (0, 0)". The plain interpreter runs to
+the end and returns NaN everywhere, because the kernel also never initialised the output. The fix
+is the pattern used by every reduction in this post:
+
+```python
+def sum_kernel(x_ref, o_ref):
+    @pl.when(pl.program_id(1) == 0)          # first step of the reduction: initialise
+    def _():
+        o_ref[...] = jnp.zeros_like(o_ref)
+    o_ref[...] += x_ref[...]
+
+# grid = (M // bm, R): the reduction axis is LAST, so each output block's visits are consecutive
+```
+
+`pl.when(cond)` runs the decorated function only when `cond` is true; it lowers to an `scf.if`
+in Mosaic.
+
+Finally, **dimension semantics** tell the compiler which grid axes are independent. Chips with
+two TensorCores per device (v4 and v5p "megacore") can split a grid axis across both cores, but
+only one marked `"parallel"`. An axis along which an output block is accumulated must be
+`"arbitrary"` (sequential):
+
+```python
+compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary"))
+```
+
+As a rule the grid is some parallel axes followed by some arbitrary ones, and reductions go last.<Sidenote>The
+TPU interpreter takes "parallel" at its word: it visits every parallel axis in a random
+permutation (seed 0 unless `InterpretParams(random_seed=...)` says otherwise), so a kernel whose
+result secretly depends on the order of a parallel axis gives wrong answers in testing. The order
+can change the number of copies: on JAX's causal flash attention with $N = 1024$, the shuffled
+query order costs 36 copies of $K$ instead of the 35 of grid order.</Sidenote>
+
+## How fast can a kernel be?
+
+A kernel step needs at least the time to do its arithmetic and at least the time to move its
+bytes. With the pipeline overlapping the two, the slower one wins:
+
+$$
+T \ge \max\!\left(\frac{\text{FLOPs}}{F},\ \frac{\text{bytes}}{\beta}\right),
+$$
+
+where $F$ is the chip's peak FLOP/s and $\beta$ its HBM bandwidth. Divide both sides of
+"compute takes longer than memory" by bytes:
+
+$$
+\frac{\text{FLOPs}}{F} \ge \frac{\text{bytes}}{\beta}
+\quad\Longleftrightarrow\quad
+I = \frac{\text{FLOPs}}{\text{bytes}} \ge \frac{F}{\beta}.
+$$
+
+$I$ is the kernel's **arithmetic intensity**. Above the **ridge point** $F / \beta$ a kernel can
+be compute-bound; below it, it is memory-bound and runs at best at $I \cdot \beta$ FLOP/s. For a
+v5e, $F / \beta = 197 \times 10^{12} / 820 \times 10^9 = 240.2$ FLOP/byte; for a v6e it is
+$561$. The **roofline** plots the best possible speed against intensity:
+
+<LineChart
+	x={() => Array.from({ length: 121 }, (_, i) => -4 + i * 0.125)}
+	series={[
+		{ name: "TPU v5e", fn: (x) => Math.min(197, 0.82 * Math.pow(2, x)) },
+		{ name: "TPU v6e", fn: (x) => Math.min(920, 1.64 * Math.pow(2, x)) },
+	]}
+	xLabel="log₂ of arithmetic intensity (FLOP per byte)"
+	yLabel="attainable bf16 TFLOP/s"
+	title="Roofline: min(peak, intensity × bandwidth)"
+/>
+
+The kernels in this post sit at very different places on it. For a v5e, with the intensities
+derived in each section:
+
+| Kernel                                     | Intensity (FLOP/byte) | Bound   | Best time on v5e |
+| ------------------------------------------ | --------------------: | ------- | ---------------: |
+| add, f32, 4096 × 4096                      |                 0.083 | memory  |           246 µs |
+| softmax, f32, 4096 × 4096                  |                 0.625 | memory  |           164 µs |
+| GEMV, bf16, 4096 × 4096                    |                  1.00 | memory  |            41 µs |
+| GEMM, bf16, 4096³, blocks 128 × 128 × 128  |                    64 | memory  |         2,660 µs |
+| GEMM, bf16, 4096³, blocks 512 × 1024 × 1024 |                 341 | compute |           698 µs |
+
+The memory-bound times are bytes divided by 820 GB/s; the compute-bound time is
+$2 \cdot 4096^3$ FLOPs divided by 197 TFLOP/s. The same GEMM is memory-bound or compute-bound
+depending only on the block sizes, which we will derive below.
+
+## Softmax
+
+Softmax of a row $s_1, \ldots, s_N$ is $p_k = e^{s_k} / \sum_j e^{s_j}$. Computed literally it
+overflows: `exp` of anything above about 88.7 is infinite in float32. The standard fix subtracts
+the row maximum $m = \max_j s_j$ first, which changes nothing because the factor $e^{-m}$
+cancels:
+
+$$
+\frac{e^{s_k - m}}{\sum_j e^{s_j - m}}
+= \frac{e^{s_k} e^{-m}}{e^{-m} \sum_j e^{s_j}}
+= \frac{e^{s_k}}{\sum_j e^{s_j}}.
+$$
+
+#### One block per row
+
+When a whole row fits in VMEM, which for the usual vocabulary or sequence lengths it does, each
+program takes `bm` complete rows:
+
+```python
+def softmax_kernel(x_ref, o_ref):
+    x = x_ref[...].astype(jnp.float32)
+    m = jnp.max(x, axis=1, keepdims=True)
+    e = jnp.exp(x - m)
+    o_ref[...] = (e / jnp.sum(e, axis=1, keepdims=True)).astype(o_ref.dtype)
+
+def softmax(x, *, bm=8):
+    M, N = x.shape
+    return pl.pallas_call(
+        softmax_kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid=(M // bm,),
+        in_specs=[pl.BlockSpec((bm, N), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((bm, N), lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x)
+```
+
+The block shape `(bm, N)` uses the full row, which satisfies the TPU rule because its last
+dimension equals the array's. Each element is read once and written once, so a float32
+$4096 \times 4096$ softmax moves $2 \times 4 \times 4096^2 = 134$ MB and needs at least
+$134\ \text{MB} / 820\ \text{GB/s} = 164\ \mu\text{s}$ on a v5e. It does five operations per element
+(max, subtract, exp, sum, divide) against 8 bytes, an intensity of $5/8 = 0.625$: firmly
+memory-bound. The `astype(jnp.float32)` matters for bf16 inputs: the TPU's vector unit does
+elementwise math in 32 bits.
+
+#### Rows longer than VMEM: online softmax in two passes
+
+If a row is too long to hold, the kernel must see it in column blocks, but the maximum and the
+sum depend on the whole row. The **online softmax** trick computes both in one sweep by fixing
+up the running sum whenever the running maximum grows. Say we have processed a set of columns
+$A$ and kept $m_A = \max_{k \in A} s_k$ and $\ell_A = \sum_{k \in A} e^{s_k - m_A}$. A new block
+$B$ arrives with $m' = \max(m_A, \max_{k \in B} s_k)$. Then
+
+$$
+\begin{aligned}
+\ell_{A \cup B} &= \sum_{k \in A} e^{s_k - m'} + \sum_{k \in B} e^{s_k - m'}
+  && \text{split the sum over } A \cup B \\
+&= \sum_{k \in A} e^{s_k - m_A}\, e^{m_A - m'} + \sum_{k \in B} e^{s_k - m'}
+  && e^{a - c} = e^{a - b} e^{b - c} \\
+&= e^{m_A - m'}\, \ell_A + \sum_{k \in B} e^{s_k - m'}
+  && \text{definition of } \ell_A.
+\end{aligned}
+$$
+
+So the old sum is rescaled by $\alpha = e^{m_A - m'} \le 1$ and the new block's terms are added.
+The figure steps one row of 12 scores through it in blocks of 4 (the same example as in the
+flash attention post; ignore the `acc` column for now).
+
+<OnlineSoftmax step={2} title="Online max and sum, one block of 4 scores at a time" />
+
+Check step 2 by hand. After block 1, $m = 2.0$ and $\ell = 2.1975$. Block 2 has scores
+$3.0, 0.2, 2.5, 1.0$, so $m' = 3.0$ and $\alpha = e^{2 - 3} = 0.3679$. The new terms are
+$e^{0} + e^{-2.8} + e^{-0.5} + e^{-2} = 1 + 0.0608 + 0.6065 + 0.1353 = 1.8026$, and
+$\ell = 0.3679 \times 2.1975 + 1.8026 = 2.6110$, which matches the figure's 2.611 up to rounding.
+
+In Pallas we turn this into a single `pallas_call` with two **passes** over each row block: pass
+0 sweeps the columns and builds $m$ and $\ell$ in VMEM scratch; pass 1 sweeps them again and
+writes $e^{s - m} / \ell$.
+
+```python
+def softmax_long_kernel(x_ref, o_ref, m_ref, l_ref):
+    p, j = pl.program_id(1), pl.program_id(2)
+    x = x_ref[...].astype(jnp.float32)
+
+    @pl.when((p == 0) & (j == 0))
+    def _init():
+        m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+        l_ref[...] = jnp.zeros_like(l_ref)
+
+    @pl.when(p == 0)
+    def _stats():
+        m_old = m_ref[...]
+        m_new = jnp.maximum(m_old, jnp.max(x, axis=1, keepdims=True))
+        l_ref[...] = l_ref[...] * jnp.exp(m_old - m_new) + jnp.sum(jnp.exp(x - m_new), axis=1, keepdims=True)
+        m_ref[...] = m_new
+
+    @pl.when(p == 1)
+    def _write():
+        o_ref[...] = (jnp.exp(x - m_ref[...]) / l_ref[...]).astype(o_ref.dtype)
+
+def softmax_long(x, *, bm=8, bn=128):
+    M, N = x.shape
+    return pl.pallas_call(
+        softmax_long_kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid=(M // bm, 2, N // bn),
+        in_specs=[pl.BlockSpec((bm, bn), lambda i, p, j: (i, j))],
+        out_specs=pl.BlockSpec((bm, bn), lambda i, p, j: (i, j * p)),
+        scratch_shapes=[pltpu.VMEM((bm, 1), jnp.float32), pltpu.VMEM((bm, 1), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "arbitrary", "arbitrary")),
+    )(x)
+```
+
+Two new pieces. **`scratch_shapes`** allocates VMEM buffers that are passed to the kernel after
+the outputs and keep their contents from one grid step to the next; here they hold $m$ and
+$\ell$ for the current rows. And the output index map `(i, j * p)` is the trick that makes one
+call legal: during pass 0, $p = 0$, so the output block is $(i, 0)$ at every step. It is never
+written, never left, and therefore never copied back. Pass 1 begins at $j = 0$, still on block
+$(i, 0)$, so the visit continues without a break, and from there each output block is visited
+exactly once. Step through it:
+
+<PallasGridSteps preset="softmaxLong" step={3} />
+
+The counters show the price: each `x` block is copied twice, once per pass, so the kernel moves
+$3 \times 4 = 12$ bytes per float32 element instead of 8. That is the cost of not fitting a row
+in VMEM, and why the one-block-per-row version is preferred whenever it fits.<Sidenote>The
+`(bm, 1)` scratch buffers waste 127 of 128 lanes. JAX's own flash attention stores the same
+statistics as `(bq, 128)` arrays with the value replicated across lanes, which keeps them in the
+native register layout; the small version is clearer to read.</Sidenote>
+
+## Layer norm
+
+Layer norm normalises each row of $x \in \mathbb{R}^{M \times N}$ to mean 0 and variance 1, then
+applies a learned scale $\gamma$ and shift $\beta$:
+
+$$
+\mu = \frac1N \sum_j x_j, \qquad
+\sigma^2 = \frac1N \sum_j (x_j - \mu)^2, \qquad
+r = \frac{1}{\sqrt{\sigma^2 + \varepsilon}}, \qquad
+\hat x_j = (x_j - \mu)\, r, \qquad
+y_j = \gamma_j \hat x_j + \beta_j.
+$$
+
+#### Forward
+
+The structure is the softmax's: one program per block of whole rows. Two outputs are new: we also
+save $\mu$ and $r$ per row, because the backward pass needs them and recomputing them would mean
+reading $x$ an extra time.
+
+```python
+EPS = 1e-5
+
+def ln_fwd_kernel(x_ref, g_ref, b_ref, y_ref, mu_ref, rs_ref):
+    x = x_ref[...].astype(jnp.float32)
+    mu = jnp.mean(x, axis=1, keepdims=True)
+    xc = x - mu
+    var = jnp.mean(xc * xc, axis=1, keepdims=True)
+    rs = jax.lax.rsqrt(var + EPS)
+    y_ref[...] = (xc * rs * g_ref[...] + b_ref[...]).astype(y_ref.dtype)
+    mu_ref[...] = mu
+    rs_ref[...] = rs
+
+def ln_fwd(x, g, b, *, bm=8):
+    M, N = x.shape
+    row = pl.BlockSpec((bm, N), lambda i: (i, 0))
+    vec = pl.BlockSpec((1, N), lambda i: (0, 0))     # same block at every step
+    stat = pl.BlockSpec((bm, 1), lambda i: (i, 0))
+    return pl.pallas_call(
+        ln_fwd_kernel,
+        out_shape=(jax.ShapeDtypeStruct(x.shape, x.dtype),
+                   jax.ShapeDtypeStruct((M, 1), jnp.float32),
+                   jax.ShapeDtypeStruct((M, 1), jnp.float32)),
+        grid=(M // bm,),
+        in_specs=[row, vec, vec],
+        out_specs=(row, stat, stat),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x, g.reshape(1, N), b.reshape(1, N))
+```
+
+Look at the `BlockSpec` for $\gamma$ and $\beta$: its index map returns $(0, 0)$ at every step.
+By the revisiting rule, the block is copied once and then stays in VMEM. Counting the copies in
+the TPU interpreter for a grid of 4 confirms it: `x` 4 copies, `g` and `b` one each.
+
+A worked example, one row of 4 with $\gamma = 1$, $\beta = 0$: $x = (1, 2, 4, 5)$ gives
+$\mu = 3$, $\sigma^2 = (4 + 1 + 1 + 4)/4 = 2.5$, $r = 1/\sqrt{2.50001} = 0.63245$ and
+$\hat x = (-1.2649, -0.6325, 0.6325, 1.2649)$.
+
+#### Backward
+
+`jax.grad` cannot see through a `pallas_call`, so we derive the backward pass and write it as a
+second kernel. Write $g_i = \partial L / \partial \hat x_i = \partial L/\partial y_i \cdot
+\gamma_i$ for the gradient arriving at $\hat x$. We need $\partial L / \partial x_k =
+\sum_i g_i\, \partial \hat x_i / \partial x_k$, so we need the derivative of $\hat x_i =
+(x_i - \mu) r$ with respect to $x_k$. Here $\delta_{ik}$ is 1 when $i = k$ and 0 otherwise:
+
+$$
+\begin{aligned}
+\frac{\partial \mu}{\partial x_k} &= \frac1N
+  && \text{one term of the mean} \\
+\frac{\partial \sigma^2}{\partial x_k} &= \frac2N \sum_j (x_j - \mu)\Big(\delta_{jk} - \frac1N\Big)
+  && \text{chain rule on each square} \\
+&= \frac2N (x_k - \mu) - \frac{2}{N^2} \sum_j (x_j - \mu) = \frac2N (x_k - \mu)
+  && \textstyle\sum_j (x_j - \mu) = 0 \\
+\frac{\partial r}{\partial x_k} &= -\tfrac12 (\sigma^2 + \varepsilon)^{-3/2} \frac{\partial \sigma^2}{\partial x_k}
+  = -\frac{r^3}{N}(x_k - \mu) = -\frac{r^2}{N} \hat x_k
+  && r = (\sigma^2 + \varepsilon)^{-1/2},\ \hat x_k = (x_k - \mu) r \\
+\frac{\partial \hat x_i}{\partial x_k} &= \Big(\delta_{ik} - \frac1N\Big) r + (x_i - \mu) \frac{\partial r}{\partial x_k}
+  && \text{product rule} \\
+&= r \Big(\delta_{ik} - \frac1N - \frac{\hat x_i \hat x_k}{N}\Big)
+  && (x_i - \mu) r^2 = \hat x_i\, r
+\end{aligned}
+$$
+
+Now sum against $g_i$, using $\sum_i g_i \delta_{ik} = g_k$:
+
+$$
+\frac{\partial L}{\partial x_k} = r \Big( g_k - \underbrace{\frac1N \sum_i g_i}_{c_1}
+  - \hat x_k \underbrace{\frac1N \sum_i g_i \hat x_i}_{c_2} \Big).
+$$
+
+In words: take the incoming gradient, remove its mean ($c_1$) and its component along $\hat x$
+($c_2$), and scale by $r$. Those are exactly the two directions in which layer norm's output
+cannot change, since shifting $x$ or scaling it leaves $\hat x$ alone. The gradients of the
+parameters are sums over rows: $\partial L / \partial \gamma_j = \sum_\text{rows}
+\frac{\partial L}{\partial y_j} \hat x_j$ and $\partial L / \partial \beta_j = \sum_\text{rows}
+\frac{\partial L}{\partial y_j}$.
+
+Check it on the example row with $\partial L / \partial y = (1, 0, 0, 0)$: $g = (1, 0, 0, 0)$,
+$c_1 = 0.25$, $c_2 = 1 \times (-1.2649)/4 = -0.3162$. For $k = 0$:
+$0.63245 \times (1 - 0.25 - (-1.2649)(-0.3162)) = 0.63245 \times (0.75 - 0.4) = 0.2214$.
+The full gradient is $(0.2214, -0.2846, -0.0316, 0.0949)$, which sums to zero as it must (adding
+a constant to $x$ does not change the output), and matches central finite differences to every
+printed digit.
+
+The kernel computes `dx` per row block and accumulates $\partial L / \partial \gamma$ and
+$\partial L / \partial \beta$ across row blocks into a $(1, N)$ output whose index map is
+constant. That makes the row axis a reduction, so it is marked `"arbitrary"`:
+
+```python
+def ln_bwd_kernel(x_ref, g_ref, mu_ref, rs_ref, dy_ref, dx_ref, dg_ref, db_ref):
+    x = x_ref[...].astype(jnp.float32)
+    dy = dy_ref[...].astype(jnp.float32)
+    xhat = (x - mu_ref[...]) * rs_ref[...]
+    gy = dy * g_ref[...]
+    N = x.shape[1]
+    c1 = jnp.sum(gy, axis=1, keepdims=True) / N
+    c2 = jnp.sum(gy * xhat, axis=1, keepdims=True) / N
+    dx_ref[...] = (rs_ref[...] * (gy - c1 - xhat * c2)).astype(dx_ref.dtype)
+
+    @pl.when(pl.program_id(0) == 0)
+    def _():
+        dg_ref[...] = jnp.zeros_like(dg_ref)
+        db_ref[...] = jnp.zeros_like(db_ref)
+
+    dg_ref[...] += jnp.sum(dy * xhat, axis=0, keepdims=True)   # over rows: no lane reduction
+    db_ref[...] += jnp.sum(dy, axis=0, keepdims=True)
+
+def ln_bwd(x, g, mu, rs, dy, *, bm=8):
+    M, N = x.shape
+    row = pl.BlockSpec((bm, N), lambda i: (i, 0))
+    vec = pl.BlockSpec((1, N), lambda i: (0, 0))
+    stat = pl.BlockSpec((bm, 1), lambda i: (i, 0))
+    return pl.pallas_call(
+        ln_bwd_kernel,
+        out_shape=(jax.ShapeDtypeStruct(x.shape, x.dtype),
+                   jax.ShapeDtypeStruct((1, N), jnp.float32),
+                   jax.ShapeDtypeStruct((1, N), jnp.float32)),
+        grid=(M // bm,),
+        in_specs=[row, vec, stat, stat, row],
+        out_specs=(row, vec, vec),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+    )(x, g.reshape(1, N), mu, rs, dy)
+```
+
+Finally `jax.custom_vjp` ties the two kernels into one differentiable function:
+
+```python
+@jax.custom_vjp
+def layer_norm(x, g, b):
+    return ln_fwd(x, g, b)[0]
+
+def layer_norm_fwd(x, g, b):
+    y, mu, rs = ln_fwd(x, g, b)
+    return y, (x, g, mu, rs)          # residuals saved for the backward pass
+
+def layer_norm_bwd(res, dy):
+    x, g, mu, rs = res
+    dx, dg, db = ln_bwd(x, g, mu, rs, dy)
+    return dx, dg[0], db[0]
+
+layer_norm.defvjp(layer_norm_fwd, layer_norm_bwd)
+```
+
+`jax.grad` of a loss through `layer_norm` now runs our backward kernel. Against `jax.grad` of a
+plain-JAX layer norm on a $32 \times 256$ input, `dx` agrees to $2.4 \times 10^{-7}$ and the
+parameter gradients to $3 \times 10^{-6}$.<Sidenote>Making the row axis `"arbitrary"` costs
+the megacore split. Large implementations instead write one partial $\partial L/\partial\gamma$
+per core or per row block and sum them afterwards, which keeps the row axis parallel.</Sidenote>
+
+## GEMV: a memory-bound kernel
+
+A matrix-vector product $y = W x$ with $W \in \mathbb{R}^{M \times K}$ does $2MK$ FLOPs (a
+multiply and an add per weight) and must read all $MK$ weights at least once. In bfloat16 that is
+$2MK$ bytes for $W$, plus $2K + 2M$ for $x$ and $y$:
+
+$$
+I = \frac{2MK}{2MK + 2K + 2M} \approx 1\ \text{FLOP/byte}.
+$$
+
+That is 240 times below the v5e's ridge point. For $M = K = 4096$, reading the 32 MiB of weights
+takes at least $33.6\ \text{MB} / 820\ \text{GB/s} = 41\ \mu\text{s}$, while the arithmetic alone
+would take $0.17\ \mu\text{s}$: the MXU could be busy at most 0.4% of the time. This is why the
+decode step of a language model, which is a stack of GEMVs, is limited by memory bandwidth. A
+good GEMV kernel therefore has one goal: **stream $W$ through VMEM exactly once, at full
+bandwidth, and spend as little as possible on everything else.**
+
+```python
+LANES = 128
+
+def gemv_kernel(w_ref, x_ref, y_ref, acc_ref):
+    k = pl.program_id(1)
+
+    @pl.when(k == 0)
+    def _():
+        acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    acc = acc_ref[...]
+    for c in range(w_ref.shape[1] // LANES):        # unrolled at trace time
+        sl = slice(c * LANES, (c + 1) * LANES)
+        acc += w_ref[:, sl].astype(jnp.float32) * x_ref[:, sl].astype(jnp.float32)
+    acc_ref[...] = acc
+
+    @pl.when(k == pl.num_programs(1) - 1)
+    def _():                                        # one cross-lane reduction per output block
+        y_ref[...] = jnp.sum(acc_ref[...], axis=1, keepdims=True).astype(y_ref.dtype)
+
+def gemv(w, x, *, bm=256, bk=512):
+    M, K = w.shape
+    return pl.pallas_call(
+        gemv_kernel,
+        out_shape=jax.ShapeDtypeStruct((M, 1), w.dtype),
+        grid=(M // bm, K // bk),
+        in_specs=[pl.BlockSpec((bm, bk), lambda i, k: (i, k)),
+                  pl.BlockSpec((1, bk), lambda i, k: (0, k))],
+        out_specs=pl.BlockSpec((bm, 1), lambda i, k: (i, 0)),
+        scratch_shapes=[pltpu.VMEM((bm, LANES), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "arbitrary")),
+    )(w, x.reshape(1, K))
+```
+
+The design choices, each tied to a rule from earlier:
+
+- **The grid walks $W$ in $(b_m, b_k)$ blocks with $k$ innermost**, so each block is touched by
+  exactly one program. The step-through below confirms every `W` block is copied once.
+- **The accumulator has 128 lanes, not 1.** Each step multiplies 128-wide column slices of $W$ by
+  the matching slice of $x$ and adds them into `acc` lane by lane: pure VPU multiply-adds on whole
+  registers. The expensive cross-lane sum happens once per output block, at the last $k$.
+- **No MXU.** A matrix-vector product would use one column of the MXU; since the kernel is
+  memory-bound anyway, the vector unit keeps up with the bytes.
+
+<PallasGridSteps preset="gemv" step={5} />
+
+The `x` block changes with $k$, so `x` is copied $M / b_m$ times in total, once per row block
+of $W$; at $2K$ bytes per sweep that is negligible next to $W$. Double-buffered $W$ blocks of
+$256 \times 512$ in bfloat16 take $2 \times 256 \times 512 \times 2 = 512$ KiB of VMEM, so the
+blocks could be much larger; larger blocks mean fewer grid steps and less fixed overhead per
+step.<Sidenote>Batching changes the picture. With $B$ vectors at once, $W$ is still read once
+but does $2BMK$ FLOPs, so the intensity grows to about $B$ FLOP/byte. Around $B = 240$ on a v5e
+the product becomes compute-bound and should use the MXU: it has become a GEMM.</Sidenote>
+
+## GEMM
+
+### The accumulator pattern
+
+A matrix product $Z = XY$ with $X \in \mathbb{R}^{M \times K}$, $Y \in \mathbb{R}^{K \times N}$
+splits into blocks. With block sizes $b_m, b_k, b_n$, output block $(i, j)$ is a sum over the
+$K / b_k$ blocks of the shared dimension:
+
+$$
+Z_{ij} = \sum_{k} X_{ik}\, Y_{kj},
+\qquad X_{ik} \in \mathbb{R}^{b_m \times b_k},\ Y_{kj} \in \mathbb{R}^{b_k \times b_n}.
+$$
+
+That is a three-level loop, which becomes a 3-D grid with $k$ last, because $k$ is the reduction:
+
+```python
+def matmul_kernel(x_ref, y_ref, z_ref, acc_ref):
+    k = pl.program_id(2)
+
+    @pl.when(k == 0)
+    def _():
+        acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    acc_ref[...] += jnp.dot(x_ref[...], y_ref[...], preferred_element_type=jnp.float32)
+
+    @pl.when(k == pl.num_programs(2) - 1)
+    def _():
+        z_ref[...] = acc_ref[...].astype(z_ref.dtype)
+
+def matmul(x, y, *, bm=128, bk=128, bn=128):
+    M, K = x.shape
+    _, N = y.shape
+    return pl.pallas_call(
+        matmul_kernel,
+        out_shape=jax.ShapeDtypeStruct((M, N), x.dtype),
+        grid=(M // bm, N // bn, K // bk),
+        in_specs=[pl.BlockSpec((bm, bk), lambda i, j, k: (i, k)),
+                  pl.BlockSpec((bk, bn), lambda i, j, k: (k, j))],
+        out_specs=pl.BlockSpec((bm, bn), lambda i, j, k: (i, j)),
+        scratch_shapes=[pltpu.VMEM((bm, bn), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+    )(x, y)
+```
+
+Three details matter for bfloat16 inputs:
+
+- **`preferred_element_type=jnp.float32`** makes the MXU accumulate in float32. It lowers to
+  `tpu.matmul ... vector<128x128xbf16>, vector<128x128xbf16>, vector<128x128xf32> ->
+  vector<128x128xf32>` in the Mosaic module.
+- **The accumulator is a float32 scratch buffer**, not the output. Accumulating into a bfloat16
+  output would round after every $k$ step; here we round once, at the end. The output block,
+  meanwhile, stays in VMEM across the $k$ steps and is written once.
+- **The last step converts and stores**, and is the natural place to fuse more work: an
+  activation, a bias, a residual add. They cost nothing extra in memory traffic, because the
+  output block is in VMEM anyway.
+
+Step through a $2 \times 2$ output with 3 blocks of $K$:
+
+<PallasGridSteps preset="matmul" step={4} />
+
+### Choosing block sizes
+
+The counters in that figure (12 copies of `x` blocks for 6 distinct blocks) are the key to
+performance. Count bytes over the whole grid. Each grid step copies one $X$ block of $b_m b_k$
+elements, because $k$ is the innermost axis so the $X$ block changes every step. There are
+$\frac{M}{b_m} \cdot \frac{N}{b_n} \cdot \frac{K}{b_k}$ steps, so
+
+$$
+\begin{aligned}
+\text{elements of } X \text{ copied}
+&= b_m b_k \cdot \frac{M}{b_m} \cdot \frac{N}{b_n} \cdot \frac{K}{b_k}
+  && \text{one block per step} \\
+&= \frac{MKN}{b_n}
+  && \text{cancel } b_m \text{ and } b_k.
+\end{aligned}
+$$
+
+In words: all of $X$ is read once per column block of $Z$, that is $N / b_n$ times. By the same
+count $Y$ is read $M / b_m$ times, $KNM / b_m$ elements, and $Z$ is written once. For bfloat16
+(2 bytes per element):
+
+$$
+\text{bytes} = 2\Big(\frac{MKN}{b_n} + \frac{MKN}{b_m} + MN\Big).
+$$
+
+Per grid step the intensity is the step's FLOPs over its input bytes:
+
+$$
+I_\text{step} = \frac{2\, b_m b_n b_k}{2\,(b_m b_k + b_k b_n)} = \frac{b_m b_n}{b_m + b_n},
+$$
+
+which does not depend on $b_k$ and grows with the output block. Check one: $b_m = b_n = 128$
+gives $128 \cdot 128 / 256 = 64$ FLOP/byte, a quarter of the v5e's ridge point. For a
+$4096^3$ bfloat16 product on a v5e:
+
+| $b_m \times b_k \times b_n$ | $I_\text{step}$ | VMEM used | HBM traffic | memory time | compute time | bound   |
+| --------------------------- | --------------: | --------: | ----------: | ----------: | -----------: | ------- |
+| 128 × 128 × 128             |              64 |  0.25 MiB |   2,080 MiB |    2,660 µs |       698 µs | memory  |
+| 256 × 256 × 256             |             128 |  1.00 MiB |   1,056 MiB |    1,350 µs |       698 µs | memory  |
+| 512 × 512 × 512             |             256 |  4.00 MiB |     544 MiB |      696 µs |       698 µs | balanced |
+| 512 × 1024 × 1024           |             341 | 10.00 MiB |     416 MiB |      532 µs |       698 µs | compute |
+
+"VMEM used" counts two buffers for each input block and the output block, plus the float32
+accumulator: $2 \cdot 2(b_m b_k + b_k b_n) + 2 \cdot 2 b_m b_n + 4 b_m b_n$ bytes. The minimum
+possible traffic, reading each input once, is 96 MiB.
+
+So the rule is **make blocks as large as VMEM allows**, with two limits. VMEM is finite, and
+the compiler's per-kernel limit is lower than the chip's capacity (raise it with
+`vmem_limit_bytes` in `CompilerParams`). And fewer, larger steps leave less work to hide the
+pipeline's first copy and last write behind. The Pallas TPU matmul guide measured this on a v5e:
+with $128$ blocks the large products reached far less of the peak than with
+$512 \times 1024 \times 1024$, which got 80 to 90%.
+
+## Flash attention
+
+Attention for one head computes $O = \operatorname{softmax}(QK^\top / \sqrt d)\, V$ with $Q, K, V
+\in \mathbb{R}^{N \times d}$. Done in three steps it writes the $N \times N$ score matrix $S$ and
+probability matrix $P$ to HBM and reads them back. For $N = 4096$, $d = 128$ in bfloat16, that is
+$4 \times 2 \times 4096^2 = 128$ MiB of score traffic next to 4 MiB of $Q, K, V, O$: 132 MiB per
+head. **Flash attention** never materialises $S$: it streams $K$ and $V$ in blocks past a block of
+queries, keeping the online-softmax state in fast memory.
+
+### The kernel
+
+The state per query row is the online softmax's $m$ and $\ell$ plus an unnormalised output
+$\text{acc} = \sum_k e^{s_k - m} v_k$. When a key block arrives with new maximum $m'$, the same
+rescaling argument as for $\ell$ gives
+
+$$
+\text{acc}_{A \cup B}
+= e^{m_A - m'}\, \text{acc}_A + \sum_{k \in B} e^{s_k - m'}\, v_k,
+\qquad
+o = \frac{\text{acc}}{\ell}\ \text{ at the end}.
+$$
+
+The `acc` column of the online-softmax figure above follows exactly this update for a single
+query and scalar values; after the third block $\text{acc} / \ell = 6.8121 / 2.9743 = 2.2903$,
+the exact softmax average.
+
+In Pallas, the grid is (heads, query blocks, key blocks), with key blocks last because they are
+the reduction. $m$, $\ell$ and `acc` live in VMEM scratch:
+
+```python
+NEG = -1e30
+
+def flash_kernel(q_ref, k_ref, v_ref, o_ref, m_ref, l_ref, acc_ref, *, causal, scale):
+    qi, ki = pl.program_id(1), pl.program_id(2)
+    bq, bk = q_ref.shape[0], k_ref.shape[0]
+
+    @pl.when(ki == 0)
+    def _init():
+        m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+        l_ref[...] = jnp.zeros_like(l_ref)
+        acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    def step():
+        s = jax.lax.dot_general(q_ref[...], k_ref[...], (((1,), (1,)), ((), ())),
+                                preferred_element_type=jnp.float32) * scale   # Q K^T
+        if causal:
+            row = qi * bq + jax.lax.broadcasted_iota(jnp.int32, (bq, bk), 0)
+            col = ki * bk + jax.lax.broadcasted_iota(jnp.int32, (bq, bk), 1)
+            s = jnp.where(col <= row, s, NEG)
+        m_old = m_ref[...]
+        m_new = jnp.maximum(m_old, jnp.max(s, axis=1, keepdims=True))
+        alpha = jnp.exp(m_old - m_new)
+        p = jnp.exp(s - m_new)
+        l_ref[...] = alpha * l_ref[...] + jnp.sum(p, axis=1, keepdims=True)
+        acc_ref[...] = alpha * acc_ref[...] + jnp.dot(p.astype(v_ref.dtype), v_ref[...],
+                                                      preferred_element_type=jnp.float32)
+        m_ref[...] = m_new
+
+    if causal:
+        pl.when(ki * bk <= qi * bq + bq - 1)(step)   # skip blocks above the diagonal
+    else:
+        step()
+
+    @pl.when(ki == pl.num_programs(2) - 1)
+    def _out():
+        o_ref[...] = (acc_ref[...] / l_ref[...]).astype(o_ref.dtype)
+
+def flash_attention(q, k, v, *, bq=128, bk=128, causal=False):
+    BH, Nq, D = q.shape            # (batch * heads, sequence, head dim)
+    _, Nk, _ = k.shape
+
+    def kv_map(b, i, j):
+        if causal:                 # a skipped block points at the last useful one: no DMA
+            j = jnp.minimum(j, (i * bq + bq - 1) // bk)
+        return (b, j, 0)
+
+    return pl.pallas_call(
+        functools.partial(flash_kernel, causal=causal, scale=1.0 / math.sqrt(D)),
+        out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
+        grid=(BH, Nq // bq, Nk // bk),
+        in_specs=[pl.BlockSpec((None, bq, D), lambda b, i, j: (b, i, 0)),
+                  pl.BlockSpec((None, bk, D), kv_map),
+                  pl.BlockSpec((None, bk, D), kv_map)],
+        out_specs=pl.BlockSpec((None, bq, D), lambda b, i, j: (b, i, 0)),
+        scratch_shapes=[pltpu.VMEM((bq, 1), jnp.float32), pltpu.VMEM((bq, 1), jnp.float32),
+                        pltpu.VMEM((bq, D), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+    )(q, k, v)
+```
+
+The kernel is the online softmax, line by line, with two matrix products on the MXU: $QK^\top$
+via `dot_general` contracting the last axis of both (so $K$ is never transposed in memory), and
+$PV$ via `jnp.dot`. The query block and the output block stay in VMEM for a whole sweep over the
+keys. Each $K$ and $V$ block, however, is read once per query block: for $N = 4096$, $d = 128$ the
+traffic is $1 + 64 + 1 = 66$ MiB per head with $b_q = 128$, and $1 + 16 + 1 = 18$ MiB with
+$b_q = 512$, against 132 MiB for the three-step version. Larger query blocks again mean less
+traffic, for the same reason as in GEMM.<Sidenote>Masked scores use a large finite negative
+number, not $-\infty$. If a whole row of a block were $-\infty$ and the running max were still
+$-\infty$, `exp(m_old - m_new)` would be `exp(-inf + inf)`, which is NaN. JAX's kernel uses
+`DEFAULT_MASK_VALUE = -0.7 * float32 max` for the same reason.</Sidenote>
+
+### Causal masking without wasted copies
+
+With a causal mask, query $r$ only attends to keys $c \le r$. A key block lies entirely above the
+diagonal when its first key comes after the query block's last query: $j\, b_k > i\, b_q + b_q -
+1$. Such blocks contribute nothing. Skipping their *compute* is easy: `pl.when` around the step.
+Skipping their *memory traffic* needs one more idea. The grid still visits $(i, j)$ for every
+$j$, and the pipeline would still copy $K$ and $V$ block $j$, unless the index map returns a
+block that is **already in VMEM**. Clamping $j$ to the last useful block,
+$\min(j,\ \lfloor (i b_q + b_q - 1) / b_k \rfloor)$, does exactly that: every skipped step asks
+for the block the previous step had, so by the revisiting rule nothing is copied.
+
+<PallasGridSteps preset="flashCausal" step={6} />
+
+In the $4 \times 4$ example, 10 of the 16 grid points do work and $K$/$V$ are copied 9 times
+each instead of 16 (the first block of query row 1 is block 0, which query row 0 left in VMEM).
+For $N = 1024$ with $128$-blocks, 36 of 64 grid points run and $K$ is copied 35 times instead
+of 64. These counts are the TPU interpreter's own: wrapping its HBM read function to count calls
+gives 9 copies of `k_ref` and of `v_ref` for the $4 \times 4$ causal case, 16 without the mask,
+and 35 for $N = 1024$.
+
+### How JAX's own TPU kernel differs
+
+JAX ships a production version in
+[`jax/experimental/pallas/ops/tpu/flash_attention.py`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/experimental/pallas/ops/tpu/flash_attention.py#L342).
+Run in interpret mode on the same causal inputs it agrees with ours to $2.4 \times 10^{-7}$. Its
+forward kernel has the same skeleton, with these refinements:
+
+- **Two levels of key blocking.** The grid steps over `block_k_major` keys at a time, and inside
+  the kernel a `pl.loop` walks them in smaller `block_k` chunks, so a DMA brings in a big block
+  while each softmax update stays register-friendly.
+- **Lane-replicated statistics.** $m$ and $\ell$ are `(block_q, 128)` arrays with the value
+  repeated across lanes, matching the register layout instead of fighting it.
+- **Normalised accumulator.** Instead of dividing by $\ell$ at the end, it keeps `acc` normalised
+  after every chunk: `acc *= l_corr / l_next` then `acc += (P V) / l_next`. Same result, and the
+  last step only has to cast and store.
+- **Causal skipping points at block 0.** Its
+  [`kv_index_map`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/experimental/pallas/ops/tpu/flash_attention.py#L622)
+  returns block 0 for skipped steps: "prefetch the next valid kv block, i.e. the 0th one to be
+  used for the next block_q rows". In grid order this also makes 35 copies for $N = 1024$, but
+  the copy of block 0 is issued during the skipped steps, while the core has nothing to do,
+  instead of at the start of the next query row.
+- **Extras:** an attention bias, segment ids for packed sequences, saving $\ell$ and $m$ for the
+  backward pass, and separate backward kernels for $dK, dV$ and $dQ$.
+
+For long sequences with sparse masks, JAX also ships **splash attention**
+(`ops/tpu/splash_attention`), which precomputes which blocks are full, partial or empty and feeds
+that to the kernel through scalar prefetch into SMEM; and **ragged paged attention**
+(`ops/tpu/ragged_paged_attention`) for serving with a paged KV cache.
+
+## Pallas on GPUs
+
+The same `pallas_call` runs on NVIDIA GPUs, with one big difference in semantics: **grid points
+run in parallel**, one per CUDA thread block. Accumulating into an output block across grid steps
+is a race. A GPU-style matmul therefore keeps the $K$ loop *inside* one program:
+
+```python
+def matmul_gpu_kernel(x_ref, y_ref, z_ref, *, bk):     # x_ref: (bm, K), y_ref: (K, bn)
+    def body(t, acc):
+        x = x_ref[:, pl.ds(t * bk, bk)]
+        y = y_ref[pl.ds(t * bk, bk), :]
+        return acc + jnp.dot(x, y, preferred_element_type=jnp.float32)
+    acc = jax.lax.fori_loop(0, x_ref.shape[1] // bk, body, jnp.zeros(z_ref.shape, jnp.float32))
+    z_ref[...] = acc.astype(z_ref.dtype)
+```
+
+with a 2-D grid over output blocks. By default Pallas lowers to **Triton**, and the kernel jaxpr
+becomes Triton IR inside a `__gpu$xla.gpu.triton` custom call; the scheduling and pipelining
+inside a program is then Triton's job. The newer **Mosaic GPU** backend targets Hopper and
+Blackwell directly: a Pallas "thread" is a whole warpgroup (128 CUDA threads), and the kernel
+manages shared memory, TMA copies, `wgmma`/`tcgen05` matrix instructions and barriers itself,
+with `plgpu.emit_pipeline` playing the role of the TPU pipeline. The previous Triton-based
+example kernels in `jax.experimental.pallas.ops.gpu` were removed in favour of Mosaic GPU ones.
+The kernel above was checked in interpret mode only; nothing in this section was run on a GPU.
+
+## Sharp edges
+
+A checklist of the mistakes that interpret mode catches, and a few it does not:
+
+- **Initialise accumulators.** Outputs and scratch start uninitialised (NaN in interpret mode).
+  Use `@pl.when(pl.program_id(axis) == 0)`.
+- **Put reduction axes last in the grid** and mark them `"arbitrary"`. The TPU interpreter raises
+  "Revisited block" if an output block is left and visited again.
+- **Treat input `Ref`s as read-only and output `Ref`s as write-only**, except for accumulation.
+  A write to an input buffer never reaches HBM; reading an output you have not written gives
+  garbage. (`input_output_aliases` is the explicit way to update an array in place.)
+- **Don't capture arrays in the kernel.** Constants must be passed as inputs; `pallas_call`
+  refuses kernels that close over array values.
+- **Mind the TPU layout.** Last two block dimensions divisible by 8 and 128, elementwise math in
+  32 bits, reductions along the last axis are the slowest.
+- **Test with `interpret=pltpu.InterpretParams()`**, then on hardware. Interpret mode proves the
+  indexing and the revisit rules; it says nothing about speed, and Mosaic's later compiler passes
+  (in libtpu) can still reject a kernel that interprets fine.
+
+## Summary
+
+- A Pallas kernel is a Python function over **`Ref`s**, run once per point of a **grid**. Each
+  **`BlockSpec`** says, through its index map, which block of an array a program sees.
+- On a TPU the grid runs **in order** on one core, and Pallas wraps it in a **double-buffered
+  HBM ↔ VMEM pipeline**. A block that stays the same between consecutive steps is not copied
+  again: that is what makes **accumulators** and **causal skipping** cheap, and why a **reduction
+  axis must be last**.
+- The **roofline** decides what to optimise: softmax, layer norm and GEMV sit far below the ridge
+  point and must minimise bytes; GEMM and flash attention become compute-bound only with **large
+  blocks**, since the intensity of a $(b_m, b_n)$ output block is $b_m b_n / (b_m + b_n)$.
+- **Online softmax** (rescale the old sum by $e^{m - m'}$) lets softmax and attention stream over
+  rows of any length; flash attention is that update plus a running $PV$ product.
+- `pallas_call` composes with `jit` and `vmap`, but **reverse-mode autodiff needs a hand-written
+  backward kernel** through `custom_vjp`, as for layer norm.
+
+## References
+
+- JAX Pallas documentation: [Grids and BlockSpecs](https://docs.jax.dev/en/latest/pallas/grid_blockspec.html),
+  [Software pipelining](https://docs.jax.dev/en/latest/pallas/pipelining.html),
+  [TPU pipelining](https://docs.jax.dev/en/latest/pallas/tpu/pipelining.html),
+  [Writing TPU kernels with Pallas](https://docs.jax.dev/en/latest/pallas/tpu/details.html),
+  [Matrix multiplication](https://docs.jax.dev/en/latest/pallas/tpu/matmul.html),
+  [Quickstart: GPU](https://docs.jax.dev/en/latest/pallas/gpu/quickstart.html).
+- JAX source at [f89b64d](https://github.com/jax-ml/jax/tree/f89b64d60e936e8612f15d8d5dd0c0003d5007fb)
+  (`jax-v0.12.1`): [`pallas_call.py`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/pallas/pallas_call.py),
+  [`interpret_pallas_call.py`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/pallas/mosaic/interpret/interpret_pallas_call.py),
+  [`tpu_info.py`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/_src/tpu_info.py),
+  [`ops/tpu/flash_attention.py`](https://github.com/jax-ml/jax/blob/f89b64d60e936e8612f15d8d5dd0c0003d5007fb/jax/experimental/pallas/ops/tpu/flash_attention.py).
+- T. Dao, D. Fu, S. Ermon, A. Rudra, C. Ré, [FlashAttention: Fast and Memory-Efficient Exact
+  Attention with IO-Awareness](https://arxiv.org/abs/2205.14135), 2022.
+- M. Milakov, N. Gimelshein, [Online normalizer calculation for softmax](https://arxiv.org/abs/1805.02867), 2018.
+- J. L. Ba, J. R. Kiros, G. E. Hinton, [Layer Normalization](https://arxiv.org/abs/1607.06450), 2016.
+- S. Williams, A. Waterman, D. Patterson, [Roofline: an insightful visual performance model for
+  multicore architectures](https://doi.org/10.1145/1498765.1498785), CACM 2009.

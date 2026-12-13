@@ -11,7 +11,7 @@ already exist, and how to check the result before handing it back.
 ## What a good post looks like
 
 Every post should leave the reader able to explain the topic to someone else. In practice
-that means four things.
+that means five things.
 
 ## Note to agent
 Do not use the repository to store files used for scratchpad
@@ -58,7 +58,55 @@ and check one entry by hand in the text ("check one entry: $B(1, 0) = 3$, so ...
 - **State the assumptions** behind any estimate (for example $\alpha = 10\ \mu\text{s}$,
   $50$ GB/s), and round consistently.
 
-### 4. Simple to understand
+### 4. Derivations a reader can follow
+
+Every equation that isn't a definition should be derived where the reader can follow it.
+A chain like $A = B \approx C$ with no steps between is a claim, not an explanation. The
+reader should be able to redo each step on paper without guessing what was used.
+
+- **One move per line.** Use an `aligned` block with one step per line. Name the step
+  beside it (`&& \text{Taylor series of } \log(1+\delta)`) or in the sentence just before it.
+- **Name the tool at each step**: the identity, expansion, rule or earlier equation used
+  ("linearity of expectation", "chain rule", "by (3)"). Write out any series or identity before
+  you substitute into it.
+- **Justify every fact you substitute.** If a term vanishes or a value is known (for example
+  $\mathbb{E}_q[\delta] = 0$), show why on its own line ($\mathbb{E}_q[r] = \sum_x q(x)\,
+  \tfrac{p(x)}{q(x)} = 1$).
+- **Say what each $\approx$ drops and why that is safe**: "dropping $O(\delta^3)$ terms, which
+  are small when $p \approx q$". Never leave out terms silently, and never write "…" without
+  saying what it stands for.
+- **Don't skip "obvious" algebra.** Expanding a square, cancelling terms and collecting
+  powers are separate lines. If the derivation gets longer than about eight lines, put the
+  full version in a sidenote or a `<details>` block and keep the main steps in the text.
+- **Say in words what the result means**: "so both estimators equal half the mean squared
+  deviation of the ratio, to second order".
+- **Check the algebra with a script** (SymPy `series` / `simplify`, or a numerical check
+  against a small example) and mention the check in a sidenote.
+
+Example of what not to do, followed by what to do instead (from `kl-divergence-estimators`):
+
+```latex
+% Too terse: where do the expansion, E[δ] = 0 and the (log r)^2 step come from?
+\mathbb{E}_q[-\log r] = \mathbb{E}_q[-\delta + \tfrac12\delta^2 - \dots] \approx \tfrac12\mathbb{E}_q[\delta^2]
+
+% Step by step:
+\begin{aligned}
+\log(1+\delta) &= \delta - \tfrac12\delta^2 + \tfrac13\delta^3 - \dots
+  && \text{Taylor series, valid for } |\delta| < 1 \\
+\mathbb{E}_q[\delta] &= \mathbb{E}_q[r] - 1 = \textstyle\sum_x q(x)\tfrac{p(x)}{q(x)} - 1 = 0
+  && \text{since } \textstyle\sum_x p(x) = 1 \\
+\mathbb{E}_q[-\log r] &= -\mathbb{E}_q[\delta] + \tfrac12\mathbb{E}_q[\delta^2] - \tfrac13\mathbb{E}_q[\delta^3] + \dots
+  && \text{negate, linearity of } \mathbb{E} \\
+&\approx \tfrac12\mathbb{E}_q[\delta^2]
+  && \text{first term is 0; drop } O(\delta^3) \\
+(\log r)^2 &= (\delta - \tfrac12\delta^2 + \dots)^2 = \delta^2 - \delta^3 + O(\delta^4)
+  && \text{square the series} \\
+\mathbb{E}_q[\tfrac12(\log r)^2] &\approx \tfrac12\mathbb{E}_q[\delta^2]
+  && \text{drop } O(\delta^3)
+\end{aligned}
+```
+
+### 5. Simple to understand
 
 - **Define every term on first use**, in bold: "a **process group** is ...". Spell out
   abbreviations the first time (tensor parallel, TP).
@@ -163,6 +211,8 @@ Once a component is stable, it will be migrated to `/src/component`
 | `Gaussian2D`, `BiasVarianceFits`, `ElboBars` | `src/utils/probtheory/` | 2-D Gaussian with Δ = 1, 2 ellipses, √λ-scaled eigenvectors and marginal vs conditional p(x₂ \| x₁ = a) (σ₁, σ₂, ρ, a sliders); bias² / variance of 100 regularised Gaussian-basis fits of sin 2πx against ln λ with 20 fits and their average; ln p(x) = ELBO + KL on a two-component latent model with q(z = 1) and x sliders and a set-q-to-posterior button (logic in `probTheory.ts`) |
 | `GraphDispatch` | `src/utils/compiler/GraphDispatch.astro` | Which CUDA graph vLLM (FULL / PIECEWISE / none) or SGLang (full decode / breakable prefill / eager) replays for one step of a 3-layer decoder: engine, batch kind and token-count controls; op chips tinted by graph segment or dashed when eager, padded capture size and the reason (rules in `graphDispatch.ts`) |
 | `EagerModeSteps` | `src/utils/tpu/EagerModeSteps.astro` | Step-through of one small PyTorch loop cut into TPU executables under TorchTPU strict eager, defer-and-fuse, `torch.compile` or PyTorch/XLA lazy tensors (mode picker): program with the issuing line highlighted, op chips (future / deferred / coloured by executable), executables table with trigger and compiled / cache hit / reused, running counts (logic in `deferredExecution.ts`, incl. a port of TorchTPU's repeated-op detector from `events_queue.cc` at 02cc8fe) |
+| `PallasGridSteps` | `src/utils/pallas/PallasGridSteps.astro` | Step-through of a Pallas `pallas_call` grid at block granularity: each operand drawn as its array of blocks with the block its index map picks outlined, per-block copy counters, and a readout of `program_id`, each `index_map(...)` result and whether the block is copied HBM → VMEM, reused, kept in VMEM or written back; skipped (`pl.when`) grid points hatched and revisited output blocks flagged as errors; presets add, matmul, gemv, softmaxLong, flashCausal, badSum (copy rules of JAX's TPU interpreter in `pallasGrid.ts`, counts checked against `InterpretParams` at jax 0.12.1) |
+| `PipelineTimeline` | `src/utils/pallas/PipelineTimeline.astro` | Gantt chart of the HBM ↔ VMEM pipeline around a kernel body: DMA lane (copy-in / copy-out) and compute lane, 1 / 2 / 3 buffer tabs, copy-in, compute, copy-out and step-count sliders, total vs the N · max(t_compute, t_in + t_out) bound and compute idle time (model in `pipelineTimeline.ts`) |
 | `MinCutSteps` | `src/utils/compiler/MinCutSteps.astro` | Step-through max-flow / min-cut on a node-capacitated network (augmenting paths, saved nodes), as built by AOTAutograd's partitioner |
 | `JaxprSteps` | `src/utils/compiler/JaxprSteps.astro` | Step-through program transformation: source or jaxpr being read (top), jaxpr being written (bottom), table of tracers / primals / cotangents per step |
 | `InverseCdfSampler`, `BoxMullerMap` | `src/utils/sampling/` | Transformation method y = h⁻¹(z) step by step (exponential / Cauchy); Box–Muller disc-to-plane map with hover and pooled histogram |
@@ -240,6 +290,8 @@ When no component fits, build one rather than settling for a static image.
 - Every figure renders: count them in the built HTML, and look at the page (a headless Chrome
   screenshot of the built page works) to confirm figures are readable and not cut off.
 - Figure data matches the computation it came from.
+- Every non-definition equation is derived step by step (see "Derivations a reader can follow"):
+  no unexplained jumps, every `\approx` says what it drops.
 - New `.ts` and `.astro` files pass `npx biome check <files>`.
 
 ## Pitfalls seen in this repo
