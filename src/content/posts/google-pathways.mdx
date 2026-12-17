@@ -1,0 +1,605 @@
+---
+title: "Pathways: One Python Process for Thousands of TPUs"
+description: "How Google's Pathways runtime drives thousands of accelerators from a single controller: the MLSys 2022 paper's design (sharded dataflow, gang scheduling, parallel asynchronous dispatch) and how Pathways on Cloud runs it on GKE today, with elastic training."
+date: 2026-12-17
+tags: [Distributed training, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+import DispatchTimeline from "../../utils/pathways/DispatchTimeline.astro";
+import {
+	multiNodes,
+	multiEdges,
+	singleNodes,
+	singleEdges,
+	archNodes,
+	archEdges,
+	gangParticipants,
+	gangMessages,
+	gkeNodes,
+	gkeEdges,
+	elasticParticipants,
+	elasticMessages,
+} from "../../utils/pathways/pathwaysFigures";
+
+## Background
+
+If you have trained a JAX model on more than one TPU host, you have used the **multi-controller**
+model. You start the same Python script on every host. Each copy sees only the chips attached to
+its own host, and all copies issue the same sequence of compiled programs, in lockstep. This is
+**SPMD** (single program, multiple data), and it is fast: a host launches work on its local chips
+over PCIe, and the chips talk to each other over ICI, the TPU interconnect, without involving any
+host.
+
+SPMD struggles as soon as different chips should run different things. A pipeline puts different
+layers on different chips. A mixture of experts sends different tokens to different experts. An
+RL job runs a trainer and a fleet of samplers. Two jobs may want to share one pod. Each of these is
+awkward when every host has to run the same program, and a failure of one host stops every copy of
+the script. **Pathways** is Google's answer: a runtime in which a *single* Python process, the
+**single controller**, drives thousands of accelerators. It is the system Google uses to train
+Gemini, and since November 2026 it is generally available on Google Cloud as **Cloud Pathways**
+(also called Pathways on Cloud).
+
+This post has two halves. The first follows the research paper (Barham et al., MLSys
+2022):<Sidenote>P. Barham, A. Chowdhery, J. Dean, S. Ghemawat, S. Hand et al., [Pathways: Asynchronous Distributed Dataflow for ML](https://arxiv.org/abs/2203.12533), MLSys 2022. Section numbers below refer to it.</Sidenote>
+why the single-controller model was slow before, and the four ideas that make it fast: a sharded
+dataflow graph, a gang scheduler per island, parallel asynchronous dispatch and a sharded object
+store. Then what the paper measured. The second half follows the Google Cloud documentation: the
+pieces Cloud Pathways runs on GKE, how a JAX program connects to them, what changes when you port
+a multi-controller program, and elastic training, where the controller survives the loss of a whole
+TPU slice. It assumes you know what `jax.jit` and sharding do; [Inside JAX](/blog/jax-internals/)
+covers that.
+
+## Two ways to drive a thousand chips
+
+### Multi-controller
+
+A **controller** is the process that decides what the accelerators run next. In the
+multi-controller model there is one per host. Click a box to read what it does.
+
+<BoxDiagram
+	nodes={multiNodes}
+	edges={multiEdges}
+	grid={{ cellW: 120, gapX: 30, gapY: 38 }}
+	selected="p0"
+	title="Multi-controller JAX: one copy of the script per host"
+/>
+
+Dispatch is cheap here because the arrow from Python to the chips is PCIe, inside one machine. The
+cost is the coupling: the copies cooperate only by issuing the same programs in the same order. A
+pipeline, where host 0 should run stage 0 while host 3 runs stage 3, has to be written as one SPMD
+program in which every host runs every stage's code and most of it is masked out.
+
+### Single controller
+
+In the **single-controller** model one client process holds the whole program and tells each
+host's executor what to run.
+
+<BoxDiagram
+	nodes={singleNodes}
+	edges={singleEdges}
+	grid={{ cellW: 120, gapX: 30, gapY: 38 }}
+	selected="client"
+	title="Single controller: one client, many executors"
+/>
+
+Look at the new arrows from the client to the executors. They cross the **data-centre network**
+(DCN), which the paper describes as typically an order of magnitude slower than PCIe (§2). Every
+launch now pays that latency. The model is not new: TensorFlow v1 worked this way. Its problems
+are exactly what Pathways had to fix (§2):
+
+1. **Dispatch latency.** Each step's control messages go over DCN.
+2. **No order across programs.** TPUs run one kernel at a time and cannot preempt it, so programs
+   that communicate must be enqueued in the same order on every chip. TensorFlow v1 could order the
+   work inside one program with control edges but had no central scheduler to order work *across*
+   programs. We will see why that deadlocks below.
+3. **Graphs that grow with the shard count.** TensorFlow v1 materialized one node per shard. An
+   edge from an $M$-way sharded computation to an $N$-way sharded one needs $M + N$ nodes and
+   $M \times N$ edges, which at thousands of shards is millions of edges.
+
+The goal of Pathways is the flexibility of the single controller at the speed of the
+multi-controller.
+
+## The Pathways design
+
+### Programming model
+
+You write ordinary JAX. Each piece that XLA compiles becomes a **compiled function**: its input and
+output shapes are known before it runs, its loops are bounded and it has few branches (Appendix B).
+That regularity is what the rest of the design exploits.
+
+Two things are added. **Virtual devices**: you ask the system for a slice of a given number and
+shape of accelerators, with optional constraints on type, location or interconnect, and place
+compiled functions on it. The system maps virtual devices to physical ones and moves data between
+them. And a **program tracer**: a decorator that turns a block of Python calls into one dataflow
+program, so the whole block is sent as one unit instead of one remote call per function. The
+example below is adapted from Figure 2 of the paper.<Sidenote>`pw` is Google's internal Pathways
+API from the paper. It is not on PyPI; Cloud Pathways exposes Pathways through standard JAX
+instead, as the second half shows.</Sidenote>
+
+```python
+import jax
+import numpy as np
+import pathways as pw  # internal API from the paper, illustrative
+
+def get_devices(n):
+    """Allocate n virtual TPU devices on one island."""
+    device_set = pw.make_virtual_device_set()
+    return device_set.add_slice(tpu_devices=n).tpus
+
+a = jax.pmap(lambda x: x * 2.0, devices=get_devices(2))
+b = jax.pmap(lambda x: x + 1.0, devices=get_devices(2))
+c = jax.pmap(lambda x: x / 2.0, devices=get_devices(2))
+
+@pw.program  # trace the whole block into one Pathways program
+def f(v):
+    x = a(v)
+    y = b(x)
+    z = a(c(x))
+    return (y, z)
+
+print(f(np.array([1.0, 2.0])))
+# (array([3., 5.]), array([2., 4.]))
+```
+
+Follow the values: $x = a([1, 2]) = [2, 4]$, $y = b(x) = [3, 5]$, $c(x) = [1, 2]$ and
+$z = a([1, 2]) = [2, 4]$. Each of `a`, `b` and `c` runs on its own pair of virtual devices, so the
+program is not SPMD: three different computations on three different device sets, with data moving
+between them. The client turns the traced program into an intermediate representation, a custom
+MLIR dialect with no physical device locations in it, then lowers it once the virtual devices are
+mapped (§4.2).<Sidenote>[MLIR](/blog/mlir/) covers dialects and lowering.</Sidenote> Pathways can
+also serve as a drop-in JAX backend, so unmodified JAX code can use more than one TPU pod, which
+multi-controller JAX of the time could not (§3).
+
+### The architecture
+
+The system has three kinds of part: clients, one resource manager, and per island a scheduler and
+the hosts' executors. An **island** is a group of accelerators joined by a fast interconnect, such
+as a TPU pod on ICI; islands talk to each other only over DCN.
+
+<BoxDiagram
+	nodes={archNodes}
+	edges={archEdges}
+	grid={{ cellW: 128, gapX: 40, gapY: 40 }}
+	selected="pclient"
+	title="Pathways as described in the paper (§4)"
+/>
+
+The client talks to the resource manager to turn virtual slices into physical devices, then sends
+the lowered program to the schedulers of the islands it uses. The schedulers decide the order;
+the executors run compiled functions on their chips and exchange data. Coordination between hosts
+runs on **PLAQUE**, a sharded dataflow system that Google uses internally and has not released
+(§4.3).<Sidenote>The authors suggest that Ray could serve as the coordination substrate in place of
+PLAQUE. [Inside Ray](/blog/ray-architecture/) describes Ray's own object store
+and scheduler, which make an instructive comparison.</Sidenote>
+
+### Sharded dataflow
+
+PLAQUE fixes problem 3 by keeping the graph at the level of whole sharded computations. A
+**sharded computation** is one compiled function run on many devices at once, one **shard** per
+device. Pathways represents it as *one* node, whatever the number of shards. A chain of two
+computations A and B with $N$ shards each is four nodes, Arg → Compute(A) → Compute(B) → Result.
+At run time each edge carries $N$ messages, one per shard, and PLAQUE batches the messages that go
+to the same host.
+
+Compare that with a graph of one node per shard, where the edge from A to B needs $M + N$ nodes
+and $M \times N$ edges (here $M = N$):
+
+| Shards per side | Nodes, one per shard | Edges, shard to shard | PLAQUE nodes, whole chain |
+| --------------: | -------------------: | --------------------: | ------------------------: |
+|               4 |                    8 |                    16 |                         4 |
+|             128 |                  256 |                16,384 |                         4 |
+|           1,024 |                2,048 |             1,048,576 |                         4 |
+|           2,048 |                4,096 |             4,194,304 |                         4 |
+
+The $M \times N$ column assumes every shard of A may send to every shard of B, which is what a
+general resharding needs. At 2,048 shards that is four million edges for one arrow of the program,
+which is why a per-shard graph does not scale.
+
+### Gang scheduling
+
+Problem 2 is subtle, so step through it. Two programs from two clients each run one compiled
+function across TPU 0 and TPU 1, and each contains an all-reduce, so both TPUs must take part.
+
+<SequenceSteps
+	participants={gangParticipants}
+	messages={gangMessages}
+	title="Why gang-scheduled programs need one order per island"
+/>
+
+The first phase is a deadlock: TPU 0 runs P and waits for TPU 1, while TPU 1 runs Q and waits for
+TPU 0. Neither kernel can be preempted, so neither ever finishes. Pathways prevents it with a
+**gang scheduler** per island: one place decides the order of all computations on the island, and
+every device runs them in that order (§4.4). The paper's scheduler is FIFO. Because the order is
+consistent, programs from many clients can safely interleave on the same chips, which is how
+Pathways shares a pod between jobs.
+
+### Parallel asynchronous dispatch
+
+Problem 1, the DCN latency, is the hardest, and the paper's answer is its namesake: **asynchronous
+dataflow**. Before a computation can run on a host, the host has work to do: ask the scheduler for
+its slot, allocate the input buffers in HBM, send their addresses to the host that produces the
+inputs, and prepare the launch. Call that $t_h$, the host work per computation, and let $t_c$ be
+the time the accelerator computes.
+
+Take a chain of $N$ computations, computation $i$ on host $i$, each consuming the previous one's
+output, like the stages of a pipeline. With **sequential dispatch**, host $i$ starts its work when
+it receives a *future* for the output of computation $i - 1$, that is, once host $i - 1$ has finished
+its own work. A **future** is a handle to a value that does not exist yet. With **parallel
+dispatch**, all hosts do their work at the same time. That is possible because compiled functions
+are regular: the shapes, and therefore the buffer sizes, of every input are known before anything
+runs, so host $i$ does not need to wait for its predecessor to allocate its buffers (§4.5). The
+figure is a model of Figure 4 of the paper. Switch between the tabs and move the sliders.
+
+<DispatchTimeline
+	mode="sequential"
+	tHost={2}
+	tCompute={1}
+	stages={6}
+	title="A chain of N computations, one per host (model, illustrative time units)"
+/>
+
+With $t_h = 2$ and $t_c = 1$, the sequential tab shows the dashed red gaps: each TPU is ready long
+before its host has finished preparing, and the chain takes 13 units. The parallel tab takes 8.
+Now set $t_c$ above $t_h$: both tabs take the same time, because each computation runs long enough
+to hide the next host's work.
+
+#### Deriving the two totals
+
+Let $H_i$ be the time host $i$ finishes its work and $E_i$ the time computation $i$ ends,
+for $i = 0, \dots, N - 1$, with $E_{-1} = 0$. A computation starts when its host is ready and its
+input exists:
+
+$$
+E_i = \max(H_i,\ E_{i-1}) + t_c
+$$
+
+First unroll this recursion. Claim: $E_i = \max_{0 \le k \le i}\,[H_k + (i + 1 - k)\,t_c]$. It holds
+for $i = 0$, since $E_0 = \max(H_0, 0) + t_c = H_0 + t_c$. If it holds for $i - 1$:
+
+$$
+\begin{aligned}
+E_i &= \max(H_i,\ E_{i-1}) + t_c
+  && \text{the recursion} \\
+&= \max\!\Big(H_i,\ \max_{k \le i-1}[H_k + (i - k)\,t_c]\Big) + t_c
+  && \text{claim for } i - 1 \\
+&= \max\!\Big(H_i + t_c,\ \max_{k \le i-1}[H_k + (i + 1 - k)\,t_c]\Big)
+  && \text{add } t_c \text{ inside each max} \\
+&= \max_{k \le i}\,[H_k + (i + 1 - k)\,t_c]
+  && H_i + t_c \text{ is the } k = i \text{ term}
+\end{aligned}
+$$
+
+In words: the chain ends at the latest of "host $k$ becomes ready, then computations $k$ to $N-1$
+run back to back". Set $i = N - 1$ and fill in $H_k$ for each mode.
+
+$$
+\begin{aligned}
+\text{Sequential: } H_k &= (k + 1)\,t_h
+  && \text{host } k \text{ starts when host } k-1 \text{ ends} \\
+E_{N-1} &= \max_{k}\,[(k + 1)\,t_h + (N - k)\,t_c]
+  && \text{substitute} \\
+&= \max_{k}\,[t_h + N t_c + k\,(t_h - t_c)]
+  && \text{collect the terms in } k \\
+&= \max(N t_h + t_c,\ t_h + N t_c)
+  && \text{linear in } k\text{: largest at } k = N-1 \text{ or } k = 0 \\[6pt]
+\text{Parallel: } H_k &= t_h
+  && \text{all hosts start at } 0 \\
+E_{N-1} &= \max_{k}\,[t_h + (N - k)\,t_c] = t_h + N t_c
+  && \text{largest at } k = 0
+\end{aligned}
+$$
+
+So when $t_h > t_c$, sequential dispatch is **host-bound**: it costs about $N t_h$, the hosts'
+work one after another. Parallel dispatch always costs $t_h + N t_c$, one host's work plus the
+computations. The two are equal when $t_c \ge t_h$.<Sidenote>Both closed forms were checked against
+a step-by-step simulation of the schedule for $N \in \{2, 6, 8, 16\}$ and
+$t_h, t_c \in \{0.25, 0.5, 1, 2, 4\}$, and the figure computes its readout from the same
+simulation (`dispatchTimeline.ts`).</Sidenote>
+
+**Worked example.** Take a 16-stage pipeline with short stages, $N = 16$, $t_c = 0.5$ ms, and
+$t_h = 2$ ms of host work per stage (illustrative numbers, not from the paper):
+
+- Sequential: $\max(16 \cdot 2 + 0.5,\ 2 + 16 \cdot 0.5) = \max(32.5, 10) = 32.5$ ms.
+- Parallel: $2 + 16 \cdot 0.5 = 10$ ms, 3.25 times faster.
+- The accelerators compute for $16 \cdot 0.5 = 8$ ms in both cases, so some chip of the chain is
+  busy $8 / 32.5 = 25\%$ of the time with sequential dispatch and $8 / 10 = 80\%$ with parallel.
+
+Parallel dispatch also lets the client send a whole subgraph to the scheduler in one message
+rather than one per computation. It has a limit: when a shape depends on data, for example after a
+data-dependent branch, the successor's buffers cannot be allocated in advance, and Pathways falls
+back to sequential dispatch for that part (§4.5).
+
+### Data management
+
+Each host runs a **sharded object store**, similar to Ray's, that also tracks the buffers in its
+accelerators' HBM (§4.6). Computations take buffer futures as inputs and produce futures, which is
+what makes asynchronous dispatch possible: a host can enqueue a computation whose inputs are still
+being produced. Clients and executors hold opaque handles, so the system can move an object
+without telling the client. Every object is tagged with the program that owns it, so its memory
+can be reclaimed if that program or its client fails. A computation that cannot get HBM waits
+(back-pressure) instead of failing.
+
+## What the paper measured
+
+The experiments used three TPU configurations (Appendix D): up to 2,048 TPU cores on 512 hosts
+(4 per host), up to 512 cores on 64 hosts (8 per host), and four islands of 32 cores each.
+
+### Dispatch overhead
+
+Micro-benchmarks compare three ways of running a program of many small steps (§5.1): one
+computation per op (**OpByOp**), a chain of 128 computations traced into one program (**Chained**)
+and 128 ops fused into one computation (**Fused**). Fused Pathways matches multi-controller JAX up
+to 1,000 TPU cores, and Chained Pathways beats OpByOp JAX up to 256 cores. Above that the single
+controller costs something, and the question is how long a computation must be to hide it: at
+least **2.3 ms** on 128 TPUs and **35 ms** on 2,048 TPUs. Real training steps of large models are
+far longer than that. Ray, run out of the box as the coordination layer, was about an order of
+magnitude slower per computation.
+
+### Sharing accelerators
+
+When several clients submit programs to the same island, the gang scheduler interleaves them
+(§5.2). With programs of only 0.33 ms, one client keeps the TPUs mostly idle; several clients
+together reach about 100% utilization, and the paper measured no context-switch overhead. The
+scheduler can also enforce proportional shares between clients, for example 1:2:4:8.
+
+### Large models
+
+On T5 encoder-decoder models, Pathways and multi-controller JAX reach identical throughput
+(Table 1):
+
+| Model   | Parameters | TPU cores | Tokens/s (JAX = Pathways) |
+| ------- | ---------: | --------: | ------------------------: |
+| T5-Base |       270M |        32 |                      618k |
+| T5-Large|       770M |        32 |                     90.4k |
+| T5-3B   |         3B |       512 |                    282.8k |
+| T5-11B  |        11B |       512 |                     84.8k |
+
+The more interesting result is pipelining, which multi-controller SPMD cannot express directly.
+A 3B-parameter decoder-only model, trained with $S$ pipeline stages and $M$ micro-batches
+(Table 2; the last column is computed here):
+
+| Configuration                | TPU cores | Tokens/s | vs SPMD on 128 cores |
+| ---------------------------- | --------: | -------: | -------------------: |
+| Model parallel (SPMD)        |       128 |   125.7k |                1.000 |
+| Pipeline, $S = 4$, $M = 16$  |       128 |   133.7k |                1.064 |
+| Pipeline, $S = 8$, $M = 32$  |       128 |   132.7k |                1.056 |
+| Pipeline, $S = 16$, $M = 64$ |       128 |   131.4k |                1.045 |
+| Pipeline, $S = 16$, $M = 64$ |       512 |   507.8k |                    – |
+
+Pipelining with Pathways is as fast as SPMD here, a few percent faster. Four times the cores gives
+$507.8 / 131.4 = 3.86$ times the throughput, 97% scaling efficiency. Spreading the same pipeline
+over four islands of 32 cores, linked by DCN, matched one island of 128 cores. For a 64B model on
+two islands of 512 cores, Pathways reached about 97% of the throughput of one island with twice as
+many devices (§5.3). [Pipeline Parallelism](/blog/pipeline-parallelism/) explains the schedules
+behind these numbers.
+
+Shortly after, PaLM (540B parameters) was trained with Pathways on 6,144 TPU v4 chips in two
+pods, using data parallelism across the pods over DCN.<Sidenote>A. Chowdhery et al.,
+[PaLM: Scaling Language Modeling with Pathways](https://arxiv.org/abs/2204.02311), 2022.</Sidenote>
+
+### What the paper left open
+
+The paper is candid about limits (§6). It assumes TPUs, whose compiler can fuse long, complex
+computations with control flow and communication into one kernel, though the authors expect most
+of the design to carry over to GPUs. Sharing is limited to time-multiplexing; memory and bandwidth
+isolation, priorities and accounting were future work. And data-dependent routing at the
+granularity of examples or tokens, as in mixtures of experts, needed finer-grained data exchange
+than the system then supported.
+
+## Pathways on Cloud
+
+### From paper to product
+
+Cloud Pathways became generally available on GKE in November 2026, for TPU v5e, v5p, Trillium (v6e)
+and Ironwood (TPU7x), with container images that support JAX 0.10.1 and later.<Sidenote>Google
+Cloud blog, [Cloud Pathways, a distributed ML runtime, is GA](https://cloud.google.com/blog/topics/ai-infrastructure/cloud-pathways-a-distributed-ml-runtime-is-ga),
+November 2026. The same post reports more than 130 million Cloud TPU chip-hours processed on
+Pathways on GKE in the preceding 90 days. A Slurm integration through Cluster Director was in
+preview.</Sidenote> The user-facing change from the paper is that there is no `pw` API. Cloud
+Pathways is built on **IFRT**, the Interim Framework Runtime, the runtime interface that JAX already
+uses to talk to its devices. Pathways implements it, so a JAX program reaches Pathways by selecting
+a different backend:
+
+```bash
+export JAX_PLATFORMS=proxy
+export JAX_BACKEND_TARGET=grpc://127.0.0.1:29000
+```
+
+and calling `pathwaysutils.initialize()` once. After that, `jax.devices()` lists every chip of
+every slice, `jax.process_index()` is always 0, and ordinary `jax.jit` programs with shardings over
+those devices run on Pathways.
+
+### The pieces on GKE
+
+<BoxDiagram
+	nodes={gkeNodes}
+	edges={gkeEdges}
+	grid={{ cellW: 134, gapX: 56, gapY: 44 }}
+	selected="proxy"
+	title="Cloud Pathways on GKE: two slices of v6e 2x4 (8 chips, 2 TPU VMs each)"
+/>
+
+A **TPU slice** is a set of TPU chips joined by ICI and provisioned together, the cloud version of
+an island; a **multislice** job joins several slices over DCN. Cloud Pathways adds two containers
+in a `pathways-head` pod on a CPU node pool, and a worker on each TPU VM:
+
+- **`pathways-proxy`**, an **IFRT proxy server** on port 29000. Your program's JAX talks to it over
+  gRPC, and it forwards the calls to a Pathways client embedded in it. The proxy is what lets the
+  controller run anywhere, including a laptop or notebook.
+- **`pathways-rm`**, the resource manager from the paper, on port 29001. It tracks slices and worker
+  health, schedules work and runs the compilation service.
+- **`pathways-worker`** on every TPU VM, optionally with a **colocated Python sidecar** for host-side
+  Python such as data loading and checkpointing.
+
+The images are in `us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/`, tagged by JAX version.
+Your client's JAX version must match the tag.
+
+### Connecting a program
+
+The docs describe two ways to run. In **batch** mode your program runs as a container in the head
+pod, and the Pathways components shut down when it finishes. In **interactive** mode the
+components start "headless", without a program, and keep running; clients connect, run and
+disconnect. With the Cluster Toolkit's `gcluster` CLI, starting two v6e slices of 8 chips each
+headless looks like this:<Sidenote>From [Run an interactive workload with Pathways](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/pathways-interactive-mode).
+The project must be enabled for Pathways, and the cluster created as in the GKE setup guide. An
+older Kubernetes API for the same job, `PathwaysJob`, is
+[deprecated](https://github.com/google/pathways-job) in favour of JobSets.</Sidenote>
+
+```bash
+gcluster job submit --pathways --pathways-headless \
+    --pathways-gcs-location="gs://${BUCKET_NAME}/pathways-artifacts" \
+    --name=${WORKLOAD} --cluster=${CLUSTER} \
+    --project=${PROJECT_ID} --location=${LOCATION} \
+    --num-slices=2 --compute-type=ct6e-standard-4t --topology=2x4
+
+# forward the proxy's port to this machine
+PROXY_POD=$(kubectl get pods | grep ${WORKLOAD}-pathways-head | awk '{print $1}')
+kubectl port-forward ${PROXY_POD} 29000:29000
+```
+
+Then, in another terminal or a notebook:
+
+```python
+# pip install pathwaysutils jax   (JAX version matching the Pathways image)
+# JAX_PLATFORMS=proxy JAX_BACKEND_TARGET=grpc://127.0.0.1:29000
+import pathwaysutils
+import jax
+
+pathwaysutils.initialize()
+print(len(jax.devices()))                        # 16: two slices of 8 chips
+print(sorted({d.slice_index for d in jax.devices()}))  # [0, 1]
+```
+
+`ct6e-standard-4t` machines have 4 chips each, so a 2×4 slice is 8 chips on 2 TPU VMs, and two
+slices give 16 devices, the count the docs' example shows. What does `initialize()` do? Reading
+the code:<Sidenote>pathways-utils at commit [`acb26c1`](https://github.com/AI-Hypercomputer/pathways-utils/tree/acb26c192c04cd9850777e7ccdf438df5e730e09)
+(December 2026).</Sidenote> if `JAX_PLATFORMS` contains `proxy`, it
+[registers a backend factory](https://github.com/AI-Hypercomputer/pathways-utils/blob/acb26c192c04cd9850777e7ccdf438df5e730e09/pathwaysutils/proxy_backend.py#L22)
+named `proxy` that builds JAX's IFRT proxy client for the address in `JAX_BACKEND_TARGET`, replaces
+`jax.profiler.start_trace` and its siblings with Pathways versions, and
+[turns off JAX's own compilation cache](https://github.com/AI-Hypercomputer/pathways-utils/blob/acb26c192c04cd9850777e7ccdf438df5e730e09/pathwaysutils/_initialize.py#L71),
+because Pathways keeps its own, persisted to the Cloud Storage location you gave it.
+
+### Porting a multi-controller program
+
+Most JAX code runs unchanged, but anything that assumed one process per host needs a look. The
+porting guide lists:
+
+- `jax.process_index()` is always 0, and `jax.devices()` and `jax.local_devices()` both return
+  every device of the job. Code such as "only process 0 writes logs" still works; code that builds
+  a host's share of the data from its process index does not.
+- **Data loading** now runs on the controller's CPU machine instead of every TPU host, which can
+  become the bottleneck. For large jobs the guide recommends the colocated Python sidecar, which
+  runs the loader next to the chips again.
+- **Checkpointing** with Orbax keeps working once `pathwaysutils` is imported; set
+  `ENABLE_PATHWAYS_PERSISTENCE=1`.
+- **XLA flags** and HLO dumps are set on the `pathways-proxy` container, where compilation happens,
+  not in your process.
+- Run the Pathways components and your program in the same zone, and give the head a large CPU
+  machine (the guide says at least `n2-standard-64`), since every launch goes through it.
+
+### Elastic training
+
+With a multi-controller job, losing one host kills every copy of the script: the job restarts from
+the last checkpoint on storage. With a single controller, the controller is not on the failed
+hardware, so it can carry on. Cloud Pathways offers several levels of this. **Suspend-resume** is
+on by default: on a preemption notice, Pathways saves the workload's state to Cloud Storage and
+restores it when GKE reschedules the job. **Elastic training**, in `pathwaysutils`, goes further:
+the client and the healthy slices keep running while a slice is lost, and the failed slice rejoins
+when it is repaired. A training loop opts in like this (a sketch: `create_mesh`, `restore_or_init`,
+`snapshot` and the step function are yours):
+
+```python
+import pathwaysutils
+from pathwaysutils.elastic import manager
+
+pathwaysutils.initialize()
+mgr = manager.Manager()            # groups jax.devices() by slice_index
+
+@mgr.elastic_retry(minimum_slice_count=1, poll_interval=10)
+def train():                        # wrap the whole loop, not one step
+    mesh = create_mesh(mgr.active_devices, axis_names=("replica", "model"))
+    state = restore_or_init(mesh)   # e.g. Orbax's in-memory Snapshotter
+    batch = mgr.scale_by_active_slices(GLOBAL_BATCH)
+    for step in range(state.step, NUM_STEPS):
+        state = train_step(state, next_batch(batch))
+        if step % SNAPSHOT_EVERY == 0:
+            snapshot(state)         # copy to pinned host memory
+        if mgr.available_inactive_slices:
+            raise manager.ScaleUpSignalError()   # a repaired slice is back
+
+train()
+```
+
+Step through what happens when slice 1 fails and comes back. Each note links to the code.
+
+<SequenceSteps
+	participants={elasticParticipants}
+	messages={elasticMessages}
+	title="A slice fails and rejoins under elastic_retry"
+/>
+
+Two details are worth checking by hand. The health probe in step 2 makes each chip compute
+$99 + 1 = 100$ and sums over the slice with `psum`, so a healthy 8-chip slice returns
+$8 \times 100 = 800$, and the checker compares against exactly that. And
+[`scale_by_active_slices`](https://github.com/AI-Hypercomputer/pathways-utils/blob/acb26c192c04cd9850777e7ccdf438df5e730e09/pathwaysutils/elastic/manager.py#L209)
+scales an integer $x$ by the fraction of slices still active, and refuses to round. With 3 of 4
+slices active:
+
+$$
+\begin{aligned}
+x = 256: &\quad 256 \cdot 3 = 768 = 4 \cdot 192 + 0
+  && \text{remainder } 0 \text{, returns } 192 \\
+x = 30: &\quad 30 \cdot 3 = 90 = 4 \cdot 22 + 2
+  && \text{remainder } 2 \text{, raises ValueError}
+\end{aligned}
+$$
+
+So choose a global batch divisible by the slice count, or pass a float, which is scaled without
+the check. When `minimum_slice_count` equals the number of slices, the same decorator gives
+**pause and resume**: the loop waits for the failed slice to come back instead of shrinking.
+
+Restoring state without reading Cloud Storage is the job of Orbax's
+`ocp.v1.training.pathways.Snapshotter` (orbax-checkpoint 0.12.6 and later). It keeps a copy of the
+replicated training state in pinned host memory on each slice, and on recovery reshards it onto
+the active mesh. Because the state is replicated across the `replica` axis, losing one slice loses
+no data. For the input pipeline the docs point to Grain's `ElasticIterator`, which copes with a
+changing number of slices. The docs also describe multi-tier checkpointing (RAM disk, peer
+replication and asynchronous Cloud Storage backup) and hot-swapping a failed slice for a spare one.
+
+## Summary
+
+- Multi-controller JAX runs one copy of the script per host in lockstep: dispatch is fast, but
+  pipelines, heterogeneous programs, sharing and fault tolerance are hard. A single controller
+  makes them natural but pays DCN latency on every launch.
+- Pathways keeps one node per *sharded* computation (PLAQUE), so its graph does not grow with the
+  shard count, and orders every island's work with one gang scheduler, which prevents deadlocks
+  between programs that communicate.
+- Compiled functions have static shapes, so hosts can prepare successors in parallel instead of in
+  sequence. A chain costs $t_h + N t_c$ instead of $\max(N t_h + t_c,\ t_h + N t_c)$, and the
+  single controller matches SPMD once computations are a few milliseconds long (35 ms at 2,048
+  TPUs).
+- Cloud Pathways exposes this through standard JAX: `JAX_PLATFORMS=proxy`, an IFRT proxy on port
+  29000, a resource manager and a worker per TPU VM on GKE. `process_index()` is always 0, so data
+  loading and per-host logic need a second look when porting.
+- Because the controller is not on the TPUs, it can survive slice failures: `elastic_retry` probes
+  slices, shrinks the mesh, restores from host-memory snapshots and scales back up when a slice
+  returns.
+
+## References
+
+- P. Barham et al., [Pathways: Asynchronous Distributed Dataflow for ML](https://arxiv.org/abs/2203.12533), MLSys 2022.
+- J. Dean, [Introducing Pathways: A next-generation AI architecture](https://blog.google/innovation-and-ai/products/introducing-pathways-next-generation-ai-architecture), Google blog, 2021.
+- A. Chowdhery et al., [PaLM: Scaling Language Modeling with Pathways](https://arxiv.org/abs/2204.02311), 2022.
+- Google Cloud documentation, Pathways on Cloud:
+  [introduction](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/pathways-intro),
+  [interactive mode](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/pathways-interactive-mode),
+  [batch workloads](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/batch-workload),
+  [porting JAX workloads](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/porting-jax-workloads),
+  [resilient training](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/resilient-training).
+- Google Cloud blog, [Cloud Pathways, a distributed ML runtime, is GA](https://cloud.google.com/blog/topics/ai-infrastructure/cloud-pathways-a-distributed-ml-runtime-is-ga), November 2026.
+- [AI-Hypercomputer/pathways-utils](https://github.com/AI-Hypercomputer/pathways-utils/tree/acb26c192c04cd9850777e7ccdf438df5e730e09) at commit `acb26c1`.
+- [IFRT README](https://github.com/openxla/xla/blob/main/xla/python/ifrt/README.md) in OpenXLA.
