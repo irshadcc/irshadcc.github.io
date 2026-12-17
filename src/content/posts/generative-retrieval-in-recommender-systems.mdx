@@ -1,0 +1,711 @@
+---
+title: "Generative Retrieval in Recommender Systems"
+description: "How recommenders retrieve by generating an item's Semantic ID token by token: what the surveys say, how RQ-VAE and RQ-KMeans build the IDs, the data pipeline, the loss, trie-constrained beam search and evaluation, with worked numbers throughout."
+date: 2026-12-17
+tags: [Draft, Recommendation systems]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import ResidualQuantSteps from "../../utils/recommendation/ResidualQuantSteps.astro";
+import {
+	pipelineEdges,
+	pipelineNodes,
+	prepEdges,
+	prepNodes,
+	toyItems,
+	toySizes,
+	trieEdges,
+	trieNodes,
+} from "../../utils/recommendation/generativeFigures";
+
+## Background
+
+A recommender's first stage, **retrieval**, must find a few hundred promising items among
+millions in a few milliseconds. For a decade the standard answer has been a **two-tower model**:
+one network embeds the user, another embeds every item, and an approximate nearest-neighbour
+(ANN) index returns the items whose vectors score highest against the user's. The post
+[Retrieval and Recall in Recommender Systems](/blog/retrieval-and-recall-in-recommender-systems/)
+covers that design in detail. Its weak point is the seam between model and index: the index is a
+separate data structure, built offline, that the model cannot learn through, and every new item
+needs its own embedding before it can be found at all.
+
+**Generative retrieval** removes the seam. Each item gets a short sequence of discrete tokens,
+its **Semantic ID**, such as `(1, 0, 1)`. A sequence-to-sequence Transformer reads the user's
+history and *generates* the Semantic ID of the next item, one token at a time, the way a language
+model writes a word. The catalogue now lives in the model's weights plus a small lookup table.
+Similar items share ID prefixes, so a model that has learned "this user wants running gear" can
+reach a running shoe it has rarely seen. The idea came from document search (the Differentiable
+Search Index, 2022), reached recommendation with Google's TIGER (2023), and by 2025 was serving a
+quarter of Kuaishou's feed traffic as OneRec.
+
+This post builds the method from the ground up, following the structure the survey papers agree
+on. We start with what "generative" means and why the IDs are codes rather than item numbers. We
+then build Semantic IDs with residual quantization on a 12-item toy catalogue, derive the RQ-VAE
+loss, and walk through data preprocessing on a toy interaction log. Next come the model, its
+loss and its gradient, then trie-constrained beam search and the evaluation metrics, each with
+numbers you can check by hand. We end with what production systems changed and what is still
+open.
+
+## What the surveys say
+
+Four surveys frame the field, and they slice it in compatible ways.
+
+- Li, Zhang, Liu and Chen (LREC-COLING 2024) give the definition used here: a **generative
+  recommender** produces recommendations directly, without computing a ranking score for each
+  candidate one by one. Their review is organised around how to create item IDs an LLM can
+  generate.
+- Li, Lin, Wang and colleagues (2024) treat generative search and recommendation as one problem
+  and describe both with a **four-step framework**: how the query or user is formulated, how
+  documents or items are identified, how the model is trained, and how inference produces valid
+  identifiers.
+- Hou, Wu and colleagues (2025) organise the area by data, model and task, and split **item
+  tokenization** into ID-based, text-based, codebook-based, codebook-with-collaborative-signal
+  and self-adaptive schemes. They also list four training paradigms: supervised fine-tuning,
+  contrastive learning, reinforcement learning with a KL penalty, and direct preference
+  optimisation.
+- Hu, Lu, Gu and colleagues (2026) focus on Semantic-ID methods and describe a **five-stage
+  pipeline**: representation, tokenization, generative backbone, training and inference.
+
+Merged, they give the plan for the rest of this post:
+
+| Stage | Question | Typical choices |
+| --- | --- | --- |
+| Representation | What does the tokenizer see? | text embedding of title / brand / category; multimodal embedding; collaborative embedding |
+| Tokenization | How does an item become tokens? | atomic ID; title text; RQ-VAE or RQ-KMeans codes; codes aligned with collaborative signal |
+| Data | What is one training example? | (user history as IDs → next item's ID), from time-sorted, filtered logs |
+| Backbone | What generates the tokens? | encoder–decoder Transformer (TIGER), decoder-only LLM (LC-Rec), mixture-of-experts (OneRec) |
+| Training | What is minimised? | next-token cross-entropy; then DPO or RL against a reward |
+| Inference | How do we get K valid items? | beam search, constrained by a prefix tree; or free generation then grounding |
+
+## From matching to generation
+
+### Retrieval as matching
+
+A two-tower retriever learns a user encoder $f_\theta$ and an item encoder $g_\phi$ and scores
+a pair by an inner product,
+
+$$
+s(u, i) = \langle f_\theta(u),\, g_\phi(i) \rangle .
+$$
+
+Serving computes $f_\theta(u)$ once and asks an ANN index over all $g_\phi(i)$ for the top $K$.
+The model never sees the index during training, so the index can only be as good as the vector
+geometry happens to be for its search algorithm.
+
+### Retrieval as generation
+
+Generative retrieval assigns every item $i$ a tuple of $L$ codes,
+$\text{SID}(i) = (c_1, c_2, \dots, c_L)$, and makes the map from tuples to items one-to-one.
+Because the map is a bijection, the probability of an item *is* the probability of its code
+sequence, and the chain rule of probability splits that into one prediction per position:
+
+$$
+\begin{aligned}
+P_\theta(i \mid u) &= P_\theta(c_1, c_2, \dots, c_L \mid u)
+  && \text{SID is one-to-one} \\
+&= p_\theta(c_1 \mid u)\, P_\theta(c_2, \dots, c_L \mid c_1, u)
+  && \text{chain rule, once} \\
+&= \prod_{l=1}^{L} p_\theta(c_l \mid c_{\lt l},\, u)
+  && \text{chain rule, } L - 1 \text{ more times}
+\end{aligned}
+$$
+
+where $c_{\lt l} = (c_1, \dots, c_{l-1})$. Each factor is a softmax over a small vocabulary of
+codes, which is exactly what an autoregressive Transformer decoder computes. Retrieving the top
+$K$ items becomes finding the $K$ most probable code sequences, which beam search approximates.
+
+The figure contrasts the two pipelines. Click a box for what it does; note that the bottom row
+has no separate index.
+
+<BoxDiagram
+	nodes={pipelineNodes}
+	edges={pipelineEdges}
+	selected="g-beam"
+	grid={{ cellW: 124, cellH: 48, gapX: 56, gapY: 30 }}
+	title="Dense retrieval (top) and generative retrieval (bottom)"
+/>
+
+### Why codes and not item numbers
+
+The simplest generative recommender gives each item one token, an **atomic ID**, and predicts the
+next item with a softmax over the whole catalogue. That works for small catalogues but scales
+badly. With $N = 10^7$ items and an embedding width of $d = 128$, the output layer alone is a
+$10^7 \times 128$ matrix: $1.28 \times 10^9$ parameters, and every new item adds a row that must
+be trained from scratch.
+
+Semantic IDs replace that table with a few small codebooks. TIGER used $L = 3$ levels of $256$
+codes plus one collision level of $256$, so its item vocabulary is $4 \times 256 = 1024$ tokens,
+a $1024 \times 128$ output layer of $131{,}072$ parameters. Three levels already address
+$256^3 = 16{,}777{,}216$ distinct items. Because the codes come from item content, a new item
+gets an ID from its description alone, and shares prefixes with similar old items.
+
+### The kinds of item identifier
+
+The surveys list four families of identifier. The table summarises their trade-offs.
+
+| Identifier | Example | Vocabulary | Similar items share tokens? | New items | Invalid outputs |
+| --- | --- | --- | --- | --- | --- |
+| Atomic ID | `<item_48213>` | one token per item | no | need training | none (closed set) |
+| Numeric string | `"4 8 2 1 3"` | 10 digits | only by accident | need an ID | possible |
+| Title text | `"Nike Pegasus 41"` | the LLM's words | yes, via language | free | common, long outputs |
+| Semantic ID | `(1, 0, 1, 0)` | $L \times K$ codes | yes, by prefix | from content | possible, preventable |
+
+Numeric strings can be given structure, as *How to Index Item IDs* (Hua et al., 2023) did with
+sequential, category-tree and co-occurrence-based indexing. Title text plays to an LLM's strengths
+but is long and must be **grounded**: BIGRec, for example, maps a generated title to the nearest
+real item by embedding distance. The rest of this post is about Semantic IDs, the family used by
+TIGER, LC-Rec, LETTER, OneRec and most recent systems.
+
+## Building Semantic IDs
+
+### Residual quantization
+
+A good Semantic ID is coarse-to-fine: the first code should separate broad kinds of items, and
+each later code should refine within them. **Residual quantization** produces exactly that.
+
+Start from a content embedding $z \in \mathbb{R}^d$ for each item. Keep $L$ codebooks, where
+codebook $l$ holds $K_l$ vectors $e^l_0, \dots, e^l_{K_l-1}$. Quantize level by level:
+
+$$
+\begin{aligned}
+r_1 &= z
+  && \text{the first residual is the embedding} \\
+c_l &= \arg\min_k \lVert r_l - e^l_k \rVert^2
+  && \text{nearest codeword at level } l \\
+r_{l+1} &= r_l - e^l_{c_l}
+  && \text{what level } l \text{ did not explain} \\
+\hat z &= \textstyle\sum_{l=1}^{L} e^l_{c_l}
+  && \text{the reconstruction}
+\end{aligned}
+$$
+
+The leftover after the last level is exactly the reconstruction error. Unrolling the residual
+recursion shows why:
+
+$$
+\begin{aligned}
+r_{L+1} &= r_L - e^L_{c_L}
+  && \text{definition at level } L \\
+&= r_{L-1} - e^{L-1}_{c_{L-1}} - e^L_{c_L}
+  && \text{definition at level } L - 1 \\
+&= r_1 - \textstyle\sum_{l=1}^{L} e^l_{c_l}
+  && \text{repeat down to level 1} \\
+&= z - \hat z
+  && r_1 = z \text{ and the definition of } \hat z
+\end{aligned}
+$$
+
+So each level shrinks the error that the next level sees. The codebooks themselves can be learned
+by **RQ-KMeans**: run k-means on the embeddings to get codebook 1, subtract each item's centroid,
+run k-means on the residuals to get codebook 2, and so on.
+
+The figure runs RQ-KMeans on a toy catalogue of 12 products with made-up 2-D embeddings, using
+$K = (3, 2, 2)$ codes per level. Step through it. The left panel shows the vectors each level
+quantizes, coloured by the code they get, with the codewords as numbered diamonds. The right panel
+follows one item: the arrows add up the chosen codewords from the origin, and the cross marks
+$\hat z$ closing in on the item.
+
+<ResidualQuantSteps
+	items={toyItems}
+	sizes={toySizes}
+	selected={3}
+	title="Residual k-means turns 2-D embeddings into Semantic IDs (scaled-down: 12 items, 3 × 2 × 2 codes)"
+/>
+
+Three things to see in the figure:
+
+- **Level 1 recovers the categories.** The quantizer never sees the category labels, but makeup,
+  hair care and sports items land on codes 0, 2 and 1 because their embeddings are close.
+- **Later codebooks are shared.** Level 2 has only two codewords, $(-0.275, -0.1625)$ and
+  $(0.55, 0.325)$, and every cluster uses them: code 1 at level 2 means "up and to the right of
+  your cluster's centre", whichever cluster you are in. That sharing is how the model transfers
+  what it learns about one prefix to another.
+- **Codes can collide.** Conditioner and hair dryer both get $(2, 0, 1)$; trail shoes and
+  dumbbells both get $(1, 0, 1)$. The last step fixes this (see [Collisions](#collisions)).
+
+### A worked example: mascara
+
+Follow mascara, $z = (1.4, 1.4)$, through the three levels. The codewords are the ones in the
+figure, rounded to four decimals.<Sidenote>All numbers in this post were computed by two
+independent implementations of RQ-KMeans with the same farthest-point initialisation: the
+TypeScript in `residualQuant.ts` that draws the figure, and a NumPy script. Their codes agree
+exactly and their centroids to machine precision.</Sidenote>
+
+| Level | Residual $r_l$ | Chosen code | Codeword $e^l_{c_l}$ | $\lVert r_l - e^l_{c_l} \rVert^2$ |
+| --: | --- | --: | --- | --: |
+| 1 | $(1.4,\ 1.4)$ | 0 | $(1.9,\ 2.0)$ | 0.6100 |
+| 2 | $(-0.5,\ -0.6)$ | 0 | $(-0.275,\ -0.1625)$ | 0.2420 |
+| 3 | $(-0.225,\ -0.4375)$ | 1 | $(0.0821,\ -0.3054)$ | 0.1118 |
+
+Check the first row by hand: $r_1 - e^1_0 = (1.4 - 1.9,\ 1.4 - 2.0) = (-0.5, -0.6)$, whose
+squared length is $0.25 + 0.36 = 0.61$. That difference is also $r_2$, the second row's residual.
+Mascara's Semantic ID is $(0, 0, 1)$, its reconstruction is
+$\hat z = (1.9 - 0.275 + 0.0821,\ 2.0 - 0.1625 - 0.3054) = (1.707, 1.532)$, and its squared error
+$0.1118$ equals the last row's entry, as the telescoping identity says it must.
+
+### RQ-VAE: learning the space being quantized
+
+RQ-KMeans quantizes a fixed embedding. **RQ-VAE** (residual-quantized variational autoencoder,
+borrowed from audio and image tokenizers) also learns the space: an encoder $E$ maps the content
+embedding $x$ to a latent $z = E(x)$, residual quantization turns $z$ into codes and $\hat z$, and
+a decoder $D$ maps $\hat z$ back to $\hat x = D(\hat z)$. TIGER's encoder is an MLP with layers of
+512, 256 and 128 units and a 32-dimensional latent, applied to 768-dimensional Sentence-T5
+embeddings.
+
+The loss has a reconstruction part and a quantization part:
+
+$$
+\mathcal{L}(x) = \underbrace{\lVert x - \hat x \rVert^2}_{\mathcal{L}_\text{recon}}
++ \underbrace{\sum_{l=1}^{L} \Big( \lVert \operatorname{sg}[r_l] - e^l_{c_l} \rVert^2
++ \beta\, \lVert r_l - \operatorname{sg}[e^l_{c_l}] \rVert^2 \Big)}_{\mathcal{L}_\text{rq}}
+$$
+
+where $\operatorname{sg}[\cdot]$ is **stop-gradient**: the identity in the forward pass, with zero
+gradient in the backward pass. The two terms inside the sum have the same value but push different
+parameters.
+
+- The **codebook term** $\lVert \operatorname{sg}[r_l] - e^l_{c_l} \rVert^2$ treats the residual
+  as a constant, so only the codeword gets a gradient:
+  $\partial / \partial e^l_{c_l} = -2\,(r_l - e^l_{c_l})$. A gradient step moves the codeword
+  towards the residuals assigned to it, which is an online version of a k-means update.
+- The **commitment term** $\beta \lVert r_l - \operatorname{sg}[e^l_{c_l}] \rVert^2$ treats the
+  codeword as a constant, so only the encoder gets a gradient,
+  $\partial / \partial r_l = 2\beta\,(r_l - e^l_{c_l})$. It stops the encoder's outputs from
+  drifting away from the codebook. TIGER uses $\beta = 0.25$.
+
+The argmin that picks $c_l$ has no gradient, so the reconstruction gradient is copied straight
+from $\hat z$ to $z$ (the **straight-through estimator**). The post
+[Latent-variable models](/blog/latent-variable-models/) derives these pieces for the
+single-codebook VQ-VAE; RQ-VAE applies them once per level.
+
+**Worked example.** Take mascara again and, to keep the numbers checkable, let the encoder and
+decoder be the identity, so $\hat x = \hat z$. In the forward pass $\operatorname{sg}$ changes
+nothing, so both terms at level $l$ equal the table's $\lVert r_l - e^l_{c_l} \rVert^2$:
+
+$$
+\begin{aligned}
+\mathcal{L}_\text{rq} &= (1 + \beta) \textstyle\sum_{l} \lVert r_l - e^l_{c_l} \rVert^2
+  && \text{both terms have the same value} \\
+&= 1.25 \times (0.6100 + 0.2420 + 0.1118)
+  && \beta = 0.25 \text{ and the table} \\
+&= 1.25 \times 0.9638 = 1.2048 \\
+\mathcal{L}_\text{recon} &= \lVert x - \hat x \rVert^2 = \lVert r_4 \rVert^2 = 0.1118
+  && \text{telescoping identity} \\
+\mathcal{L} &= 1.2048 + 0.1118 = 1.3166
+\end{aligned}
+$$
+
+Most of the loss sits at level 1. That is typical: the first codebook explains the most, so
+its residuals are largest.
+
+**Training details that matter.** A codebook entry that no residual ever picks gets no gradient
+and stays dead; with many dead entries, many items collide. TIGER initialises each codebook with
+k-means centroids from the first training batch for this reason, and the open-source TIGER
+reimplementation by Paischer et al. standardises the item embeddings first.<Sidenote>TIGER trained
+its RQ-VAE for 20k epochs with Adagrad (learning rate 0.4, batch 1024) and aimed for at least 80%
+of codebook entries in use.</Sidenote>
+
+### RQ-KMeans versus RQ-VAE
+
+The two tokenizers make different bets. RQ-VAE can shape the latent space but trains a small
+network with a non-differentiable step inside, and is prone to collapse. RQ-KMeans has no network
+at all. Two recent results favour the simpler option:
+
+- OneRec (Kuaishou) builds its Semantic IDs with RQ-KMeans over 3 levels and reports better
+  reconstruction, codebook utilisation and balance than RQ-VAE.
+- Snap's GRID study compared tokenizers on Amazon Beauty, Sports and Toys. Residual mini-batch
+  k-means matched or beat residual VQ, and both beat RQ-VAE, even though RQ-VAE was trained for
+  far more steps.
+
+### Collisions
+
+Two items with nearly identical embeddings get identical codes, as conditioner and hair dryer did
+above. The ID must be unique, so TIGER appends one extra code: $0$ for the first item with a given
+tuple, $1$ for the second, and so on. Items without a clash still get a $0$, so every ID has the
+same length. The toy catalogue's final IDs are:
+
+| Item | SID | Item | SID | Item | SID |
+| --- | --- | --- | --- | --- | --- |
+| red lipstick | (0, 1, 0, 0) | shampoo | (2, 0, 0, 0) | running shoes | (1, 1, 1, 0) |
+| nude lipstick | (0, 0, 0, 0) | conditioner | (2, 0, 1, 0) | trail shoes | (1, 0, 1, 0) |
+| lip gloss | (0, 1, 1, 0) | hair oil | (2, 1, 0, 0) | yoga mat | (1, 0, 0, 0) |
+| mascara | (0, 0, 1, 0) | hair dryer | (2, 0, 1, **1**) | dumbbells | (1, 0, 1, **1**) |
+
+The collision code carries no meaning, so the model must memorise it. GRID found that simply
+picking one of the colliding items at random served about as well, with shorter sequences.
+LC-Rec avoids collisions inside the tokenizer instead: at the last level it assigns items to
+codewords with a balanced, uniform assignment computed by the Sinkhorn–Knopp algorithm
+(see [Optimal transport](/blog/optimal-transport-machine-learning/)), which spreads items that
+share a prefix over different codewords.
+
+### Putting collaborative signal into the IDs
+
+Content embeddings say what an item *is*, not who buys it together. Two lipsticks may sit next to
+each other in text space while one is bought by teenagers and the other by professional make-up
+artists. Several tokenizers add a collaborative term to the tokenizer loss:
+
+- **LETTER** (Wang et al., CIKM 2024) keeps the RQ-VAE loss, adds a contrastive loss that aligns
+  each item's quantized embedding with its embedding from a trained collaborative-filtering
+  model, and adds a diversity loss that spreads items evenly over codewords.
+- **OneRec** trains its item encoder on caption, tags, speech and on-screen text, the cover image
+  and sampled frames, with an item-to-item contrastive loss on pairs that users co-engage with,
+  before running RQ-KMeans.
+- **LC-Rec** (Zheng et al., ICDE 2024) keeps content-based codes but teaches the LLM what they
+  mean with alignment tasks, such as generating an item's title from its code and its code from
+  its title.
+
+If the tokenizer uses interactions, build them from the training split only. Otherwise the IDs
+leak the validation and test targets.
+
+## Preprocessing, step by step
+
+The figure shows the data pipeline that most papers share, from the TIGER setup on the Amazon
+review datasets. Click each box for details; the steps below run it on a toy log.
+
+<BoxDiagram
+	nodes={prepNodes}
+	edges={prepEdges}
+	selected="core"
+	grid={{ cellW: 124, cellH: 48, gapX: 46, gapY: 40 }}
+	title="From raw interactions to training examples"
+/>
+
+#### Step 1: clean the log
+
+Start from (user, item, timestamp) rows. Drop exact duplicates and rows without a timestamp, and
+decide whether repeat interactions count; on review datasets each (user, item) pair appears once.
+Our toy log has 28 rows from 8 users over 14 items. Users `u1`–`u6` are the regular customers of
+the three categories; `u7` reviewed only sunscreen and a face mask, and `u8` a face mask and hair
+oil.
+
+#### Step 2: k-core filtering
+
+A user with one interaction gives no (history → next item) pair, and an item seen once cannot be
+learned. The **k-core** filter removes users and items with fewer than $k$ interactions, and must
+be repeated until nothing changes, because each removal lowers other counts. The Amazon benchmarks
+use $k = 5$; the toy uses $k = 2$ so that it stays small.
+
+| Pass | Items dropped | Users dropped | Rows left |
+| --: | --- | --- | --: |
+| 1 | sunscreen (1 user) | `u7` (only the face mask left) | 26 |
+| 2 | face mask (now only `u8`) | `u8` (only hair oil left) | 24 |
+| 3 | — | — | 24 |
+
+Pass 2 shows why one pass is not enough: the face mask had two users before pass 1 removed `u7`.
+After filtering, 6 users, 12 items and 24 rows remain. Beauty, one of TIGER's datasets, has
+22,363 users and 12,101 items after 5-core filtering.
+
+#### Step 3: sort and split, leave-one-out
+
+Sort each user's items by time. The **leave-one-out** split holds out the last item as the test
+target and the second-to-last as the validation target; everything before is training data. Every
+user contributes to all three splits, and the test target is always in the user's future.
+
+| User | Time-ordered items | Training sequence | Validation | Test |
+| --- | --- | --- | --- | --- |
+| `u1` | red lipstick, mascara, lip gloss, nude lipstick | red lipstick, mascara | → lip gloss | → nude lipstick |
+| `u3` | shampoo, conditioner, hair oil, hair dryer | shampoo, conditioner | → hair oil | → hair dryer |
+| `u5` | running shoes, yoga mat, dumbbells, trail shoes | running shoes, yoga mat | → dumbbells | → trail shoes |
+
+(Users `u2`, `u4` and `u6` follow the same pattern.) A user with $n$ items yields one validation
+example with history length $n - 2$ and one test example with history length $n - 1$.
+
+#### Step 4: embed the item text
+
+Write each item's metadata as one sentence and embed it with a frozen encoder. TIGER concatenated
+title, price, brand and category and used Sentence-T5 (768 dimensions); GRID used title,
+categories, description and price with Flan-T5-XL and mean pooling. The toy skips this step and
+uses its 2-D vectors directly.
+
+#### Step 5: tokenize the items
+
+Fit the tokenizer on the item embeddings, assign every item its codes, resolve collisions, and
+save two artefacts: the SID ↔ item table and the prefix tree of valid SIDs used at inference.
+The toy catalogue's IDs are in the [Collisions](#collisions) table.
+
+#### Step 6: build training sequences
+
+Turn every training prefix into an example: history → next item. TIGER keeps at most the last
+20 history items. GRID found this **sliding-window augmentation** essential: on Beauty, Recall@5
+was 0.0279 without it and 0.0396 with it. A training sequence of $m$ items gives $m - 1$ examples;
+the toy's training sequences have two items each, so one example per user.
+
+Then replace items with SID tokens. In TIGER each level has its own tokens, so code 0 at level 1
+and code 0 at level 2 are different vocabulary entries; write them `a0` and `b0`. TIGER also
+prepends a user token, hashing the raw user ID into one of 2,000 buckets. For `u5`, whose ID
+hashes to bucket 1535, the training and test examples are:<Sidenote>Bucket from
+`zlib.crc32(b"u5") % 2000`; any stable hash works. GRID found that its model did best with no
+user token at all.</Sidenote>
+
+| Split | Input tokens | Target tokens |
+| --- | --- | --- |
+| train | `u1535` · `a1 b1 c1 d0` (running shoes) | `a1 b0 c0 d0` (yoga mat) |
+| test | `u1535` · `a1 b1 c1 d0` · `a1 b0 c0 d0` · `a1 b0 c1 d1` | `a1 b0 c1 d0` (trail shoes) |
+
+The vocabulary is $4 \times 256 = 1024$ code tokens plus $2000$ user tokens, so TIGER's whole
+model has about 13 million parameters.
+
+## The generative model and its loss
+
+### Architecture
+
+TIGER is a small T5-style encoder–decoder: 4 encoder and 4 decoder layers, 6 attention heads of
+width 64, a model width of 128, an MLP width of 1024 and dropout 0.1. The encoder reads the
+history tokens; the decoder generates the $L + 1$ target tokens. GRID found that this
+encoder–decoder layout clearly beat a decoder-only model of similar size. LLM-based systems such
+as LC-Rec instead add the code tokens to a pretrained LLM's vocabulary (LLaMA-7B in LC-Rec's case)
+and fine-tune it on prompts that contain the history.
+
+### The next-token loss
+
+Training maximises the probability of each example's target SID. For a dataset $\mathcal{D}$ of
+(history $u$, target item $i$) pairs with $\text{SID}(i) = (c_1, \dots, c_L)$, the negative
+log-likelihood is
+
+$$
+\begin{aligned}
+\mathcal{L}(\theta) &= -\sum_{(u, i) \in \mathcal{D}} \log P_\theta(i \mid u)
+  && \text{maximum likelihood} \\
+&= -\sum_{(u, i) \in \mathcal{D}} \log \prod_{l=1}^{L} p_\theta(c_l \mid c_{\lt l}, u)
+  && \text{the factorisation above} \\
+&= \sum_{(u, i) \in \mathcal{D}} \sum_{l=1}^{L} -\log p_\theta(c_l \mid c_{\lt l}, u)
+  && \log \text{ of a product is a sum}
+\end{aligned}
+$$
+
+This is ordinary token-level cross-entropy, the same loss used to train a language model. During
+training the decoder is fed the *true* earlier codes $c_{\lt l}$ (teacher forcing), so all $L$
+terms come from one forward pass.
+
+Each factor is a softmax over the decoder's logits $z \in \mathbb{R}^{|V|}$ at position $l$:
+$p_k = e^{z_k} / \sum_j e^{z_j}$. Its gradient with respect to the logits is simple. Write the
+loss of one position with target $c$ and differentiate:
+
+$$
+\begin{aligned}
+\ell &= -\log p_c = -z_c + \log \textstyle\sum_j e^{z_j}
+  && \text{definition of softmax} \\
+\frac{\partial \ell}{\partial z_k} &= -\mathbb{1}[k = c] + \frac{e^{z_k}}{\sum_j e^{z_j}}
+  && \text{derivative of each term} \\
+&= p_k - \mathbb{1}[k = c]
+  && \text{definition of } p_k
+\end{aligned}
+$$
+
+So the gradient pushes the target code's logit up by $1 - p_c$ and every other code's logit down
+by its probability. Because codes are shared, pushing up `b0` after `a1` also raises the
+probability of every sports item whose second code is 0.
+
+**Worked example.** Suppose that for user `u5`'s test history the model assigns these
+probabilities along the path of the target, trail shoes $= (1, 0, 1, 0)$ (illustrative numbers):
+
+| Position | Prefix | Target code | $p_\theta$ | $-\ln p_\theta$ |
+| --: | --- | --: | --: | --: |
+| 1 | () | 1 | 0.85 | 0.1625 |
+| 2 | (1) | 0 | 0.55 | 0.5978 |
+| 3 | (1, 0) | 1 | 0.70 | 0.3567 |
+| 4 | (1, 0, 1) | 0 | 0.60 | 0.5108 |
+| | | | **sum** | **1.6278** |
+
+The example's loss is $1.6278$, and the item's probability is
+$e^{-1.6278} = 0.85 \times 0.55 \times 0.70 \times 0.60 = 0.19635$. Check one row:
+$-\ln 0.55 = 0.5978$. The largest term comes from position 2, where the model was least sure that the user
+wants equipment (code 0) rather than running gear (code 1).
+
+### Beyond maximum likelihood
+
+Supervised next-token training only imitates logged behaviour. The surveys describe a second
+stage, borrowed from LLM alignment (see
+[Reinforcement learning and LLM alignment](/blog/reinforcement-learning-and-llm-alignment/)):
+
+- **Direct preference optimisation (DPO)** trains on pairs of a preferred and a rejected item
+  list for the same user. OneRec's first version generated candidate sessions, scored them with a
+  reward model and applied DPO to the best and worst.
+- **Reinforcement learning** maximises a reward, such as predicted watch time, minus a KL penalty
+  that keeps the policy close to the supervised model. Later OneRec versions and MiniOneRec use
+  GRPO-style updates.
+
+## Inference: beam search over a trie
+
+### Beam search
+
+Finding the $K$ most probable SIDs exactly would require scoring every valid ID. **Beam search**
+approximates it: keep the $B$ most probable prefixes; at each position extend each by every code,
+score each extension by the product of its probabilities, and keep the best $B$ again. After $L$
+positions the beams are the top-$B$ items. TIGER and LC-Rec decode with beam search; LC-Rec uses
+20 beams.
+
+### Invalid IDs and the trie
+
+Beam search knows nothing about the catalogue. It can emit a code sequence that no item has, which
+wastes a slot in the top-$K$. TIGER measured roughly 0.1–1.6% invalid IDs among its top-10
+results. The fix is to store all valid SIDs in a **prefix tree** (trie) and, at each step, allow
+only codes that extend a valid prefix. Below is the toy catalogue's trie for the first three
+levels; two prefixes are dead ends.
+
+<BoxDiagram
+	nodes={trieNodes}
+	edges={trieEdges}
+	selected="l11"
+	grid={{ cellW: 104, cellH: 44, gapX: 6, gapY: 34 }}
+	title="Prefix tree of the toy catalogue's Semantic IDs (✗ = code with no item below it)"
+/>
+
+**Worked example.** Run beam search with $B = 2$ for `u5`, with the same illustrative model as
+before. The model likes the invalid prefix $(1, 1, 0)$: after $(1, 1)$ it gives code 0 a
+probability of 0.6. Scores are products of probabilities along the prefix; ✗ marks a prefix that
+is not in the trie.
+
+| Step | Unconstrained candidates (kept in bold) | Constrained candidates (kept in bold) |
+| --: | --- | --- |
+| 1 | **(1) 0.850**, **(2) 0.100**, (0) 0.050 | same |
+| 2 | **(1,0) 0.4675**, **(1,1) 0.3825**, (2,0) 0.0700, (2,1) 0.0300 | same |
+| 3 | **(1,0,1) 0.3273**, **(1,1,0) 0.2295** ✗, (1,1,1) 0.1530, (1,0,0) 0.1403 | **(1,0,1) 0.3273**, **(1,1,1) 0.1530**, (1,0,0) 0.1403 |
+| 4 | **(1,1,0,0) 0.2066** ✗, **(1,0,1,0) 0.1964**, (1,0,1,1) 0.1309, (1,1,0,1) 0.0230 ✗ | **(1,0,1,0) 0.1964**, **(1,1,1,0) 0.1454**, (1,0,1,1) 0.1309 |
+
+Check one entry: $(1, 1, 1)$ scores $0.85 \times 0.45 \times 0.40 = 0.1530$. Unconstrained, the
+top result $(1, 1, 0, 0)$ is not an item, so the user gets one real recommendation, trail shoes,
+instead of two. Constrained, step 3 never offers $(1, 1, 0)$, and the two results are trail shoes
+(the test target, at rank 1) and running shoes. Here the mask simply removes disallowed codes
+without renormalising the remaining probabilities.
+
+Constraint is not free: the decoder must look up the allowed codes for every beam at every step,
+which is awkward on accelerators, and recent work vectorises the trie for that reason. GRID found
+that on its benchmarks constrained and unconstrained beam search reached similar accuracy, with
+unconstrained decoding much cheaper, because a well-trained model rarely leaves the trie.
+Alternatives to a trie include an FM-index, which TransRec uses to constrain generation from any
+position rather than only from the first token, and post-hoc grounding of free text, as in
+BIGRec.
+
+### Diversity and cold start
+
+Two properties come from the IDs, not from the loss. **Diversity**: sampling with temperature
+instead of beam search spreads recommendations over more prefixes; on Beauty, TIGER's Entropy@10
+rose from 0.76 at $T = 1.0$ to 1.38 at $T = 2.0$. **Cold start**: a new item gets an SID from its
+description, so the model can generate it before anyone has interacted with it. TIGER removed 5%
+of test items from training and, by letting up to a fraction $\epsilon$ of the beam be unseen
+items that share the predicted prefix, beat a content-based k-nearest-neighbour baseline on
+Recall@K.
+
+## Evaluating generative retrieval
+
+Leave-one-out evaluation has one relevant item per user, which simplifies the standard metrics.
+If the target appears at rank $k$ in the top-$K$ list:
+
+$$
+\begin{aligned}
+\text{Recall@}K &= \mathbb{1}[k \le K]
+  && \text{one relevant item} \\
+\text{DCG@}K &= \sum_{j=1}^{K} \frac{\mathbb{1}[j = k]}{\log_2(j + 1)} = \frac{\mathbb{1}[k \le K]}{\log_2(k + 1)}
+  && \text{only rank } k \text{ is relevant} \\
+\text{IDCG@}K &= \frac{1}{\log_2 2} = 1
+  && \text{best case: target at rank 1} \\
+\text{NDCG@}K &= \frac{\text{DCG@}K}{\text{IDCG@}K} = \frac{\mathbb{1}[k \le K]}{\log_2(k + 1)}
+\end{aligned}
+$$
+
+Both are averaged over users. In the constrained example, trail shoes is at rank 1, so
+NDCG@5 $= 1$. At rank 2 it would be $1 / \log_2 3 = 0.6309$; at rank 3, $1 / \log_2 4 = 0.5$. An
+invalid ID in the list counts as a miss and pushes valid items down.
+
+TIGER's results on Amazon Beauty show the size of the effect, and its ablation shows that the
+semantic structure of the IDs, not just generation, does the work:
+
+| Model (Beauty) | Recall@5 | NDCG@5 |
+| --- | --: | --: |
+| SASRec | 0.0387 | 0.0249 |
+| S³-Rec | 0.0387 | 0.0244 |
+| TIGER, random IDs | 0.0296 | |
+| TIGER, LSH Semantic IDs | 0.0379 | |
+| TIGER, RQ-VAE Semantic IDs | **0.0454** | **0.0321** |
+
+These are small numbers because each user has exactly one correct answer among 12,101 items.
+Compare models on the same split, and select checkpoints on validation, not test, metrics. GRID
+averaged five seeds; differences of a few percent on these datasets are often within seed noise.
+
+## What changed in production
+
+Industrial systems took the idea further than retrieval:
+
+- **OneRec** (Kuaishou, 2025) replaces the whole retrieve-then-rank cascade with one
+  encoder–decoder that generates the Semantic IDs of a session of videos, aligned with a reward
+  model. Its technical report says it serves about 25% of requests in the Kuaishou and Kuaishou
+  Lite apps, raised app stay time by 0.54% and 1.24%, ran at 23.7% (training) and 28.8%
+  (inference) model FLOPs utilisation, and cost 10.6% of the operating expense of the cascade it
+  replaced. OneSearch applied the same design to Kuaishou's e-commerce search.
+- **HSTU** (Meta, 2024) also calls its models "generative recommenders": it treats user actions
+  as a sequence and scales a new attention architecture to 1.5 trillion parameters, with a 12.4%
+  online improvement. It keeps item-ID embeddings rather than Semantic IDs, so it is generative
+  training of a sequential model more than generative retrieval in the sense of this post.
+
+## Open problems
+
+The surveys converge on a short list:
+
+- **Changing catalogues.** New items need IDs without re-tokenizing everything, and a model
+  trained on old IDs must learn the new ones without forgetting.
+- **Tokenizers beyond rigid hierarchies.** One wrong first code sends beam search down the wrong
+  branch. Parallel and multi-label decoding (RPG), and diffusion-style decoders, try to loosen the
+  strict left-to-right order.
+- **Large recall sets.** Beam search with hundreds of beams is slow; retrieving thousands of
+  candidates this way is still expensive compared with an ANN lookup.
+- **Popularity versus preference.** A model trained on logs learns what is popular. Separating
+  that from what a particular user prefers is an alignment problem.
+
+## Summary
+
+- Generative retrieval gives every item a short Semantic ID and trains a Transformer to generate
+  the next item's ID; by the chain rule, $P(i \mid u) = \prod_l p(c_l \mid c_{\lt l}, u)$, so
+  training is ordinary next-token cross-entropy and the index lives in the model.
+- Residual quantization (RQ-KMeans or RQ-VAE) builds coarse-to-fine IDs: each level quantizes
+  what earlier levels left over, the final residual equals the reconstruction error, and later
+  codebooks are shared across clusters. RQ-VAE adds a codebook term and a $\beta$-weighted
+  commitment term, separated by stop-gradients.
+- The data pipeline is k-core filtering repeated until stable, time-ordered leave-one-out splits,
+  frozen text embeddings, tokenization with a collision code, and sliding-window examples of SID
+  tokens.
+- Beam search over a trie of valid IDs returns the top-$K$ items; the trie prevents invalid IDs,
+  though a well-trained model rarely produces them.
+- Semantic IDs, not generation alone, carry the gains: random IDs do worse than a strong
+  sequential baseline, and content-based IDs enable cold-start retrieval.
+
+## References
+
+Surveys:
+
+- Lei Li, Yongfeng Zhang, Dugang Liu, Li Chen. *Large Language Models for Generative
+  Recommendation: A Survey and Visionary Discussions.* LREC-COLING 2024.
+  [arXiv:2309.01157](https://arxiv.org/abs/2309.01157)
+- Yongqi Li, Xinyu Lin, Wenjie Wang, Fuli Feng, Liang Pang, Wenjie Li, Liqiang Nie, Xiangnan He,
+  Tat-Seng Chua. *A Survey of Generative Search and Recommendation in the Era of Large Language
+  Models.* 2024. [arXiv:2404.16924](https://arxiv.org/abs/2404.16924)
+- Min Hou, Le Wu, Yuxin Liao, et al. *A Survey on Generative Recommendation: Data, Model, and
+  Tasks.* 2025. [arXiv:2510.27157](https://arxiv.org/abs/2510.27157)
+- *GR-LLMs: Recent Advances in Generative Recommendation Based on Large Language Models.* 2025.
+  [arXiv:2507.06507](https://arxiv.org/abs/2507.06507)
+- Peiyu Hu, Weihai Lu, Siying Gu, et al. *A Modular Survey for Semantic ID-Based Generative
+  Recommendation.* Preprints.org, May 2026.
+  [doi:10.20944/preprints202605.0619.v1](https://www.preprints.org/manuscript/202605.0619)
+
+Methods and studies:
+
+- Yi Tay et al. *Transformer Memory as a Differentiable Search Index.* NeurIPS 2022.
+  [arXiv:2202.06991](https://arxiv.org/abs/2202.06991)
+- Shashank Rajput, Nikhil Mehta, et al. *Recommender Systems with Generative Retrieval* (TIGER).
+  NeurIPS 2023. [arXiv:2305.05065](https://arxiv.org/abs/2305.05065)
+- Bowen Zheng et al. *Adapting Large Language Models by Integrating Collaborative Semantics for
+  Recommendation* (LC-Rec). ICDE 2024. [arXiv:2311.09049](https://arxiv.org/abs/2311.09049)
+- Wenjie Wang et al. *Learnable Item Tokenization for Generative Recommendation* (LETTER).
+  CIKM 2024. [arXiv:2405.07314](https://arxiv.org/abs/2405.07314)
+- Clark Mingxuan Ju et al. *Generative Recommendation with Semantic IDs: A Practitioner's
+  Handbook* (GRID). 2025. [arXiv:2507.22224](https://arxiv.org/abs/2507.22224)
+- Fabian Paischer et al. *Preference Discerning with LLM-Enhanced Generative Retrieval.* 2024
+  (appendix: open TIGER reimplementation). [arXiv:2412.08604](https://arxiv.org/abs/2412.08604)
+- OneRec Team (Kuaishou). *OneRec Technical Report.* 2025.
+  [arXiv:2506.13695](https://arxiv.org/abs/2506.13695)
+- Jiaqi Zhai et al. *Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers
+  for Generative Recommendations* (HSTU). ICML 2024.
+  [arXiv:2402.17152](https://arxiv.org/abs/2402.17152)
+- Neil Zeghidour et al. *SoundStream: An End-to-End Neural Audio Codec* (residual vector
+  quantization). 2021. [arXiv:2107.03312](https://arxiv.org/abs/2107.03312)
