@@ -160,6 +160,7 @@ Once a component is stable, it will be migrated to `/src/component`
 | `LineChart` | `src/utils/charts/LineChart.astro` | Functions $y = f(x)$, several series, zoom |
 | `ConfidenceChart` | `src/utils/charts/ConfidenceChart.astro` | A curve with a shaded confidence band and data points |
 | `SurfacePlot` | `src/utils/charts/3DSurfacePlot.astro` | Rotatable 3D surface $z = f(x, y)$ |
+| `TaylorExplorer` | `src/utils/taylor/TaylorExplorer.astro` | A function (eˣ, sin x, ln(1 + x), √x, 1/(1 + x²)) and its degree-n Taylor polynomial about a: degree, centre and probe sliders, shaded interval of convergence, error segment and readouts f(x), Tₙ(x), error, radius; `lockFn` hides the picker (logic in `taylor.ts`, coefficients checked against SymPy `series` and finite differences) |
 | `MatrixInput` | `src/utils/matrix/MatrixInput.astro` | An editable matrix that drives other figures |
 | `LayoutGrid` | `src/utils/matrix/LayoutGrid.astro` | A flat rank-2 CuTe layout as a grid of offsets |
 | `Matrix2D` | `src/utils/matrix/Matrix2D.astro` | Nested rank-2 layouts, with per-cell values and coloured group labels (tiles, threads) |

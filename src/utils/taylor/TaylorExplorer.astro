@@ -1,0 +1,215 @@
+---
+// Taylor polynomial explorer. Plots a function f (thin line) and its degree-n Taylor polynomial
+// T_n about a centre a (accent line), with the interval of convergence (a − R, a + R) shaded when
+// the radius R is finite. A probe at x draws the gap f(x) − T_n(x). Controls: function, degree n,
+// centre a and probe x. Readouts: the polynomial, f(x), T_n(x), the error and the radius.
+// Logic (coefficients, radius, Horner evaluation) in taylor.ts.
+// Usage in .mdx:
+//   <TaylorExplorer fn="sin" degree={5} center={0} probe={2} caption="sin x and its degree-5 Taylor polynomial." />
+import "../sampling/sampling.css";
+import { TAYLOR_FNS, type TaylorFnId } from "./taylor";
+
+interface Props {
+	/** Function shown first: exp, sin, log1p, sqrt or lorentz (1 / (1 + x²)). */
+	fn?: TaylorFnId;
+	/** Degree n of the polynomial, 0 to 18. */
+	degree?: number;
+	/** Centre a; defaults to the function's usual centre (0, or 4 for √x). */
+	center?: number;
+	/** x where the error is read off. */
+	probe?: number;
+	/** Hide the function picker, to keep a figure on one function. */
+	lockFn?: boolean;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	fn = "exp",
+	degree = 3,
+	center,
+	probe,
+	lockFn = false,
+	title,
+	caption,
+} = Astro.props;
+const spec = TAYLOR_FNS[fn];
+const a0 = center ?? spec.defaultA;
+const x0 = probe ?? a0 + 1;
+const data = JSON.stringify({ fn, degree, center: a0, probe: x0 });
+const options = Object.values(TAYLOR_FNS).map((f) => ({
+	id: f.id,
+	label: f.label,
+}));
+---
+
+<figure class="smp-fig taylor-fig" data-taylor={data}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-legend">
+		<span><i class="k-text"></i>f(x)</span>
+		<span><i class="k-p"></i>Taylor polynomial Tₙ(x)</span>
+		<span><i class="box k-shade"></i>interval of convergence</span>
+		<span><i class="k-q"></i>error at the probe</span>
+	</div>
+	<svg class="smp-svg" viewBox="0 0 640 300" role="img" aria-label="A function and its Taylor polynomial"></svg>
+	<div class="taylor-poly"></div>
+	<div class="smp-controls">
+		<label class:list={["taylor-fn-pick", { "taylor-hidden": lockFn }]}>
+			f =
+			<select class="i-fn" aria-label="Function">
+				{options.map((o) => <option value={o.id} selected={o.id === fn}>{o.label}</option>)}
+			</select>
+		</label>
+		<label class="smp-slider">n = <strong class="v-n" />
+			<input type="range" class="i-n" min="0" max="18" step="1" value={degree} aria-label="Degree of the polynomial" />
+		</label>
+		<label class="smp-slider">a = <strong class="v-a" />
+			<input type="range" class="i-a" step="0.05" aria-label="Centre of the expansion" />
+		</label>
+		<label class="smp-slider">x = <strong class="v-x" />
+			<input type="range" class="i-x" step="0.05" aria-label="Probe point" />
+		</label>
+	</div>
+	<div class="smp-metrics">
+		<div><span>f(x)</span><strong class="m-f"></strong></div>
+		<div><span>Tₙ(x)</span><strong class="m-t"></strong></div>
+		<div><span>error f(x) − Tₙ(x)</span><strong class="m-err"></strong></div>
+		<div><span>radius of convergence</span><strong class="m-r"></strong></div>
+	</div>
+	<p class="taylor-note"></p>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { type Axes, axes, curve, el, fmt } from "../sampling/plot";
+	import { evalTaylor, formatPolynomial, short, TAYLOR_FNS, type TaylorFnId, taylorCoefficients } from "./taylor";
+
+	interface Init {
+		fn: TaylorFnId;
+		degree: number;
+		center: number;
+		probe: number;
+	}
+
+	let nextId = 0;
+
+	/**
+	 * SVG path through (x, g(x)) without clamping y to the plot (curve() in plot.ts clamps, which
+	 * draws flat runs along the frame where a polynomial shoots off). The caller clips the path to
+	 * the plot box; y is only limited to a few plot heights so the coordinates stay finite.
+	 */
+	function freeCurve(ax: Axes, g: (x: number) => number, n: number): string {
+		const span = ax.y[1] - ax.y[0];
+		let d = "";
+		for (let i = 0; i <= n; i++) {
+			const x = ax.x[0] + ((ax.x[1] - ax.x[0]) * i) / n;
+			const y = Math.max(ax.y[0] - 3 * span, Math.min(ax.y[1] + 3 * span, g(x)));
+			d += `${i === 0 ? "M" : "L"}${ax.sx(x).toFixed(1)},${ax.sy(y).toFixed(1)}`;
+		}
+		return d;
+	}
+
+	function attach(fig: HTMLElement) {
+		const clipId = `taylor-clip-${nextId++}`;
+		const init = JSON.parse(fig.dataset.taylor ?? "{}") as Init;
+		const svg = fig.querySelector<SVGSVGElement>("svg")!;
+		const iFn = fig.querySelector<HTMLSelectElement>(".i-fn")!;
+		const iN = fig.querySelector<HTMLInputElement>(".i-n")!;
+		const iA = fig.querySelector<HTMLInputElement>(".i-a")!;
+		const iX = fig.querySelector<HTMLInputElement>(".i-x")!;
+		const text = (sel: string, s: string) => {
+			fig.querySelector(sel)!.textContent = s;
+		};
+
+		/** Set the a and x sliders' ranges for the chosen function, and their values. */
+		function setRanges(id: TaylorFnId, a: number, x: number) {
+			const f = TAYLOR_FNS[id];
+			iA.min = String(f.aRange[0]);
+			iA.max = String(f.aRange[1]);
+			iA.value = String(a);
+			// Keep the probe a little inside the plot and inside the domain of f.
+			const lo = Number.isFinite(f.f(f.xRange[0])) ? f.xRange[0] : f.xRange[0] + 0.05;
+			iX.min = String(lo);
+			iX.max = String(f.xRange[1]);
+			iX.value = String(x);
+		}
+
+		function draw() {
+			const f = TAYLOR_FNS[iFn.value as TaylorFnId];
+			const n = Number(iN.value);
+			const a = Number(iA.value);
+			const x = Number(iX.value);
+			const c = taylorCoefficients(f, a, n);
+			const T = (v: number) => evalTaylor(c, a, v);
+			const R = f.radius(a);
+			svg.replaceChildren();
+
+			const ax = axes(svg, { x: 46, y: 10, w: 574, h: 250 }, f.xRange, f.yRange, { xLabel: "x", yLabel: "y" });
+			const g = el("g", {}, svg);
+			// Interval of convergence, clipped to the plot.
+			if (Number.isFinite(R)) {
+				const lo = Math.max(f.xRange[0], a - R);
+				const hi = Math.min(f.xRange[1], a + R);
+				el("rect", { x: ax.sx(lo), y: ax.box.y, width: ax.sx(hi) - ax.sx(lo), height: ax.box.h, class: "smp-shade" }, g);
+			}
+			// Centre.
+			el("line", { x1: ax.sx(a), x2: ax.sx(a), y1: ax.box.y, y2: ax.box.y + ax.box.h, class: "smp-muted-line" }, g);
+			el("text", { x: ax.sx(a) + 4, y: ax.box.y + 12, class: "smp-note" }, g, "a");
+			el("path", { d: curve(ax, f.f, 700), class: "smp-text-line" }, g);
+			// T_n, clipped to the plot box so it leaves the frame where it shoots off.
+			const clip = el("clipPath", { id: clipId }, svg);
+			el("rect", { x: ax.box.x, y: ax.box.y, width: ax.box.w, height: ax.box.h }, clip);
+			el("path", { d: freeCurve(ax, T, 900), class: "smp-p", "clip-path": `url(#${clipId})` }, g);
+			// Probe: the gap between f(x) and T_n(x).
+			const fx = f.f(x);
+			const tx = T(x);
+			const clampY = (v: number) => Math.max(f.yRange[0], Math.min(f.yRange[1], v));
+			if (Number.isFinite(fx)) {
+				el("line", { x1: ax.sx(x), x2: ax.sx(x), y1: ax.sy(clampY(fx)), y2: ax.sy(clampY(tx)), class: "taylor-err" }, g);
+				el("circle", { cx: ax.sx(x), cy: ax.sy(clampY(fx)), r: 3.6, class: "taylor-dot-f" }, g);
+			}
+			el("circle", { cx: ax.sx(x), cy: ax.sy(clampY(tx)), r: 3.6, class: "smp-dot" }, g);
+			el("circle", { cx: ax.sx(a), cy: ax.sy(clampY(f.f(a))), r: 4.2, class: "taylor-centre" }, g);
+
+			text(".taylor-poly", `T${n === 0 ? "₀" : [...String(n)].map((d) => "₀₁₂₃₄₅₆₇₈₉"[Number(d)]).join("")}(x) = ${formatPolynomial(c, a)}`);
+			text(".v-n", String(n));
+			text(".v-a", fmt(a, 2));
+			text(".v-x", fmt(x, 2));
+			text(".m-f", Number.isFinite(fx) ? short(fx) : "undefined");
+			text(".m-t", short(tx));
+			text(".m-err", Number.isFinite(fx) ? short(fx - tx) : "—");
+			const inside = !Number.isFinite(R) || Math.abs(x - a) < R;
+			text(".m-r", Number.isFinite(R) ? `${short(R)} (x is ${inside ? "inside" : "outside"})` : "∞");
+			text(".taylor-note", f.radiusNote);
+		}
+
+		iFn.addEventListener("change", () => {
+			const f = TAYLOR_FNS[iFn.value as TaylorFnId];
+			setRanges(f.id, f.defaultA, f.defaultA + 1);
+			draw();
+		});
+		for (const i of [iN, iA, iX]) i.addEventListener("input", draw);
+		setRanges(init.fn, init.center, init.probe);
+		draw();
+	}
+	document.querySelectorAll<HTMLElement>(".taylor-fig").forEach(attach);
+</script>
+
+<style is:global>
+	.taylor-fig .taylor-err { stroke: var(--smp-q); stroke-width: 2.2; }
+	.taylor-fig .taylor-dot-f { fill: var(--text); }
+	.taylor-fig .taylor-centre { fill: var(--bg); stroke: var(--text); stroke-width: 1.5; }
+	.taylor-fig .taylor-poly {
+		margin: 0.55rem 0 0.2rem;
+		overflow-x: auto;
+		color: var(--text);
+		font: 0.82rem var(--mono);
+		white-space: nowrap;
+	}
+	.taylor-fig .taylor-note {
+		margin: 0.4rem 0 0;
+		color: var(--muted);
+		font: 0.8rem var(--sans);
+	}
+	.taylor-fig .taylor-hidden { display: none; }
+</style>
