@@ -1,0 +1,152 @@
+---
+// Step-through of PointPillars' encoder on a crop of the simulated sweep: points → pillars →
+// keep at most P points → decorate each point with offsets → linear + ReLU + max over the points →
+// scatter the vector back to its cell. Click a pillar to follow another one. The 4-channel weights
+// are fixed and hand-picked (demoWeights in driving.ts) so the numbers can be checked by hand; a
+// trained network learns 64 channels. Logic in driving.ts (pillarize, decorate, pointNet).
+// Usage in .mdx:
+//   <PillarSteps title="From points to a pseudo-image" />
+import Player from "../sampling/Player.astro";
+import "../sampling/sampling.css";
+import "./driving.css";
+
+interface Props {
+	/** Points kept per pillar. */
+	cap?: number;
+	title?: string;
+	caption?: string;
+}
+const { cap = 5, title, caption } = Astro.props;
+---
+
+<figure class="smp-fig drv drv-pillars" data-cap={cap}>
+	{title && <div class="smp-title">{title}</div>}
+	<svg class="smp-svg" viewBox="0 0 640 290" role="img" aria-label="Top view of points grouped into pillars"></svg>
+	<div class="drv-scroll"><table class="smp-table"></table></div>
+	<div class="smp-controls">
+		<Player />
+		<label class="chan" hidden>channel
+			<select class="s-ch">{[0, 1, 2, 3].map((c) => <option value={c}>{c}</option>)}</select>
+		</label>
+	</div>
+	<p class="smp-narration"></p>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style>
+	.chan[hidden] {
+		display: none;
+	}
+</style>
+
+<script>
+	import { bindPlayer, el, fmt } from "../sampling/plot";
+	import { clipped, dots, drawBox, setText, topView } from "./draw";
+	import { decorate, demoWeights, type Pillar, pillarize, pointNet, scan, spec32, street } from "./driving";
+
+	const grid = { x0: 4.8, y0: -8, nx: 16, ny: 7, size: 0.8 };
+	const HEAD = ["x", "y", "z", "i", "x − x̄", "y − ȳ", "z − z̄", "x − xₚ", "y − yₚ"];
+
+	function attach(fig: HTMLElement) {
+		const cap = Number(fig.dataset.cap);
+		const svg = fig.querySelector("svg")!;
+		const table = fig.querySelector("table")!;
+		const chan = fig.querySelector<HTMLElement>(".chan")!;
+		const sel = fig.querySelector<HTMLSelectElement>(".s-ch")!;
+		// Only what is off the ground, to keep the crop readable; the network sees ground points too.
+		const pts = scan(street, { ...spec32, azimuths: 540 })
+			.filter((p) => p.obj >= 0)
+			// Shuffled in a fixed order, as the data loader does before truncating a pillar.
+			.map((p, i) => ({ p, k: (i * 7919) % 10007 }))
+			.sort((a, b) => a.k - b.k)
+			.map((q) => q.p);
+		const inside = pts.filter(
+			(p) => p.x > grid.x0 && p.x < grid.x0 + grid.nx * grid.size && p.y > grid.y0 && p.y < grid.y0 + grid.ny * grid.size,
+		);
+		const pillars = pillarize(pts, grid, cap);
+		const vectors = pillars.map((p) => pointNet(decorate(p, grid), demoWeights).pooled);
+		// Start at the van's rear corner, where the points spread in x, y and z.
+		let cur: Pillar = pillars.find((p) => p.ix === 0 && p.iy === 6) ?? pillars[0];
+		let k = 0;
+		const v = topView(grid.x0, grid.y0, 48, 8, 278);
+
+		function draw() {
+			svg.replaceChildren();
+			const g = clipped(svg, 0, 0, 640, 290);
+			const S = grid.size * v.k;
+			chan.hidden = k !== 5;
+			const ch = Number(sel.value);
+			const maxV = Math.max(...vectors.map((q) => q[ch]), 1e-9);
+			if (k >= 1)
+				for (let iy = 0; iy < grid.ny; iy++)
+					for (let ix = 0; ix < grid.nx; ix++)
+						el("rect", { x: v.sx(grid.x0 + ix * grid.size), y: v.sy(grid.y0 + (iy + 1) * grid.size), width: S, height: S, class: "cell" }, g);
+			if (k >= 1)
+				pillars.forEach((p, i) => {
+					const o = k === 5 ? 0.06 + (0.9 * vectors[i][ch]) / maxV : 0.12 + 0.5 * Math.min(1, p.total / 20);
+					const at = { x: v.sx(grid.x0 + p.ix * grid.size), y: v.sy(grid.y0 + (p.iy + 1) * grid.size), width: S, height: S };
+					el("rect", { ...at, class: "heat", opacity: o }, g);
+					if (k === 1) el("text", { x: at.x + S - 3, y: at.y + 10, class: "drv-count", "text-anchor": "end" }, g, String(p.total));
+				});
+			if (k < 5) {
+				for (const b of street) drawBox(g, v, b, `box-${b.kind} dash`);
+				dots(g, v, inside, "pt-static", 1.7);
+			}
+			if (k >= 2 && k < 5) dots(g, v, cur.points, "pt-person", 2.6);
+			if (k >= 2) el("rect", { x: v.sx(grid.x0 + cur.ix * grid.size), y: v.sy(grid.y0 + (cur.iy + 1) * grid.size), width: S, height: S, class: "pick" }, g);
+			if (k >= 1)
+				for (const p of pillars) {
+					const r = el("rect", { x: v.sx(grid.x0 + p.ix * grid.size), y: v.sy(grid.y0 + (p.iy + 1) * grid.size), width: S, height: S, class: "hit" }, g);
+					r.addEventListener("click", () => {
+						cur = p;
+						if (k < 2) k = 2;
+						draw();
+					});
+				}
+
+			const f = decorate(cur, grid);
+			const net = pointNet(f, demoWeights);
+			const row = (cells: string[], tag = "td", cls = "") => `<tr class="${cls}">${cells.map((c) => (c.startsWith("<td") ? c : `<${tag}>${c}</${tag}>`)).join("")}</tr>`;
+			if (k === 2) table.innerHTML = row(["point", ...HEAD.slice(0, 4)], "th") + f.map((r, i) => row([String(i), ...r.slice(0, 4).map((q) => fmt(q))])).join("");
+			else if (k === 3) table.innerHTML = row(["point", ...HEAD], "th") + f.map((r, i) => row([String(i), ...r.map((q) => fmt(q))])).join("");
+			else if (k >= 4)
+				table.innerHTML =
+					row(["point", "ch 0", "ch 1", "ch 2", "ch 3"], "th") +
+					net.perPoint.map((r, i) => row([String(i), ...r.map((q, c) => `<td class="${q > 0 && q === net.pooled[c] ? "max" : ""}">${fmt(q, 3)}</td>`)])).join("") +
+					row(["max = pillar feature", ...net.pooled.map((q) => fmt(q, 3))], "td", "pooled");
+			else table.innerHTML = "";
+
+			const cx = grid.x0 + (cur.ix + 0.5) * grid.size;
+			const cy = grid.y0 + (cur.iy + 0.5) * grid.size;
+			const share = `${pillars.length} of ${grid.nx * grid.ny}`;
+			const text = [
+				`${inside.length} points in a ${fmt(grid.nx * grid.size, 1)} × ${fmt(grid.ny * grid.size, 1)} m crop beside the car, seen from above: the near side and rear of the parked van. The small dashed outline is the pedestrian, who has no points at all because the van hides them. The input is an unordered list of points, not an image. Ground points are left out here.`,
+				`Assign each point to the ${grid.size} m cell under it: ix = ⌊(x − x₀)/${grid.size}⌋, iy = ⌊(y − y₀)/${grid.size}⌋. Numbers are points per pillar; only ${share} cells are occupied. Height is ignored, so each cell is a tall pillar.`,
+				`Follow pillar (${cur.ix}, ${cur.iy}). It holds ${cur.total} point${cur.total > 1 ? "s" : ""}; at most ${cap} are kept${cur.total > cap ? `, so ${cur.total - cap} are dropped (the list was shuffled first, so the survivors are a random sample)` : ""}, giving a fixed-size tensor. Click any shaded cell to follow it instead.`,
+				`Decorate: append each point's offset from the pillar's mean point and from the pillar's centre (${fmt(cx, 1)}, ${fmt(cy, 1)}). Point 0: x − xₚ = ${fmt(f[0][0])} − ${fmt(cx, 1)} = ${fmt(f[0][7])}. The offsets describe local shape independently of where the pillar is.`,
+				`One small network is applied to every point (here 9 → 4 numbers, with fixed illustrative weights), then the maximum over the points is taken per channel. Shuffling the points cannot change a maximum, so their order does not matter. Channel 0 is simply max z = ${fmt(net.pooled[0], 2)} m: how tall the content is.`,
+				`Scatter: write each pillar's vector back to its cell and leave the rest zero. The result is an image with 4 channels (64 in the real model) that a 2D CNN can process. Shown: channel ${ch}, stronger = larger.`,
+			];
+			setText(fig, ".smp-narration", text[k]);
+		}
+
+		bindPlayer(
+			fig,
+			(dir) => {
+				const m = k + dir;
+				if (m < 0 || m > 5) return false;
+				k = m;
+				draw();
+				return k < 5;
+			},
+			() => {
+				k = 0;
+				draw();
+			},
+			2600,
+		);
+		sel.addEventListener("change", draw);
+		draw();
+	}
+	document.querySelectorAll<HTMLElement>(".drv-pillars").forEach(attach);
+</script>
