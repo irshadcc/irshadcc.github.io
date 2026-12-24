@@ -1,0 +1,631 @@
+---
+title: "Systolic Arrays: From Matrix Multiplication Down to Gates"
+description: "How a grid of small multiply-add cells multiplies matrices with almost no memory traffic, and how that grid is built in hardware: registers, the skew, the processing element in Verilog, the multiplier and its adder tree, double-buffered weights, and what synthesis to a real cell library says about area and clock speed."
+date: 2026-12-24
+tags: [Systems, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import FullAdder from "../../utils/systolic/FullAdder.astro";
+import MultiplierSteps from "../../utils/systolic/MultiplierSteps.astro";
+import PeDatapath from "../../utils/systolic/PeDatapath.astro";
+import SkewRegisters from "../../utils/systolic/SkewRegisters.astro";
+import SystolicSteps from "../../utils/systolic/SystolicSteps.astro";
+import { utilisation } from "../../utils/systolic/systolic";
+import { INPUTS, INPUTS_SQUARE, PE_INPUTS, PE_START, WEIGHTS } from "../../utils/systolic/systolicFigures";
+
+## Background
+
+A neural network spends most of its arithmetic on matrix products, and a matrix product is one
+tiny operation repeated many times: multiply two numbers and add the result to a running sum. This
+is a **multiply-accumulate**, or MAC. Putting thousands of multipliers on a chip is not the hard
+part. The hard part is feeding them. If each one had to fetch its operands from memory and write
+its sum back, the memory would need thousands of ports, and most of the energy would go into
+moving numbers instead of multiplying them.
+
+A **systolic array** avoids this by letting the multipliers feed each other. A number is read from
+memory once, enters at the edge of a grid, and is passed from neighbour to neighbour, doing useful
+work at every stop. H. T. Kung compared it to the heart: data flows from memory "in a rhythmic
+fashion, passing through many processing elements before it returns to memory, much as blood
+circulates to and from the heart".<Sidenote>H. T. Kung, "Why Systolic Architectures?", *Computer*
+15(1), 1982. I could not open the paper itself while writing this; the quotation is from its
+abstract page on Semantic Scholar.</Sidenote> The matrix units in Google's TPUs are systolic arrays.
+
+This post builds one from the top down:
+
+1. why reusing each number matters, in memory accesses and energy;
+2. how the array multiplies matrices, cycle by cycle, and why its inputs arrive skewed;
+3. the circuit: registers, the processing element, the multiplier inside it, weight loading and
+   the full grid, with Verilog you can run;
+4. what a synthesis tool makes of that Verilog: area, clock speed and where they go;
+5. what limits real arrays, and how the TPU and Gemmini are configured.
+
+You need no hardware background. For the programmer's view of a TPU's matrix unit, see [Writing
+Pallas kernels](/blog/pallas-kernels/).
+
+## Why pass data between multipliers?
+
+Take $Y = AW$, where $A$ has $T$ rows of $N$ inputs and $W$ is an $N \times N$ weight matrix. It
+needs $T N^2$ MACs. In the simplest machine every MAC makes four memory accesses: read an input,
+read a weight, read the running sum, write it back.
+
+In a systolic array of $N \times N$ cells, each cell stores one weight. Memory then sees each number
+once:
+
+$$
+\begin{aligned}
+\text{accesses} &= \underbrace{T N}_{\text{read } A} + \underbrace{N^2}_{\text{read } W} + \underbrace{T N}_{\text{write } Y}
+  && \text{each element crosses the edge once} \\
+\frac{\text{accesses}}{\text{MAC}} &= \frac{2 T N + N^2}{T N^2}
+  && \text{divide by } T N^2 \\
+&= \frac{2}{N} + \frac{1}{T}
+  && \text{split the fraction and cancel.}
+\end{aligned}
+$$
+
+For $N = 256$ and $T = 1024$ this is $0.0078 + 0.0010 = 0.0088$ accesses per MAC, about 455 times
+fewer than four. The saving grows with the array, because every number is reused by a whole row
+or column of cells.
+
+Why that matters shows in the energy of each step. These are the commonly cited figures from Mark
+Horowitz's 2014 talk, for a 45 nm process:
+
+| Operation                          | Energy (pJ) | Relative to one 8-bit MAC |
+| ---------------------------------- | ----------: | ------------------------: |
+| 8-bit add                          |        0.03 |                           |
+| 8-bit multiply                     |         0.2 |                           |
+| **8-bit MAC** (sum of the two)     |    **0.23** |                    **1×** |
+| Read 32 bits from an 8 KB SRAM     |           5 |                       22× |
+| Read 32 bits from DRAM             |         640 |                    2,783× |
+
+Even a small on-chip memory costs far more than the arithmetic.<Sidenote>M. Horowitz, "Computing's
+energy problem (and what we can do about it)", ISSCC 2014. The values here were checked against
+secondary sources that reproduce the table, not the original slides. A MAC in an array adds to a
+running sum wider than 8 bits, so 0.23 pJ is slightly low. The passing itself also costs energy, in
+registers and short wires, which the table leaves out.</Sidenote> Newer processes shrink every row,
+but the order stays the same: arithmetic is cheap and distance is expensive.
+
+## How the array multiplies
+
+### One cell, one rule
+
+Each cell is a **processing element** (PE). PE $(i, j)$ sits in row $i$, column $j$ and holds the
+weight $w_{ij}$. In every clock cycle it does the same thing:
+
+- take an input $a$ from the left and a **partial sum** $p$ from above;
+- compute $p + a \cdot w_{ij}$;
+- hand $a$ to the PE on its right and the new sum to the PE below, ready for the next cycle.
+
+Follow one column downwards. The sum starts at 0, and each row adds one product:
+
+$$
+y_{tj} = a_{t0} w_{0j} + a_{t1} w_{1j} + \dots + a_{t,N-1} w_{N-1,j} = \sum_{i=0}^{N-1} a_{ti}\, w_{ij}.
+$$
+
+That is exactly entry $(t, j)$ of $Y = AW$. So a column computes a dot product, and the columns
+side by side compute a whole row of $Y$ from the same inputs, which travel to the right. Because
+the weights stay put, this design is called **weight-stationary**.
+
+### Why the inputs are skewed
+
+The products for $y_{tj}$ are added in different rows, one cycle apart. So the inputs of one vector
+must not all enter in the same cycle. Let $\tau(t, i, j)$ be the cycle in which PE $(i, j)$ works on
+input vector $t$. The wiring fixes it:
+
+$$
+\begin{aligned}
+\tau(0, 0, 0) &= 0 && \text{start counting here} \\
+\tau(t+1, i, j) &= \tau(t, i, j) + 1 && \text{one new vector per cycle} \\
+\tau(t, i, j+1) &= \tau(t, i, j) + 1 && a \text{ takes one cycle to move right} \\
+\tau(t, i+1, j) &= \tau(t, i, j) + 1 && p \text{ takes one cycle to move down} \\
+\Rightarrow \quad \tau(t, i, j) &= t + i + j && \text{add up the steps.}
+\end{aligned}
+$$
+
+At the left edge $j = 0$, so input $a_{ti}$ must enter row $i$ in cycle $t + i$. Row 1 starts one cycle
+after row 0, row 2 two cycles after, and so on. This staircase is the **skew**. PEs with the same
+$i + j$ work on the same vector, so each vector crosses the grid as a diagonal wave.
+
+### A worked example
+
+Here is a $3 \times 3$ array multiplying
+
+$$
+A = \begin{pmatrix} 1 & 2 & 0 \\ 3 & 1 & 2 \\ 0 & 4 & 1 \\ 2 & 1 & 3 \end{pmatrix}, \qquad
+W = \begin{pmatrix} 2 & 1 & -1 \\ 1 & 3 & 0 \\ -2 & 1 & 4 \end{pmatrix}, \qquad
+AW = \begin{pmatrix} 4 & 7 & -1 \\ 3 & 8 & 5 \\ 2 & 13 & 4 \\ -1 & 8 & 10 \end{pmatrix}.
+$$
+
+Steps L0 to L2 load the weights, bottom row first.<Sidenote>The figure loads all columns in step to keep it simple. In
+the circuit below, the weights enter with the same skew as everything else.</Sidenote> Then the inputs stream in. Each colour is one
+input vector: watch it enter at the top-left corner and sweep down to the bottom right. Each box shows
+the partial sum from above, plus input times weight.
+
+<SystolicSteps flow="ws" a={INPUTS} b={WEIGHTS} step={6} title="A weight-stationary array computing Y = AW" />
+
+Check one entry: $y_{21} = 0 \cdot 1 + 4 \cdot 3 + 1 \cdot 1 = 13$. By the formula, vector 2 reaches PE
+$(0, 1)$ in cycle $2 + 0 + 1 = 3$, PE $(1, 1)$ in cycle 4 and PE $(2, 1)$ in cycle 5. The running sum in
+those boxes is 0, then 12, then 13.
+
+### The other choice: keep the outputs still
+
+The PE can hold something else. In an **output-stationary** array each PE owns one entry of $Y$ and
+adds to it in place, while *both* operands move: $A$ to the right and $B$ (the same weights as before) down. Now the colour marks
+the inner index $k$ of $y_{ij} = \sum_k a_{ik} b_{kj}$. Both edges are skewed, so that $a_{ik}$ and
+$b_{kj}$ meet in PE $(i, j)$ in cycle $k + i + j$.
+
+<SystolicSteps flow="os" a={INPUTS_SQUARE} b={WEIGHTS} step={3} title="An output-stationary array computing the first three rows" />
+
+For a general product of an $M \times K$ matrix and a $K \times N$ matrix, the two compare like this:
+
+|                        | Weight-stationary                          | Output-stationary                         |
+| ---------------------- | ------------------------------------------ | ----------------------------------------- |
+| Stays in the PE        | one weight                                 | one output's running sum                  |
+| Moves                  | inputs right, partial sums down            | inputs right, weights down                |
+| Array size fixes       | $K$ and $N$ of the weight tile             | $M$ and $N$ of the output tile            |
+| Can run any length of  | $M$ (rows of the input)                    | $K$ (the summed dimension)                |
+| Extra step             | load weights before a tile                 | shift results out after a tile            |
+
+Neither is better for everything. Weight-stationary suits one weight matrix applied to many inputs.
+Output-stationary suits a long sum with few outputs. The rest of this post builds the
+weight-stationary one.
+
+### How many cycles?
+
+The last MAC is vector $T - 1$ in PE $(N-1, N-1)$, in cycle $(T-1) + (N-1) + (N-1)$. Counting from cycle 0:
+
+$$
+\begin{aligned}
+C_\text{compute} &= (T - 1) + (N - 1) + (N - 1) + 1 = T + 2N - 2 \\
+C_\text{total} &= N + C_\text{compute} = T + 3N - 2 && N \text{ more to load } W.
+\end{aligned}
+$$
+
+The example has $T = 4$ and $N = 3$, so $4 + 9 - 2 = 11$ cycles, the number of steps in the first
+figure.<Sidenote>The simulator SCALE-Sim gives the same count. Its closed form for a
+weight-stationary array is $2R + C + M - 2$ for $R$ rows, $C$ columns and $M$ input rows
+([`bypass_compute.py`](https://github.com/scalesim-project/scale-sim-v2/blob/5d56644a6170931508621eafc68a1c8e641821b0/scalesim/latency_model/calibration/bypass_compute.py)),
+which is $3N + T - 2$ when $R = C = N$.</Sidenote>
+
+The array has $N^2$ PEs and does $T N^2$ MACs. So the **utilisation**, the share of PE-cycles that do
+useful work, is
+
+$$
+U = \frac{T N^2}{N^2 \, (T + 3N - 2)} = \frac{T}{T + 3N - 2}.
+$$
+
+<LineChart
+	x={() => Array.from({ length: 257 }, (_, i) => Math.max(1, i * 16))}
+	series={[
+		{ name: "N = 16", fn: (T) => 100 * utilisation(T, 16) },
+		{ name: "N = 128", fn: (T) => 100 * utilisation(T, 128) },
+		{ name: "N = 256", fn: (T) => 100 * utilisation(T, 256) },
+	]}
+	xLabel="input vectors per weight tile, T"
+	yLabel="utilisation (%)"
+	title="One isolated tile: long input streams hide the fill and drain time"
+/>
+
+A $256 \times 256$ array given 256 vectors is only 25% busy. With 4,096 vectors it is 84% busy. Real
+arrays do better by overlapping: the next weights load while the current ones compute, and the
+next tile's first wave follows directly behind the last wave of this one. That needs a circuit trick,
+which we get to [below](#loading-weights-without-stopping).
+
+## Building it in circuits
+
+### Two kinds of circuit
+
+A digital chip is made of two kinds of parts, and a systolic array uses both in a very regular way.
+
+- **Combinational logic** is gates (AND, OR, XOR) wired together. Its outputs follow its inputs after
+  a short delay, while the signals ripple through. It remembers nothing. Multipliers and adders are
+  combinational.
+- A **register** is a row of **flip-flops**, one per bit. A flip-flop copies its input to its output at
+  the rising edge of the **clock**, and holds that value until the next edge.
+
+Registers are what make the array move in steps. Between two edges, signals leave the registers, pass
+through logic and settle at the inputs of the next registers. At the edge, everything moves one hop at
+once. The slowest path between two registers, the **critical path**, sets the shortest clock period:
+
+$$
+t_\text{clock} \;\ge\; t_\text{register out} + t_\text{logic} + t_\text{setup},
+$$
+
+where the first and last terms are the time a flip-flop needs to drive its output and the time its input
+must be stable before the edge.
+
+This is the main electrical advantage of a systolic array. Every wire runs from one PE to the
+next, so $t_\text{logic}$ is the delay of *one PE*, however large the grid. A design that broadcasts each
+input across a whole row must drive a wire that gets longer, and more loaded, as the row grows.
+
+### The processing element
+
+Here is the PE's circuit over six cycles. Registers show the value they hold during the cycle. The
+blue wires are the ones in use. Under the circuit are the same cycles as **waveforms**, the way a
+hardware simulator shows them.
+
+<PeDatapath start={PE_START} inputs={PE_INPUTS} title="One PE, cycle by cycle" />
+
+Follow cycle 0. The input 3 meets the active weight 5, and the adder computes $10 + 3 \cdot 5 = 25$. The
+result does not leave the PE yet: `p_out` still shows its old value 0. At the clock edge it captures
+25, and the PE below sees 25 in cycle 1.
+
+There are five parts:
+
+- a multiplier and an adder, together the MAC;
+- `a_out` and `p_out`, the registers that pass the input right and the sum down;
+- `w0` and `w1`, two **weight banks**: one computes while the other loads;
+- `w_out`, which passes incoming weights to the row below;
+- a **multiplexer** (mux), which picks the bank named by the control bit `sel`.
+
+In **Verilog**, a language for describing circuits, the PE is short. A `wire` with an `=` is
+combinational logic. Everything assigned inside `always @(posedge clk)` is a register that updates at the
+clock edge.
+
+```verilog
+module pe #(parameter PW = 20) (
+  input  wire                 clk,
+  input  wire signed [7:0]    a_in,    // input, from the left
+  input  wire signed [PW-1:0] p_in,    // partial sum, from above
+  input  wire signed [7:0]    w_in,    // next weights, from above
+  input  wire                 sel_in,  // which weight bank computes
+  input  wire                 ld_in,   // load the other bank this cycle
+  output reg  signed [7:0]    a_out,
+  output reg  signed [PW-1:0] p_out,
+  output reg  signed [7:0]    w_out,
+  output reg                  sel_out, ld_out
+);
+  reg  signed [7:0]  w0, w1;                    // the two weight banks
+  wire signed [7:0]  w    = sel_in ? w1 : w0;   // mux: active weight
+  wire signed [15:0] prod = a_in * w;           // multiplier
+
+  always @(posedge clk) begin
+    a_out   <= a_in;                            // pass right
+    p_out   <= p_in + prod;                     // add, pass down
+    sel_out <= sel_in;                          // control moves down too
+    ld_out  <= ld_in;
+    w_out   <= sel_in ? w0 : w1;                // idle bank, pass down
+    if (ld_in &&  sel_in) w0 <= w_in;
+    if (ld_in && !sel_in) w1 <= w_in;
+  end
+endmodule
+```
+
+All the `<=` assignments happen together at the edge, using the values from just before it. So a PE
+hands on its *old* value while it takes in a new one, and a whole row can shift at once without
+overwriting anything.
+
+Note what is missing: no instructions, no addresses, no program counter. Two control bits travel with the
+data, and nearly all of the PE is arithmetic and registers.
+
+### How wide must the partial sum be?
+
+The multiplier's inputs are signed 8-bit numbers, from $-128$ to $127$. The sum must never overflow, so
+its width depends on how many products it collects:
+
+$$
+\begin{aligned}
+|a \cdot w| &\le 128 \cdot 128 = 2^{14} && \text{largest at } (-128)(-128) \\
+\Big|\sum_{i=1}^{N} a_i w_i\Big| &\le N \cdot 2^{14} = 2^{14 + \log_2 N} && N \text{ of them} \\
+2^{b-1} - 1 &\ge 2^{14 + \log_2 N} && \text{largest signed } b\text{-bit value must reach it} \\
+b &= 16 + \log_2 N && \text{smallest integer } b \text{, for } N \text{ a power of two.}
+\end{aligned}
+$$
+
+For $N = 16$ that is 20 bits, hence `PW = 20`. The open-source accelerator generator Gemmini
+arrives at the same setting: its default is a $16 \times 16$ array of 8-bit PEs with a 20-bit array
+output.<Sidenote>[`Configs.scala`](https://github.com/ucb-bar/gemmini/blob/27e74cd9b676e24a904fd876fd841a81a9c9f429/src/main/scala/gemmini/Configs.scala#L20-L42):
+`spatialArrayOutputType = SInt(20.W)`, `meshRows = 16`. Its accumulators below the array are 32 bits
+wide.</Sidenote>
+
+### Inside the multiplier
+
+A multiplier in binary works like long multiplication on paper. Multiplying by one bit is an AND gate, so
+$8 \times 8$ bits give 64 **partial products**, each one bit, spread over columns by their power of two.
+Then all the bits in each column must be added, with carries moving left.
+
+The building block for that is the **full adder**. It takes three bits of the same weight and
+returns their count in binary: a `sum` bit of the same weight and a `carry` bit worth twice as much. Toggle
+the inputs. A lit wire carries a 1.
+
+<FullAdder bits={[1, 0, 1]} title="A full adder: a + b + c = 2·carry + sum" />
+
+A full adder turns three bits into two without waiting for any other column. That is why it is also
+called a **3:2 compressor**. Adding ten numbers one after another would wait for nine long carry
+chains. A **compressor tree** squeezes all columns at once instead, layer by layer, until only two rows
+remain. Only then does one ordinary adder, whose carries travel along the whole width, produce the result.
+
+The figure does this for the PE's full operation $p + a \cdot w$. The partial sum $p$ is simply one more
+row of bits in the tree, so the multiply and the add share a single final adder. Solid groups are full
+adders, dashed ones are half adders (two bits in, two out). Type other values, or hover a bit to see where it
+came from.
+
+<MultiplierSteps a={-3} w={5} p={100} title="p + a·w as a sum of bits" />
+
+The columns start 9 bits tall. Four layers take them to 6, 4, 3 and 2.<Sidenote>These heights follow Dadda's
+scheme: each layer aims for the largest number in the sequence 2, 3, 4, 6, 9, 13, ... below the current
+height. Each term is 1.5 times the one before, rounded down, because three bits become two. I checked
+the starting bits for all 65,536 pairs of $a$ and $w$, and every layer of the reduction for a sixteenth of
+them.</Sidenote> The depth of a tree grows only with the logarithm of the number of rows, so a 16-bit
+multiplier needs few extra layers. Its area is another matter: it has four times as many partial products.
+
+The red bits are inverted ANDs, and six constant ones appear in the tree. They handle negative numbers.
+
+<details>
+<summary>Why inverting some bits handles the sign (Baugh–Wooley)</summary>
+
+In two's complement the top bit counts negatively. Write $a = -2^7 a_7 + A$ and $w = -2^7 w_7 + W$, where $A =
+\sum_{i<7} 2^i a_i$ and $W = \sum_{j<7} 2^j w_j$ are the lower seven bits. Multiply out:
+
+$$
+a w = 2^{14} a_7 w_7 + A W - 2^7 a_7 W - 2^7 w_7 A.
+$$
+
+The first two terms are ordinary partial products. The last two are subtracted, which a tree of adders cannot do. But for
+a single bit $b$, $-b = (1 - b) - 1 = \bar b - 1$, where $\bar b$ is the inverted bit. So
+
+$$
+\begin{aligned}
+-2^7 a_7 W &= 2^7 \sum_{j=0}^{6} 2^j \, (-a_7 w_j) && \text{definition of } W \\
+&= 2^7 \sum_{j=0}^{6} 2^j \, \overline{a_7 w_j} - 2^7 \sum_{j=0}^{6} 2^j && \text{use } -b = \bar b - 1 \\
+&= 2^7 \sum_{j=0}^{6} 2^j \, \overline{a_7 w_j} - 2^7 (2^7 - 1) && \text{geometric sum} \\
+&= 2^7 \sum_{j=0}^{6} 2^j \, \overline{a_7 w_j} - 2^{14} + 2^7 && \text{multiply out.}
+\end{aligned}
+$$
+
+The term $-2^7 w_7 A$ gives the same constant by symmetry. Together the constants are $2(-2^{14} + 2^7) = -2^{15} + 2^8$.
+The sum is kept in 20 bits, so numbers that differ by $2^{20}$ are equal, and
+
+$$
+-2^{15} \equiv 2^{20} - 2^{15} = 2^{15} + 2^{16} + 2^{17} + 2^{18} + 2^{19} \pmod{2^{20}}.
+$$
+
+So the correction is a 1 in column 8 and in columns 15 to 19: the six grey bits in the figure.
+
+</details>
+
+### Loading weights without stopping
+
+The PE has two weight banks so that loading can hide behind computing. In each cycle `sel` picks
+the bank that multiplies. The other bank acts as one stage of a shift chain running down the
+column. After $N$ cycles with `ld = 1`, a full tile of weights has shifted into the idle banks. Then `sel` flips, and
+the banks swap roles.
+
+The flip must not reach every PE in the same cycle. PE $(i, j)$ starts on vector $t$ in cycle $t + i + j$, so
+while the first PE already works on the new tile, the last one still has $2N - 2$ cycles of the old
+tile to go. The answer is to make the control bits systolic too: `sel` and `ld` enter with the same skew and
+pass from PE to PE. Each PE then swaps exactly when the new tile's first wave arrives. You can see one swap in cycle 3 of
+the PE figure.
+
+If every tile has at least $N$ vectors, the next weights are always ready in time and the array never
+pauses between tiles.
+$R$ tiles then take $N + RT + 2N - 2$ cycles, and the fixed cost of $3N - 2$ is paid once instead of $R$
+times.
+
+Real designs do the same. Gemmini's PE has registers `c1` and `c2` and a `propagate` bit that says which one
+shifts and which one computes.<Sidenote>[`PE.scala`, lines 166–184](https://github.com/ucb-bar/gemmini/blob/27e74cd9b676e24a904fd876fd841a81a9c9f429/src/main/scala/gemmini/PE.scala#L166-L184).
+In its output-stationary mode the same two registers hold running sums: one accumulates while the other shifts finished
+results out.</Sidenote> The first TPU also stores two weights per multiplier, one in use and one being loaded.
+
+### The grid and its skew registers
+
+The grid is $N^2$ copies of the PE wired to their neighbours. What remains is the staircase. Memory
+delivers a whole input vector in one cycle, but row $i$ needs its element $i$ cycles later. The circuit for
+"later" is a chain of $i$ registers. The same goes for the weights and control bits entering column $j$,
+which wait $j$ cycles. At the bottom, column 0 finishes first and has to wait for the others, so the
+output triangle is the other way round. The number in each PE is its delay $i + j$.
+
+<SkewRegisters n={4} title="A 4 × 4 array with its delay triangles" />
+
+In Verilog, two nested `generate` loops stamp out the grid:
+
+```verilog
+for (i = 0; i < N; i = i + 1) begin : row
+  for (j = 0; j < N; j = j + 1) begin : col
+    pe #(PW) u (.clk(clk),
+      .a_in(ah[i][j]),   .a_out(ah[i][j+1]),      // right
+      .p_in(pv[i][j]),   .p_out(pv[i+1][j]),      // down
+      .w_in(wv[i][j]),   .w_out(wv[i+1][j]),
+      .sel_in(sv[i][j]), .sel_out(sv[i+1][j]),
+      .ld_in(lv[i][j]),  .ld_out(lv[i+1][j]));
+  end
+end
+```
+
+<details>
+<summary>The rest of the module: ports, delay triangles and a delay line</summary>
+
+```verilog
+module mesh #(parameter N = 4, PW = 16 + $clog2(N)) (
+  input  wire            clk,
+  input  wire [8*N-1:0]  a,          // one input vector per cycle
+  input  wire [8*N-1:0]  w,          // one row of weights, bottom row first
+  input  wire            sel, ld, valid,
+  output wire [PW*N-1:0] y,          // one output vector per cycle
+  output wire            y_valid
+);
+  wire signed [7:0]    ah [0:N-1][0:N];
+  wire signed [PW-1:0] pv [0:N][0:N-1];
+  wire signed [7:0]    wv [0:N][0:N-1];
+  wire                 sv [0:N][0:N-1];
+  wire                 lv [0:N][0:N-1];
+
+  genvar i, j;
+  generate
+    for (i = 0; i < N; i = i + 1) begin : edges
+      delay #(8, i)      da (clk, a[8*i +: 8], ah[i][0]);
+      delay #(8, i)      dw (clk, w[8*i +: 8], wv[0][i]);
+      delay #(2, i)      dc (clk, {sel, ld}, {sv[0][i], lv[0][i]});
+      delay #(PW, N-1-i) dy (clk, pv[N][i], y[PW*i +: PW]);
+      assign pv[0][i] = 0;           // partial sums start at zero
+    end
+    // ... the row / col loops shown above ...
+  endgenerate
+  delay #(1, 2*N-1) dv (clk, valid, y_valid);
+endmodule
+
+// D registers in a row: out is in, D cycles later.
+module delay #(parameter W = 8, D = 1) (
+  input wire clk, input wire [W-1:0] in, output wire [W-1:0] out);
+  generate if (D == 0) assign out = in;
+  else begin
+    reg [W*D-1:0] r;
+    always @(posedge clk) r <= {r, in};   // the oldest value drops off
+    assign out = r[W*D-1 -: W];
+  end endgenerate
+endmodule
+```
+
+</details>
+
+From outside, the skew is invisible: a vector goes in each cycle, and its result comes out whole,
+$2N - 1$ cycles later.
+
+I ran this design in the simulator Icarus Verilog with 20 tiles back to back, for $N$ = 3, 4, 8 and 16. The first tile used
+$-128$ everywhere (the worst case for overflow) and the others random values. Every output matched a direct matrix product,
+including with $T = N$, where the weights for the next tile arrive with no cycle to spare.<Sidenote>The numbers in the
+first figure and in the PE figure come from a TypeScript model. I compared it with the Verilog for every active PE in every cycle.
+The output-stationary array was checked the same way, on its final sums.</Sidenote>
+
+## From Verilog to silicon
+
+**Synthesis** turns Verilog into a list of standard cells: gates and flip-flops with known area and
+delay. I ran the PE through the open-source tool Yosys, using the open Nangate 45 nm library. Treat the results as
+relative. They leave out the wires between cells, the flip-flops' own delay and all physical layout, and 45 nm is
+an old process.<Sidenote>Yosys 0.72 with ABC for mapping, tuned for speed, typical corner at 1.1 V. The delay is the longest path through
+logic only.</Sidenote>
+
+### Where the area and time go
+
+| Circuit                                       | Area (µm²) | Logic delay (ps) |
+| --------------------------------------------- | ---------: | ---------------: |
+| 8 × 8 multiplier alone                        |        650 |              526 |
+| 20-bit adder alone                            |        167 |              455 |
+| Multiply and add, merged                      |        853 |              752 |
+| **Whole PE**                                  |  **1,212** |          **789** |
+| Whole PE, register between multiply and add   |      1,066 |              613 |
+
+- **Merging pays.** A multiplier followed by a separate adder would take $526 + 455 = 981$ ps. Given
+  `p + a * w`, Yosys merged the two into one compressor tree, as in the figure above, and needs 752 ps.
+- **The registers are not free.** The PE has $8 + 20 + 8 + 16 + 2 = 54$ flip-flops (`a_out`, `p_out`, `w_out`, the two banks,
+  control). They take 244 µm², 20% of its area. That is the price of passing data from cell to cell.
+- **The skew triangles add more.** Each has $N(N-1)/2$ positions. For $N = 16$ that is 120 positions of
+  $8 + 8 + 2 + 20 = 38$ bits, or 4,560 flip-flops, against 13,824 inside the PEs. The triangles and the PEs both grow with
+  $N^2$, so this ratio of about one third barely changes with size.
+
+### Why 8 bits?
+
+The multiplier dominates the PE, and its size depends strongly on the width of its inputs:
+
+| Multiplier | Area (µm²) | Relative area | Logic delay (ps) |
+| ---------- | ---------: | ------------: | ---------------: |
+| 4 × 4      |        143 |          0.22 |              265 |
+| 8 × 8      |        650 |          1.00 |              526 |
+| 12 × 12    |      1,241 |          1.91 |              843 |
+| 16 × 16    |      2,162 |          3.32 |            1,065 |
+
+Doubling the width gives four times the partial products, and here 3.3 to 4.5 times the area. This is a large part of why
+accelerators favour low precision. It also helps explain bfloat16: its significand has 8 bits including the hidden one, so the core of a bfloat16 PE is again an $8 \times 8$ multiplier. The exponent
+logic and the floating-point adder come on top. [Floating point and quantization](/blog/floating-point-and-quantization/)
+covers what those formats give up.
+
+### How many registers?
+
+The PE has a register after every MAC. Is that the right number? We can go in either direction.
+
+**Fewer registers.** Let the partial sum pass through $k$ PEs in one cycle before it reaches a register. That
+saves registers and cycles of latency, but the critical path grows:
+
+| MACs between registers | Logic delay (ps) | Upper limit on clock (GHz) |
+| ---------------------: | ---------------: | -------------------------: |
+|                      1 |              751 |                       1.33 |
+|                      2 |              873 |                       1.15 |
+|                      4 |            1,045 |                       0.96 |
+|                      8 |            1,166 |                       0.86 |
+
+The delay grows slowly because Yosys merges the whole chain into one deeper compressor tree with one final adder. Real wires
+would make the longer chains worse than this. Gemmini exposes the choice directly: it groups PEs into **tiles** that are purely
+combinational inside, with registers only between tiles. Its default tile is a single PE.<Sidenote>[`Tile.scala`](https://github.com/ucb-bar/gemmini/blob/27e74cd9b676e24a904fd876fd841a81a9c9f429/src/main/scala/gemmini/Tile.scala#L9-L16)
+and [`Mesh.scala`](https://github.com/ucb-bar/gemmini/blob/27e74cd9b676e24a904fd876fd841a81a9c9f429/src/main/scala/gemmini/Mesh.scala#L9-L16).</Sidenote>
+
+**More registers.** Put one *inside* the PE, between multiplier and adder:
+
+```verilog
+prod  <= a_in * w;        // cycle 1
+p_out <= p_in + prod;     // cycle 2
+```
+
+The delay drops from 789 to 613 ps, so the clock could run up to 29% faster. The area falls too, despite 16 more
+flip-flops, because the tool no longer needs large, fast gates to meet the timing goal. The surprise is the
+skew: it does not change. Every PE now adds one cycle later than before, but the PE above it does too, so each partial sum still
+arrives just in time. The whole array finishes one cycle later, not one cycle per row.<Sidenote>This is an example
+of **retiming**: adding one register to every path that crosses a cut through the circuit changes its latency but not its results. I
+simulated the changed design for $N = 4$ and $16$, with only the `y_valid` delay raised from $2N - 1$ to $2N$, and all outputs
+matched.</Sidenote>
+
+## Arrays in practice
+
+### Matrices larger than the array
+
+A weight matrix larger than $N \times N$ is cut into tiles. Tiles side by side produce different output columns. Tiles stacked
+vertically contribute to the *same* outputs, because the sum over $K$ is split between them. So the results
+leaving the bottom of the array go into **accumulators**: a memory with adders that keeps the running
+totals of a batch of output vectors until the last tile is done. The first TPU has 4 MiB of them under its array.
+
+A matrix *smaller* than the array has the opposite problem: it is padded, and the PEs holding padding do nothing useful. The JAX scaling book advises padding weight
+matrices to multiples of 256 on recent TPUs (128 before v6e) for this reason.
+
+### Keeping it fed
+
+Reusing each number lowers the bandwidth the array needs, but does not remove it. A $256 \times 256$ array of
+8-bit PEs at 0.7 GHz takes $256$ B $\times\ 0.7 \times 10^9 = 179$ GB/s of inputs, sends out as many
+results, each several bytes wide, and needs new weights for every tile. That is why these arrays sit next to large on-chip
+memories.
+
+If data comes late, every PE has to wait. The rigid schedule that removes the control logic also removes any
+way to work around a delay. For the same reason the array gains nothing from zeros in the data: a PE whose input is 0 still
+spends its cycle.
+
+### Some real configurations
+
+| Design              | Array                          | PE inputs     | Notes                                                                                 |
+| ------------------- | ------------------------------ | ------------- | ------------------------------------------------------------------------------------- |
+| TPU v1              | one 256 × 256                  | 8-bit integer | 92 TOPS peak, 4 MiB of accumulators                                                    |
+| TPU v4              | 128 × 128, four per TensorCore | bfloat16      | 32-bit float results                                                                  |
+| TPU7x               | 256 × 256, two per TensorCore  | bfloat16      | two input vectors per cycle at 2.2 GHz                                                |
+| Gemmini (default)   | one 16 × 16                    | 8-bit integer | weight- or output-stationary, chosen at run time                                      |
+
+Two checks tie these to what we built.<Sidenote>I could not open the TPU v1 paper while writing. Its array size and peak rate are from the abstract; the accumulator size and the two
+weights per multiplier are from search summaries of the paper and its slides.</Sidenote> The first TPU has $256^2 = 65{,}536$ PEs, each doing one multiply and one add
+per cycle, so 92 TOPS implies a clock of $92 \times 10^{12} / (2 \cdot 65{,}536) = 702$ MHz. For TPU7x, the scaling book says
+the array multiplies 8 vectors by a $256 \times 256$ matrix every 4 cycles. That is $2 \cdot 65{,}536$ MACs per
+cycle, and $2 \cdot 65{,}536 \cdot 2 \cdot 2.2 \times 10^9 = 5.8 \times 10^{14}$ operations per second, the figure the book gives.
+
+Why several arrays of moderate size, not one giant one? The number of PEs grows with $N^2$, but so does the
+work lost to padding small matrices, and the fill and drain time of $3N - 2$ cycles grows with $N$. Larger arrays reuse each number more, and smaller ones stay
+busier.
+
+## Summary
+
+- **A systolic array saves memory traffic, not arithmetic.** Each number is read once and passed between neighbours,
+  which cuts accesses per MAC from 4 to $2/N + 1/T$.
+- **The schedule is $\tau = t + i + j$.** Each hop takes one cycle, so inputs enter as a staircase and
+  every vector crosses the grid as a diagonal wave. A single tile takes $T + 3N - 2$ cycles, so long input streams keep the array busy.
+- **The PE is a MAC between registers.** The multiplier is a tree of full adders, the partial sum joins that tree as one more
+  row, and $16 + \log_2 N$ bits hold it without overflow.
+- **Everything moves with the data.** Triangles of registers create the skew, and control bits travel with the wave, so two weight
+  banks can swap without stopping the array.
+- **The clock depends on one PE, not on the grid.** Wires only reach the next neighbour, and an extra register inside the PE
+  buys speed for a single cycle of latency.
+
+## References
+
+- H. T. Kung. [Why Systolic Architectures?](https://doi.org/10.1109/MC.1982.1653825) *Computer* 15(1), 1982.
+- N. Jouppi et al. [In-Datacenter Performance Analysis of a Tensor Processing Unit](https://arxiv.org/abs/1704.04760). ISCA 2017.
+- J. Austin et al. [How to Scale Your Model: How to Think About TPUs](https://github.com/jax-ml/scaling-book/blob/d2226ce30967ea8374661c899b552fd8832bf459/tpus.md), including an appendix on systolic arrays.
+- Google Cloud. [TPU v4](https://docs.cloud.google.com/tpu/docs/v4) documentation.
+- M. Horowitz. [Computing's Energy Problem (and What We Can Do About It)](https://doi.org/10.1109/ISSCC.2014.6757323). ISSCC 2014.
+- UC Berkeley. [Gemmini @ 27e74cd](https://github.com/ucb-bar/gemmini/tree/27e74cd9b676e24a904fd876fd841a81a9c9f429), an open-source systolic array generator.
+- [SCALE-Sim v2 @ 5d56644](https://github.com/scalesim-project/scale-sim-v2/tree/5d56644a6170931508621eafc68a1c8e641821b0), a cycle-accurate systolic array simulator.
+- [Yosys](https://github.com/YosysHQ/yosys), [Icarus Verilog](https://github.com/steveicarus/iverilog) and the Nangate 45 nm library from [OpenROAD-flow-scripts](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts/tree/6db8d4d4e61e09480e439870b1e083476d0304ad/flow/platforms/nangate45).
