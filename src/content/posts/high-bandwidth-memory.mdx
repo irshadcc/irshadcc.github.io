@@ -1,0 +1,664 @@
+---
+title: "High Bandwidth Memory: From One Capacitor to HBM4E"
+description: "How HBM works, built up from a single DRAM cell: the circuit that stores and senses a bit, how reads and writes run through a bank, why commands have the timings they do, how dies are stacked and wired to a GPU, and what changed from HBM1 to the HBM4 and HBM4E parts of 2026. With a simulated cell, a command scheduler and worked numbers."
+date: 2026-12-24
+tags: [Systems, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BandwidthBars from "../../utils/hbm/BandwidthBars.astro";
+import BankTimeline from "../../utils/hbm/BankTimeline.astro";
+import CellSteps from "../../utils/hbm/CellSteps.astro";
+import StackSteps from "../../utils/hbm/StackSteps.astro";
+import { READ_ROUTE } from "../../utils/hbm/hbmFigures";
+import { rowUtilisation } from "../../utils/hbm/pseudoChannel";
+
+## Background
+
+A large language model produces one token by reading nearly all of its weights. If the weights
+take 70 GB and the memory delivers 8 TB/s, one sequence cannot run faster than
+$8000 / 70 \approx 114$ tokens per second, however many multipliers the GPU
+has.<Sidenote>An upper bound for a dense model with one sequence and no speculative decoding. Batching
+helps because many sequences share one pass over the weights; their
+[KV caches](/blog/kv-cache-and-paged-attention/) do not share, and they are read from the same memory.</Sidenote>
+The part that sets this limit is the memory beside the GPU, and in nearly every AI accelerator that
+memory is **High Bandwidth Memory** (HBM): stacks of DRAM dies placed a few millimetres from the
+processor.
+
+HBM can look like a different kind of memory, but it isn't. Each bit still sits on a tiny leaking capacitor,
+is still destroyed by reading it, and still takes tens of nanoseconds to reach. What HBM changes is
+how many of those bits can move at once. To see why its bandwidth is high, why its latency
+is not low, and why random access wastes most of it, you have to start at the capacitor.
+
+The post goes in that order:
+
+1. **Memory basics**: what a memory has to do, and the two circuits that do it.
+2. **The DRAM cell**: the circuit, how it is read and how it is written, step by step.
+3. **From cell to bank**: rows, columns, commands and their timings.
+4. **From bank to bandwidth**: channels, bank groups and what an access pattern costs.
+5. **HBM**: stacking, through-silicon vias, the interposer, and a read followed end to end.
+6. **The generations**, from HBM1 to the HBM4 and HBM4E of 2026, and what may come next.
+
+## Memory basics
+
+### Latency, bandwidth, capacity
+
+A memory stores bits at **addresses** and supports two operations: read the bits at an address, and write
+new bits there. Three numbers describe how well it does so:
+
+- **Capacity**: how many bytes it holds.
+- **Latency**: the time from asking for an address to receiving the data, in nanoseconds.
+- **Bandwidth**: how many bytes arrive per second once data is flowing.
+
+Latency and bandwidth are separate. A pipeline can be long and wide at once: the first drop takes a while, but
+then a great deal arrives. HBM is exactly that.
+
+For a device with $W$ data pins, each carrying $r$ bits per second, bandwidth in bytes is
+
+$$
+B = \frac{W \cdot r}{8}
+$$
+
+So there are two ways to get more: make each pin faster, or use more pins. Graphics memory (GDDR) took
+the first way. HBM took the second. The bars below compare one device of each kind. Move the sliders to
+build your own; note that 1,024 slow pins at 1 Gb/s match 32 fast pins at 32 Gb/s.
+
+<BandwidthBars title="Bandwidth of one device: pins × rate ÷ 8" />
+
+### Two ways to store a bit
+
+**SRAM** (static random-access memory) stores a bit in a loop of two inverters, each holding the other in
+place. With two more transistors for access, that makes six per bit. The loop drives its output
+actively, so it is fast and holds its value as long as power is on. It is also large, which is why it is used for registers and
+[caches](/blog/cpu-microarchitecture/), in megabytes.
+
+**DRAM** (dynamic random-access memory) stores a bit as charge on a capacitor, with one transistor
+as a switch. One transistor and one capacitor per bit is close to the least you can build,
+so DRAM gives gigabytes per die. It pays for this in three ways, and they explain almost everything
+that follows:
+
+| | SRAM | DRAM | Consequence for DRAM |
+| --- | --- | --- | --- |
+| Parts per bit | 6 transistors | 1 transistor, 1 capacitor | dense and cheap |
+| Signal when read | driven by the cell | a small disturbance | needs a **sense amplifier** |
+| After a read | bit still there | bit gone | must be **restored** |
+| Over time | holds | leaks | must be **refreshed** |
+
+HBM is DRAM, so let's look at the cell.
+
+## The DRAM cell
+
+### The circuit
+
+Five parts are involved in moving one bit. Find each one in the figure below:
+
+- The **cell**: a **storage capacitor**, charged to the supply voltage $V_{DD}$ for a 1 or
+  empty for a 0,<Sidenote>Which level means 1 is a convention, and real chips store some rows inverted.
+  In this post a full capacitor is a 1.</Sidenote> and an **access transistor** that connects it to the bitline.
+- The **wordline**: the control wire of the access transistor. One wordline runs across thousands
+  of cells, so raising it opens a whole row at once.
+- The **bitline**: a long vertical wire shared by a column of cells, here 512. Only one of them may be
+  connected at a time. A second, identical **reference bitline** (/BL) comes from a neighbouring array
+  whose wordlines stay low.
+- The **equaliser**: a switch that shorts the two bitlines together and holds them at $V_{DD}/2$ between
+  accesses.
+- The **sense amplifier**: two inverters in a loop, the same trick as an SRAM cell, connected between
+  the two bitlines. It turns a small voltage difference into a full 0 or 1, and holds it.
+
+A **column switch** at the bottom connects the bitline pair to the chip's I/O lines when this column
+is wanted.
+
+### Reading a bit
+
+Step through a read. The wire colours show voltage (blue is 0 V, grey is $V_{DD}/2$, orange is
+$V_{DD}$) and the plot below shows the same voltages over time. Watch the green dashed line, the
+cell itself: reading ruins it, and the sense amplifier repairs it.<Sidenote>A small simulation, not a transistor-level one. Charge sharing between cell and bitline
+conserves charge exactly. The time constants of the amplifier, equaliser and transistor are
+illustrative, chosen so that each phase finishes within the command timings used later.</Sidenote>
+
+<CellSteps modes={["read1", "read0"]} title="Reading a cell: circuit and waveforms" />
+
+Three facts from this figure matter for the rest of the post.
+
+**The signal is small.** We can compute how small. Let the cell have capacitance $C_S$ and voltage
+$V_{cell}$, and the bitline capacitance $C_B$ and voltage $V_{DD}/2$. When the transistor turns on,
+charge moves until both have the same voltage $V$. A capacitor holds $Q = CV$ and no charge is
+lost, so
+
+$$
+\begin{aligned}
+C_S V_{cell} + C_B \tfrac{V_{DD}}{2} &= (C_S + C_B)\, V
+  && \text{charge is conserved} \\
+V &= \frac{C_S V_{cell} + C_B \tfrac{V_{DD}}{2}}{C_S + C_B}
+  && \text{divide by } C_S + C_B \\
+\Delta V = V - \tfrac{V_{DD}}{2} &= \frac{C_S V_{cell} + C_B \tfrac{V_{DD}}{2} - (C_S + C_B)\tfrac{V_{DD}}{2}}{C_S + C_B}
+  && \text{common denominator} \\
+&= \frac{C_S}{C_S + C_B}\left(V_{cell} - \tfrac{V_{DD}}{2}\right)
+  && \text{the } C_B \text{ terms cancel}
+\end{aligned}
+$$
+
+A stored 1 has $V_{cell} = V_{DD}$, so the bracket is $+V_{DD}/2$. A stored 0 has
+$V_{cell} = 0$, which gives $-V_{DD}/2$. The bitline moves up or down by the same amount. With
+$C_S = 24$ fF, $C_B = 144$ fF and $V_{DD} = 1.2$ V,<Sidenote>The values assumed for a 512-cell bitline in Lee et
+al., [Design-Induced Latency Variation in Modern DRAM Chips](https://arxiv.org/abs/1610.09604). Newer cells
+are smaller; the structure of the argument doesn't change.</Sidenote>
+
+$$
+|\Delta V| = \frac{24}{24 + 144} \times 600\ \text{mV} = \frac{600}{7}\ \text{mV} \approx 86\ \text{mV}
+$$
+
+A full cell holds $Q = 24\ \text{fF} \times 1.2\ \text{V} = 28.8$ fC, about 180,000 electrons. That charge has to be seen
+on a wire six times bigger than the capacitor it came from.
+
+**Reading destroys the bit.** After charge sharing the cell sits at the shared voltage too:
+$600 + 86 = 686$ mV for a 1 and $600 - 86 = 514$ mV for a 0. Neither is a usable stored
+level. The row must stay open until the sense amplifier has driven the bitline to a full level and the
+cell has followed it. This is why closing a row early would lose data.
+
+**Sensing takes time, and longer for a smaller signal.** In the sense amplifier each inverter pulls
+its output down in proportion to its input. Write $v_1, v_2$ for the two bitlines' deviations from the
+balance point, and $g$ for the strength (transconductance) of an inverter. The current into each bitline changes its voltage as
+$C_B\,dv/dt = I$:
+
+$$
+\begin{aligned}
+C_B \frac{dv_1}{dt} &= -g\,v_2, \qquad C_B \frac{dv_2}{dt} = -g\,v_1
+  && \text{each inverter drives the other side} \\
+C_B \frac{d(v_1 - v_2)}{dt} &= -g\,v_2 + g\,v_1 = g\,(v_1 - v_2)
+  && \text{subtract the two equations} \\
+v_1 - v_2 &= \Delta V\, e^{t/\tau}, \qquad \tau = C_B / g
+  && \text{solution of } dx/dt = x/\tau,\ x(0) = \Delta V \\
+t &= \tau \ln \frac{V_{target}}{\Delta V}
+  && \text{set } v_1 - v_2 = V_{target} \text{ and solve for } t
+\end{aligned}
+$$
+
+The difference grows exponentially from whatever charge sharing left. Reaching a 600 mV
+difference from 86 mV takes $\ln 7 \approx 1.95$ time constants. The linear model holds while the difference is
+small; near the supply rails the transistors saturate and the curve flattens, as in the plot.
+
+Bitline length is therefore a trade-off. Bitline capacitance grows roughly with the number of
+cells attached, so a shorter bitline gives a bigger signal and faster sensing, but needs more sense amplifiers for the same capacity, and those take area.
+
+| Cells per bitline | $C_B$ | Signal $\lvert\Delta V\rvert$ | Sense amplifiers per bit stored |
+| ---: | ---: | ---: | ---: |
+| 128 | 36 fF | 240 mV | 4× |
+| 256 | 72 fF | 150 mV | 2× |
+| **512** | **144 fF** | **86 mV** | **1×** |
+| 1024 | 288 fF | 46 mV | ½× |
+
+DRAM is built for cost per bit, so it uses long bitlines and accepts being slow. HBM uses the same
+kind of array, so it inherits this latency.
+
+### Writing a bit
+
+A write starts like a read. The row has to be opened and sensed first, for a reason that's easy to
+miss: the wordline opens *every* cell in the row, and the ones not being written must be
+restored. Only then does a strong **write driver** push new values through the column switches of the
+chosen columns.
+
+<CellSteps modes={["write0", "write1"]} step={3} title="Writing a cell: the driver overpowers the sense amplifier" />
+
+At the "Write driver" step the bitlines have already swapped, but the cell is only partly there. It
+charges or drains through its access transistor, which is small. So the controller must wait for a
+**write recovery** time after the last data arrives. If it closed the row
+at the write step of the figure, the cell would be left at about 0.7 V, which is close to neither level.
+
+### Leakage and refresh
+
+The access transistor is never perfectly off, so a cell loses its charge over milliseconds. Before
+a 1 has sagged too far to be sensed, someone must read and restore it. The memory
+does this itself when the controller sends a **refresh** command (REF), which opens and closes a few rows
+internally.
+
+The usual scheme needs 8,192 refresh commands per pass over the array. In the HBM3 timing set used below, one is
+due every $t_{REFI} = 3.9\ \mu\text{s}$, so all rows are refreshed every
+$8192 \times 3.9\ \mu\text{s} \approx 32$ ms. If the refresh blocks all banks for $t_{RFC} = 350$ ns, it costs
+
+$$
+\frac{t_{RFC}}{t_{REFI}} = \frac{350}{3900} \approx 9.0\%
+$$
+
+of the time. That's why HBM also offers **per-bank refresh**, which refreshes one bank while the others keep
+working.
+
+A related problem is **read disturbance**, best known as **RowHammer**: opening a row again
+and again leaks charge from its physical neighbours until bits flip. Experiments on real HBM2 chips found
+[every tested chip vulnerable](https://arxiv.org/abs/2310.14665). The defence is to refresh the
+neighbours of heavily used rows, and we'll see it in the HBM4 standard.
+
+## From cell to bank
+
+### Rows, columns and the row buffer
+
+Cells are arranged in a grid called a **bank**. A wordline selects a **row** and the bitlines are the
+columns. All the sense amplifiers of a bank together form the **row buffer**, since they hold a copy
+of the open row. In HBM a row (also called a **page**) is 1 KiB, or 8,192 bitline pairs.
+
+A read delivers only a small piece of it. In HBM3 and HBM4 the smallest transfer is 32 bytes, so an open
+row holds $1024 / 32 = 32$ such pieces, and each can be read without touching the cells again. This gives three
+cases, and they are the most important thing to know about DRAM performance:
+
+- **Row hit**: the row is already open. Read the column.
+- **Row closed**: open the row, then read.
+- **Row conflict**: a different row is open. Close it, open the right one, then read.
+
+### The commands
+
+The controller works with a handful of commands. Each one matches steps you've seen in the cell:
+
+| Command | What happens in the cell |
+| --- | --- |
+| **ACT** (activate) | equaliser off, wordline up, charge sharing, sensing |
+| **RD** (read) | column switches close; the held bits go to the I/O |
+| **WR** (write) | column switches close; the write drivers overpower the sense amplifiers |
+| **PRE** (precharge) | wordline down, amplifier off, equaliser on |
+| **REF** (refresh) | an internal ACT and PRE on a few rows |
+
+The DRAM sends nothing back to say "ready". It simply specifies how long each phase takes, and the controller must count.
+These are the **timing parameters**. The values below are the ones the gem5 simulator uses for a 6.4 Gb/s
+HBM3 part.<Sidenote>From gem5's
+[`HBM_6400_8H_1x64`](https://github.com/gem5/gem5/blob/stable/src/python/gem5/components/memory/dram_interfaces/hbm.py).
+Its comments cite the HBM3 standard (JESD238B.01) and say that row timings come from public vendor parts, since the
+standard leaves them to datasheets. Real parts vary by vendor and speed.</Sidenote>
+
+| Parameter | Value | Minimum time between | Physical reason |
+| --- | ---: | --- | --- |
+| $t_{RCD}$ | 14 ns | ACT and RD | charge sharing and sensing |
+| $t_{RCDWR}$ | 8 ns | ACT and WR | data arrives later, so WR may be sent sooner |
+| $t_{CL}$ | 18 ns | RD and first data | travel out of the array, serialising |
+| $t_{CWL}$ | 8 ns | WR and first data | gives the chip time to prepare |
+| $t_{RAS}$ | 29 ns | ACT and PRE | the cell must be restored |
+| $t_{WR}$ | 14 ns | last write data and PRE | the cell must take the new value |
+| $t_{RTP}$ | 7.5 ns | RD and PRE | the column read must finish |
+| $t_{RP}$ | 14 ns | PRE and ACT | equalising the bitlines |
+
+### Read latency, worked through
+
+HBM3 moves 32 bytes over 32 pins, so each pin carries $256 / 32 = 8$ bits. This is the **burst length** (BL8). At 6.4 Gb/s per pin a burst takes
+$t_{burst} = 8 / 6.4 = 1.25$ ns. The three cases then cost:
+
+$$
+\begin{aligned}
+\text{row hit} &= t_{CL} + t_{burst} = 18 + 1.25 = 19.25\ \text{ns} \\
+\text{row closed} &= t_{RCD} + t_{CL} + t_{burst} = 14 + 18 + 1.25 = 33.25\ \text{ns} \\
+\text{row conflict} &= t_{RP} + t_{RCD} + t_{CL} + t_{burst} = 14 + 14 + 18 + 1.25 = 47.25\ \text{ns}
+\end{aligned}
+$$
+
+These are the DRAM's share only. A load from a GPU kernel also crosses the on-chip network and caches and waits
+in the controller's queues, so the latency it sees is much longer.
+
+Look at how small the burst is: 1.25 ns of data after 18 to 46 ns of waiting. Faster pins shorten
+only the 1.25.
+
+A write differs only at the end. Take a write to a closed row, at time 0:
+
+| Time | Event | Rule |
+| ---: | --- | --- |
+| 0 ns | ACT | |
+| 8 ns | WR | $t_{RCDWR} = 8$ |
+| 16 ns | first data on the pins | $t_{CWL} = 8$ |
+| 17.25 ns | last data | $t_{burst} = 1.25$ |
+| 31.25 ns | PRE | $t_{WR} = 14$ |
+| 45.25 ns | the bank can take the next ACT | $t_{RP} = 14$ |
+
+Between two reads of different rows in the same bank, the wait is the **row cycle time**
+$t_{RC} = t_{RAS} + t_{RP} = 29 + 14 = 43$ ns. For these single-burst writes it is 45.25 ns.
+
+## From bank to bandwidth
+
+One bank that gives 32 bytes every 43 ns delivers $32 / 43 \approx 0.74$ GB/s. An HBM3 stack
+is rated at 819 GB/s. The factor of 1,100 between them comes entirely from doing many things at
+once, at three levels.
+
+### Channels, pseudo-channels, bank groups
+
+- A **channel** is an independent memory with its own command wires, data wires and banks. An HBM3 stack has 16,
+  each 64 data bits wide.
+- A **pseudo-channel** (PC) is half a channel: 32 data pins with their own banks. The two halves share
+  the command wires but execute commands separately. HBM3 has 32 of them.
+- Each pseudo-channel has 16 **banks** (more in tall stacks), arranged in 4 **bank groups** of
+  4.
+
+HBM also gives every channel **two command buses**, one for rows (ACT, PRE) and one for columns (RD, WR), so a
+controller can open the next row while still reading from the last. DDR memory shares one bus for
+both.
+
+Why have bank groups? The column path inside a bank group is slower than the pins. Two bursts
+from the *same* group need $t_{CCD\_L} = 2.5$ ns between them (L for long). Bursts from
+*different* groups can follow at $t_{CCD\_S} = 1.25$ ns (S for short), exactly one burst, so
+the data bus never rests. In other words, two slow groups take turns to keep one fast bus busy.
+
+Activates are limited as well, because each one draws a large pulse of current to swing 8,192 bitlines. They need
+$t_{RRD\_S} = 3$ ns between them (4 ns in the same group), and at most four may fall in any window of
+$t_{FAW} = 12$ ns.
+
+### Five access patterns
+
+The figure runs these rules on one pseudo-channel. Each tab is a different stream of 32-byte requests. Look at
+how much of the **data bus** row at the bottom is filled. Hover any mark for its time.<Sidenote>Each command is issued at the earliest time the rules allow, in the order given. Refresh and
+command-bus slots are left out, and the 1.25 ns read-to-write gap is my assumption. An
+independent checker found no rule broken in these patterns or in 300 random request streams.</Sidenote>
+
+<BankTimeline title="One HBM pseudo-channel under five access patterns" />
+
+- **Same bank, new row each time** uses 2.9% of the bus. This is the $t_{RC}$ limit above.
+- **One open row** reaches only 50%, though every read is a hit. All bursts come from one
+  bank group, so they are 2.5 ns apart instead of 1.25.
+- **Four rows, four bank groups** runs back to back once the rows are open. The gaps at the
+  start are the four activates, 3 ns apart.
+- **Random rows** reaches 41.7%. The banks overlap well, but every burst needs an activate, and
+  those come every 3 ns.
+- **Mixed reads and writes** loses time at each change of direction. After a write, a read must wait until the
+  written data has cleared the array ($t_{WTR}$, 4 to 9 ns). Controllers therefore collect
+  writes and send them in batches.
+
+Now switch the pin rate to 9.6 Gb/s. The random pattern falls from 41.7% to 27.8%, and its bandwidth stays at
+10.7 GB/s. **Faster pins do nothing for random access.** The array sets that speed.
+
+### How much of a row must you use?
+
+Let's turn that into a rule. Suppose each activated row supplies $b$ bursts and the rows are spread over
+all 16 banks. In the steady state, the time per row is the largest of three costs:
+
+$$
+t_{row}(b) = \max\Big(
+\underbrace{b\, t_{burst}}_{\text{data bus}},\;
+\underbrace{\max\big(t_{RRD\_S},\ t_{FAW}/4\big)}_{\text{activate rate}},\;
+\underbrace{t_{busy}(b)/16}_{\text{16 banks in turn}}
+\Big),
+\qquad
+\text{utilisation} = \frac{b\, t_{burst}}{t_{row}(b)}
+$$
+
+Here $t_{busy}(b)$ is how long one bank is tied up per row: it stays open for $t_{RAS}$, or for as long as its columns need if that's longer, and
+then precharges:
+
+$$
+t_{busy}(b) = \max\big(t_{RAS},\ t_{RCD} + (b - 1)\,t_{CCD\_L} + t_{RTP}\big) + t_{RP}
+$$
+
+Check $b = 1$ at 6.4 Gb/s. The data takes 1.25 ns. The activate rate gives $\max(3, 12/4) = 3$ ns. The bank term is
+$\max(29,\ 14 + 0 + 7.5) + 14 = 43$ ns, and $43/16 = 2.7$ ns. The largest is 3 ns, so utilisation is
+$1.25 / 3 = 41.7\%$, matching the figure.
+
+For full bandwidth the data term must win: $b\,t_{burst} \ge 3$ ns. At 6.4 Gb/s this means
+$b \ge 2.4$, so 3 bursts, or 96 bytes per row. At 11.7 Gb/s a burst takes 0.684 ns and it means
+$b \ge 4.4$, so 5 bursts, or 160 bytes. The chart shows the whole range.<Sidenote>Checked against the scheduler on 256 rows. The formula is an upper bound: the scheduled
+utilisation is within 2 percentage points of it everywhere except at 4 bursts and 11.7 Gb/s, where it is 5 points lower. The
+HBM4 line keeps HBM3's row timings, since I found no public ones for HBM4. Read it as a trend.</Sidenote>
+
+<LineChart
+	x={() => Array.from({ length: 8 }, (_, i) => i + 1)}
+	series={[
+		{ name: "6.4 Gb/s (HBM3)", fn: (b) => rowUtilisation(b, 6.4) * 100 },
+		{ name: "9.6 Gb/s (HBM3E)", fn: (b) => rowUtilisation(b, 9.6) * 100 },
+		{ name: "11.7 Gb/s (HBM4, HBM3 row timings assumed)", fn: (b) => rowUtilisation(b, 11.7) * 100 },
+	]}
+	xLabel="32-byte bursts used per activated row"
+	yLabel="best data-bus use (%)"
+	title="Faster pins need more data from every row they open"
+	height={280}
+/>
+
+This is why GPU code that streams through arrays gets close to peak bandwidth, while gathers and pointer chasing
+don't. It's also why controllers reorder requests to group row hits, and spread neighbouring
+addresses over channels.
+
+### Where an address goes
+
+An 8-high HBM3 stack of 16 Gb dies holds 16 GiB, or $2^{34}$ bytes, so an address in it has 34
+bits. They have to pick out a byte like this:
+
+| Field | Choices | Bits |
+| --- | ---: | ---: |
+| byte within a burst | 32 | 5 |
+| pseudo-channel | 32 | 5 |
+| bank group | 4 | 2 |
+| bank in group | 4 | 2 |
+| column (burst within row) | 32 | 5 |
+| row | 32,768 | 15 |
+| **total** | | **34** |
+
+The order in which the controller assigns them is its own choice. If the lowest bits after the byte offset pick the
+pseudo-channel, a sequential read of 1 KiB touches all 32 pseudo-channels at once. Putting bank-group bits
+next lets consecutive bursts within a pseudo-channel alternate between groups. Real controllers also XOR in some
+row bits, so that a stride of a large power of two doesn't land every access on one bank.<Sidenote>Eight dies hold two
+sets of 16 banks per pseudo-channel, told apart by a stack ID. In this table that ID is counted as one of the row bits. A GPU
+has several stacks, and picking one takes further bits.</Sidenote>
+
+## Building HBM
+
+We now know how to get high bandwidth from slow arrays: use many banks at once, and give them many wires. An HBM3 stack needs
+1,024 data wires and an HBM4 stack 2,048, plus commands. A circuit board can't route that. HBM's contribution is a
+package that can.
+
+### Why wide and slow beats narrow and fast
+
+Pins could also go faster, as they do in GDDR. HBM avoids it mainly to save energy. Consider the energy to
+raise a wire of capacitance $C$ by a swing $V_{sw}$, drawing from a supply $V_{DDQ}$:
+
+$$
+\begin{aligned}
+Q &= C\, V_{sw} && \text{charge needed for the swing} \\
+E &= Q\, V_{DDQ} = C\, V_{sw}\, V_{DDQ} && \text{energy = charge × supply voltage}
+\end{aligned}
+$$
+
+Two things keep this small. The first is a short wire, so that $C$ is small. The second is a low voltage, which works
+only if the receiver has time to tell the levels apart, so a slow pin helps. HBM3 signals at 0.4 V.
+As an illustration, take a 1 pF wire. Full 1.1 V signalling costs $1 \times 1.1 \times 1.1 = 1.21$ pJ per
+rising edge. A 0.4 V swing from a 0.4 V supply costs $1 \times 0.4 \times 0.4 = 0.16$ pJ, 7.6 times less.
+
+### The stack
+
+HBM gets short wires and many of them from four pieces of packaging:
+
+- **Through-silicon vias (TSVs)**: copper-filled holes that run vertically through a thinned die. They turn a
+  stack of dies into one circuit, with connections tens of micrometres long instead of millimetres.
+- **Core dies**: the DRAM itself, 4 to 16 of them. Each die holds the banks of a few channels.
+- The **base die**: the bottom die, with no main array. It holds the PHY that talks to
+  the GPU, the test and repair logic, and the hand-over from TSVs to pins.
+- The **interposer**: a slab of silicon under both the GPU and the HBM stacks, with wiring far finer than any
+  circuit board. The dies sit on it on **microbumps**, tiny solder balls (55 µm apart on HBM2-era parts).
+
+Because the GPU and the stacks sit side by side on the interposer, this is called **2.5D** integration. Stacking
+the memory on top of the processor would be true 3D.
+
+Follow one 32-byte read through the package:
+
+<StackSteps steps={READ_ROUTE} title="A 32-byte read, from the controller and back (not to scale)" />
+
+A write takes the same path in the other direction. The data crosses with a write strobe, is
+deserialised in the base die, climbs the TSVs, and enters the write drivers of the selected bank.
+
+Note what the stack does *not* improve. The steps inside the bank are the same circuit as in the
+cell figure, with the same 14 ns activate. HBM's latency is close to that of ordinary DRAM. Only its width is
+exceptional.
+
+### Where the energy goes
+
+O'Connor and others estimated where an HBM2 access spends its energy, averaged over GPU workloads:<Sidenote>[Fine-Grained
+DRAM](https://research.nvidia.com/sites/default/files/pubs/2017-10_Fine-Grained-DRAM:-Energy-Efficient/oconnor_and_chatterjee.micro2017.pdf),
+MICRO 2017. The three parts add up to 3.75 pJ/bit; the paper's total of 3.92 includes error-correction
+overhead. The shares are my division.</Sidenote>
+
+| Part | Energy (pJ/bit) | Share of 3.92 |
+| --- | ---: | ---: |
+| Moving data across the DRAM dies | 2.24 | 57% |
+| Activating rows | 1.21 | 31% |
+| I/O to the processor | 0.30 | 8% |
+| **Total with ECC** | **3.92** | |
+
+The same paper puts GDDR5 at 14 pJ/bit. HBM's I/O is now so cheap that most of the energy is spent moving
+bits sideways across the DRAM die to reach the TSVs.
+
+It still adds up. Bandwidth times energy per bit is power. At 22 TB/s, the HBM4 bandwidth of an NVIDIA Rubin GPU,
+HBM2's figure would give
+
+$$
+22 \times 10^{12}\ \tfrac{\text{B}}{\text{s}} \times 8\ \tfrac{\text{bit}}{\text{B}} \times 3.92 \times 10^{-12}\ \tfrac{\text{J}}{\text{bit}} \approx 690\ \text{W}
+$$
+
+for the memory alone. So each generation has to cut energy per bit about as fast as it raises
+bandwidth, and vendors advertise efficiency as loudly as speed.
+
+### Why it is hard to make
+
+- **Height.** The finished stack must be as tall as the GPU beside it so that one cooler can
+  cover both. The limit was 720 µm and is reported as 775 µm for HBM4. With 16 core dies and a base die, that leaves
+  $775 / 17 \approx 46\ \mu\text{m}$ per layer *including* the joint below it. A full wafer is about 775 µm thick, so the dies
+  must be ground down to a small fraction of that, without cracking or warping.
+- **Heat.** The base die is the hottest layer, and its heat leaves through every DRAM die above it. Hot
+  DRAM leaks faster and needs more refresh.
+- **Yield.** One bad die spoils a stack. If each of 12 dies and joints succeeds 99% of the time, only
+  $0.99^{12} \approx 89\%$ of stacks work. Dies are therefore tested before stacking, and spare TSVs
+  can replace broken ones.
+
+The joints are where vendors differ. **TC-NCF** (thermal compression with non-conductive film) puts a film
+between dies and presses them together one at a time. It is used by Samsung and Micron. **MR-MUF** (mass reflow, moulded
+underfill), used by SK hynix, melts the solder of the whole stack and then fills the gaps with a liquid
+moulding compound that also carries heat. **Hybrid bonding** removes the solder bumps and joins copper directly to
+copper. That makes the gap between dies almost vanish, which leaves room for thicker or more dies.
+
+## The generations
+
+The recipe has been the same since 2013. What changes is the number of channels, the pin rate and
+the height.<Sidenote>Bandwidth is pins × rate ÷ 8 in every row. The channel counts for HBM4E assume that it keeps HBM4's
+organisation; I found no public JEDEC document for it.</Sidenote>
+
+<div style="overflow-x: auto">
+
+| Generation | Data pins | Channels / PCs | Gb/s per pin | Bandwidth per stack | Typical large stack |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HBM (2013) | 1,024 | 8 / – | 1 | 128 GB/s | 1 GB |
+| HBM2 (2016) | 1,024 | 8 / 16 | 2 | 256 GB/s | 8 GB |
+| HBM2E | 1,024 | 8 / 16 | 3.6 | 461 GB/s | 16 GB |
+| HBM3 (2022) | 1,024 | 16 / 32 | 6.4 | 819 GB/s | 24 GB |
+| HBM3E | 1,024 | 16 / 32 | 9.2–9.6 | 1.18–1.23 TB/s | 36 GB |
+| HBM4 (2025 standard) | 2,048 | 32 / 64 | 8 | 2.05 TB/s | 36–48 GB |
+| HBM4 as shipped (2026) | 2,048 | 32 / 64 | 11–11.7 | 2.8–3.0 TB/s | 36–48 GB |
+| HBM4E samples (2026) | 2,048 | 32 / 64 | 14–16 | 3.6–4.1 TB/s | 48 GB |
+
+</div>
+
+### HBM1 to HBM3E: faster pins, more channels
+
+- **HBM** first shipped in AMD's Fiji GPUs in 2015. It set the pattern: 1,024 pins, 8 channels of 128
+  bits, TSVs, an interposer.
+- **HBM2** doubled the pin rate and split each channel into two pseudo-channels. That kept the size of an access at 32
+  bytes: 64 pins × burst length 4 = 256 bits.
+- **HBM3** doubled the channels to 16 while keeping 1,024 pins, so each pseudo-channel narrowed to 32 pins with burst length
+  8. That is 32 bytes again. It also cut the signalling voltage to 0.4 V and added stronger **on-die ECC** (error-correcting code) with
+  real-time error reporting.
+- **HBM3E** is HBM3 with faster pins. NVIDIA's Blackwell reads it at 8 TB/s per GPU.
+
+There's a pattern here. The array can't deliver bits faster, so a faster pin forces a longer burst (more bits
+fetched at once per pin). To stop the access from growing beyond 32 bytes, each pseudo-channel gets narrower, and there
+are more of them.
+
+### HBM4: twice the pins
+
+From HBM1 to HBM3E the width never changed, and the pin rate rose almost tenfold. [HBM4](https://www.businesswire.com/news/home/20250416843598/en)
+(JEDEC standard JESD270-4, April 2025) went back to the original idea and doubled the width. The main changes:
+
+- **2,048 data pins** in **32 channels** (64 pseudo-channels). The standard rate is 8 Gb/s, for 2 TB/s.
+- **Stacks of 4 to 16 dies** with 24 or 32 Gb per die, up to $16 \times 32\ \text{Gb} = 64$ GB.
+- **Lower voltages**, chosen by the vendor: I/O supply of 0.7, 0.75, 0.8 or 0.9 V and core supply of 1.0 or 1.05 V.
+- **Directed Refresh Management** (DRFM): the controller can point at a heavily used row and have its neighbours
+  refreshed, as a defence against RowHammer.
+
+Doubling the channels helps more than peak bandwidth. In our model, random 32-byte reads give 10.7 GB/s per
+pseudo-channel whatever the pin rate. A stack with 32 pseudo-channels gets
+$32 \times 10.7 \approx 341$ GB/s, and one with 64 gets 683 GB/s (assuming equal row timings). Unlike faster pins, this
+makes random access better too.
+
+**The base die becomes a logic chip.** Until HBM3E, base dies were made in a DRAM process, whose
+transistors are poor at logic. For 2,048 pins at over 10 Gb/s, Samsung uses its own 4 nm logic process, and SK hynix
+adopted TSMC logic processes. SK hynix attributes an improvement of about 40% in power efficiency
+to this step. It also opens the door to **custom HBM**, where a customer puts its own logic, such as
+part of the memory controller, in the base die.
+
+**Shipping parts run well above the standard.** All three makers began volume shipments in the first half of
+2026, for NVIDIA's Vera Rubin platform:
+
+<div style="overflow-x: auto">
+
+| Maker | HBM4 volume shipments | Stated pin rate | Stated bandwidth | 16-high, 48 GB |
+| --- | --- | ---: | ---: | --- |
+| [Samsung](https://news.samsung.com/global/samsung-ships-industry-first-commercial-hbm4-with-ultimate-performance-for-ai-computing) | February 2026 | 11.7, up to 13 Gb/s | up to 3.3 TB/s | – |
+| [Micron](https://investors.micron.com/news/press-release/2026/Micron-in-High-Volume-Production-of-HBM4-Designed-for-NVIDIA-Vera-Rubin-PCIe-Gen6-SSD-and-SOCAMM2-03-16-2026/default.aspx) | Q1 2026 | over 11 Gb/s | over 2.8 TB/s | samples (March) |
+| [SK hynix](https://product.skhynix.com/products/dram/hbm/hbm4.go) | Q2 2026 | 11 Gb/s and up | 2.8 TB/s and up | customer qualification (August) |
+
+</div>
+
+It pays to redo the multiplication on such numbers. $2048 \times 11.7 / 8 = 2995$ GB/s, not 3.3 TB/s. Samsung's
+bandwidth goes with its *maximum* rate: $2048 \times 13 / 8 = 3328$ GB/s.
+
+NVIDIA states 288 GB and up to [22 TB/s for Rubin](https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/)
+with 12-high stacks. At 36 GB each that's $288 / 36 = 8$ stacks, so 2.75 TB/s per stack, or
+$2750 \times 8 / 2048 \approx 10.7$ Gb/s per pin.<Sidenote>NVIDIA's NVL72 specification table lists 19.2
+TB/s per GPU instead, which would be 9.4 Gb/s per pin. I couldn't find an explanation of the difference.</Sidenote>
+Our 70 GB model could then reach $22000 / 70 \approx 314$ tokens per second, up from 114 on Blackwell.
+
+### HBM4E: the most advanced parts so far
+
+As of December 2026, the fastest HBM that has left a factory is **HBM4E**, in the form of customer samples:
+
+- [**Samsung**](https://news.samsung.com/global/samsung-electronics-begins-shipment-of-industry-first-hbm4e-samples) began
+  shipping samples in May 2026: 12-high, 48 GB, a stable 14 Gb/s that can scale to 16. Its two
+  bandwidth figures are again two pin rates: $2048 \times 14 / 8 = 3.6$ TB/s, and 16 Gb/s gives 4.1 TB/s (stated as 4.0). It
+  plans 8-high (32 GB) and 16-high (64 GB) versions.
+- [**SK hynix**](https://news.skhynix.com/en/12-layer-hbm4e-sample-1/) announced samples on 18 June 2026: 12-high, 48 GB, up to 16 Gb/s, over 20% better
+  power efficiency, and 17% better heat resistance than its HBM4, still built with MR-MUF.
+- [**Micron**](https://www.trendforce.com/news/2026/05/22/news-micron-turns-more-upbeat-on-outlook-reportedly-sets-2027-hbm4e-ramp-with-tsmc-for-standard-and-custom-logic-dies/)
+  is reported to plan a 2027 ramp, with base dies made by TSMC in standard and custom versions.
+
+The capacity shows a step in the DRAM too: $48\ \text{GB} / 12 = 4$ GB, or 32 Gb per die, against 24 Gb in 36 GB HBM4. Mass production is a 2027 matter. Korean press
+[reported in December](https://en.sedaily.com/business/2026/12/14/samsung-to-begin-worlds-first-hbm4e-mass-production-in-march)
+that Samsung aims for March 2027, which the company hasn't confirmed.
+
+Put 16 Gb/s into the row model and a burst takes 0.5 ns. Full bandwidth then needs 6 bursts (192 bytes) from
+each activated row, twice as many as HBM3 (again with HBM3's row timings). Software has to be ever more careful about locality to use what it's
+given.
+
+### What comes next
+
+- **Without the interposer: SPHBM4.** JEDEC's "standard package" variant keeps the HBM4 DRAM dies but has a different base die, which
+  [serialises 4:1](https://www.businesswire.com/news/home/20251211280454/en/JEDEC-Prepares-SPHBM4-Standard-to-Deliver-HBM4-Level-Throughput-with-Reduced-Pin-Count)
+  onto 512 data signals. Fewer signals allow wider bump spacing, so it can sit on an ordinary organic
+  substrate. It has been reported as published (JESD330-4) in 2026.
+- **Hybrid bonding.** Samsung says it cuts heat resistance by more than 20% and suits stacks of 16 and more. SK
+  hynix said at [Hot Chips 2026](https://www.tomshardware.com/tech-industry/semiconductors/sk-hynix-says-hybrid-bonding-wont-be-ready-for-hbm4e-as-ai-memory-runs-into-a-775-micron-ceiling)
+  that it won't be ready for HBM4E, which points to HBM5.
+- **HBM5 and 3D.** At [FMS 2026](https://news.samsung.com/global/samsung-unveils-next-gen-3d-memory-vision-at-fms-2026-charting-the-future-of-ai-infrastructure),
+  Samsung showed an HBM5 model and a concept called zHBM, which puts the memory directly on top of the
+  accelerator. That would remove the sideways trip through the interposer, but all the processor's heat would
+  have to leave through the memory. Its performance claims are projections, not measurements.
+
+## Summary
+
+- **A DRAM bit is charge on a capacitor.** Reading shares that charge with a much larger bitline, leaves a signal of
+  only about 86 mV and destroys the bit. A sense amplifier recovers and restores it. A write opens the row in the same way, then
+  overpowers the amplifier.
+- **Every timing parameter is a step of that circuit**: sensing ($t_{RCD}$), restoring ($t_{RAS}$), write recovery
+  ($t_{WR}$), equalising ($t_{RP}$). They have barely improved, so HBM's latency is that of ordinary DRAM.
+- **Bandwidth comes from parallelism**: banks, bank groups, pseudo-channels and thousands of wires. TSVs and the interposer
+  make those wires possible, and short, low-voltage wires make them affordable in energy.
+- **You only get it if you use the rows you open.** Faster pins don't help random access. More channels do.
+- **HBM4 doubled the width to 2,048 pins** and moved the base die to a logic process. It ships at 2.8 to 3.0 TB/s per
+  stack. HBM4E samples reach about 4 TB/s, with mass production expected in 2027.
+
+## References
+
+- D. Lee et al., [Design-Induced Latency Variation in Modern DRAM Chips](https://arxiv.org/abs/1610.09604): cell and bitline model.
+- M. O'Connor et al., [Fine-Grained DRAM: Energy-Efficient DRAM for Extreme Bandwidth Systems](https://research.nvidia.com/sites/default/files/pubs/2017-10_Fine-Grained-DRAM:-Energy-Efficient/oconnor_and_chatterjee.micro2017.pdf), MICRO 2017: energy per bit.
+- A. Olgun et al., [Read Disturbance in High Bandwidth Memory](https://arxiv.org/abs/2310.14665), DSN 2024: RowHammer on HBM2.
+- gem5, [`hbm.py`](https://github.com/gem5/gem5/blob/stable/src/python/gem5/components/memory/dram_interfaces/hbm.py): HBM3 and HBM3E timing parameters.
+- JEDEC, [JESD270-4 HBM4 announcement](https://www.businesswire.com/news/home/20250416843598/en), April 2025, and [JESD238 HBM3 announcement](https://www.businesswire.com/news/home/20220127005320/en), January 2022.
+- Synopsys, [HBM3: The Next Generation Memory Standard](https://www.synopsys.com/blogs/chip-design/hbm3-next-generation-memory-standard.html): pseudo-channels and the two command buses.
+- [Samsung's HBM4 paper at ISSCC 2026](https://www.vlsi.kr/en/paper-deepdive-hbm4-samsung-en/), a secondary summary: channels per die, TSVs and base die.
+- FormFactor, [Verification of HBM through Direct Probing on MicroBumps](https://www.formfactor.com/wp-content/uploads/S01_02_Loranger_SWTW2016-2.pdf): microbump pitch.
