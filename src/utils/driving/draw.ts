@@ -70,13 +70,13 @@ export function dots(
 	opacity = 1,
 ) {
 	if (!pts.length) return;
-	const d = pts
-		.map((p) => {
-			const x = v.sx(p.x) - r;
-			const y = v.sy(p.y);
-			return `M${x.toFixed(1)},${y.toFixed(1)}a${r},${r} 0 1,0 ${2 * r},0a${r},${r} 0 1,0 ${-2 * r},0`;
-		})
-		.join("");
+	// Different elevations often hit the same x,y on a vertical wall.
+	// Deduplicate only the projected marks, never the underlying measurements.
+	const positions = new Set(
+		pts.map((p) => `${(v.sx(p.x) - r).toFixed(1)},${v.sy(p.y).toFixed(1)}`),
+	);
+	const circle = `a${r},${r} 0 1,0 ${2 * r},0a${r},${r} 0 1,0 ${-2 * r},0`;
+	const d = Array.from(positions, (xy) => `M${xy}${circle}`).join("");
 	el("path", { d, class: cls, opacity }, parent);
 }
 
