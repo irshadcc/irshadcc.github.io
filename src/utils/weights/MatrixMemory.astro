@@ -1,0 +1,236 @@
+---
+// One weight matrix used as a memory: store random facts in it, ask for one of them, and watch
+// the scores of all 1,000 possible answers. Left, the weights; right, a histogram of the scores,
+// with the right answer and the loudest wrong one marked. The share of facts that come back is
+// counted live and compared with the prediction for that size. Logic in matrixMemory.ts.
+// Usage in .mdx:
+//   <MatrixMemory d={32} facts={40} title="A matrix as a memory" />
+import "../sampling/sampling.css";
+import "../charts/dataCharts.css";
+import "./weights.css";
+
+interface Props {
+	/** Side of the matrix. */
+	d?: 16 | 32 | 64;
+	/** Facts stored at the start. */
+	facts?: number;
+	title?: string;
+	caption?: string;
+}
+
+const { d = 32, facts = 40, title, caption } = Astro.props;
+---
+
+<figure class="smp-fig dc-fig wt-memory" data-d={d} data-facts={facts}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="wt-split">
+		<div>
+			<canvas class="wt-canvas" width={d} height={d} role="img" aria-label="The weights of the matrix as a grid of colours"></canvas>
+			<div class="smp-legend wt-under">
+				<span><i class="dc-key dot t1"></i>pushes up</span>
+				<span><i class="dc-key dot t2"></i>pushes down</span>
+			</div>
+		</div>
+		<svg class="smp-svg wt-scores" role="img" aria-label="Histogram of the scores of all possible answers"></svg>
+	</div>
+	<p class="smp-narration" aria-live="polite" data-out="say"></p>
+	<div class="smp-metrics">
+		<div><span>Facts that come back</span><strong data-out="recalled"></strong></div>
+		<div><span>Predicted</span><strong data-out="theory"></strong></div>
+		<div><span>Right answer's score</span><strong data-out="right"></strong></div>
+		<div><span>Loudest wrong answer</span><strong data-out="wrong"></strong></div>
+	</div>
+	<div class="smp-controls">
+		<label class="smp-slider">
+			Facts stored
+			<input type="range" data-in="n" min="1" max="300" value={facts} />
+			<strong data-out="n">{facts}</strong>
+		</label>
+		<label>
+			Ask about
+			<select data-in="ask"></select>
+		</label>
+		<label>
+			Matrix
+			<select data-in="d">
+				{[16, 32, 64].map((v) => (
+					<option value={v} selected={v === d}>
+						{v} × {v}
+					</option>
+				))}
+			</select>
+		</label>
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { el } from "../sampling/plot";
+	import {
+		type Memory,
+		NAMED,
+		answerName,
+		ask,
+		countRecalled,
+		highest,
+		histogram,
+		interpolate,
+		makeMemory,
+		questionName,
+		store,
+	} from "./matrixMemory";
+	import data from "./weightsFigures.json";
+
+	const MAX: Record<number, number> = { 16: 80, 32: 300, 64: 1200 };
+	const theory = data.recallTheory as Record<string, number[][]>;
+	const percent = (v: number) => `${Math.round(v * 100)}%`;
+	const LO = -1.75;
+	const HI = 2.25;
+	const HEIGHT = 230;
+
+	for (const fig of document.querySelectorAll<HTMLElement>(".wt-memory")) {
+		const canvas = fig.querySelector<HTMLCanvasElement>(".wt-canvas");
+		const svg = fig.querySelector<SVGSVGElement>(".wt-scores");
+		const control = <T extends HTMLElement>(name: string) => fig.querySelector<T>(`[data-in="${name}"]`);
+		const inN = control<HTMLInputElement>("n");
+		const inAsk = control<HTMLSelectElement>("ask");
+		const inD = control<HTMLSelectElement>("d");
+		if (!canvas || !svg || !inN || !inAsk || !inD) continue;
+		const say = (name: string, text: string) => {
+			const out = fig.querySelector<HTMLElement>(`[data-out="${name}"]`);
+			if (out) out.textContent = text;
+		};
+
+		const memories = new Map<number, Memory>();
+		let d = Number(fig.dataset.d);
+		let n = Number(fig.dataset.facts);
+		let W: Float32Array = new Float32Array(0);
+		let counting = 0;
+
+		const memory = () => {
+			const m = memories.get(d) ?? makeMemory(d, MAX[d]);
+			memories.set(d, m);
+			return m;
+		};
+
+		// The weights: one pixel each, from the background colour towards one of the two poles.
+		const paint = () => {
+			const colour = (name: string) => {
+				const probe = document.createElement("i");
+				probe.style.color = `var(${name})`;
+				fig.append(probe);
+				const rgb = getComputedStyle(probe).color.match(/[\d.]+/g) ?? [];
+				probe.remove();
+				return rgb.slice(0, 3).map(Number);
+			};
+			const [up, down, zero] = ["--dc-1", "--dc-2", "--bg"].map(colour);
+			const ctx = canvas.getContext("2d");
+			if (!ctx) return;
+			canvas.width = d;
+			canvas.height = d;
+			const img = ctx.createImageData(d, d);
+			const top = 0.8 * W.reduce((a, v) => Math.max(a, Math.abs(v)), 0);
+			W.forEach((v, i) => {
+				const t = Math.min(1, Math.abs(v) / top);
+				const pole = v > 0 ? up : down;
+				for (let k = 0; k < 3; k++) img.data[4 * i + k] = zero[k] + (pole[k] - zero[k]) * t;
+				img.data[4 * i + 3] = 255;
+			});
+			ctx.putImageData(img, 0, 0);
+		};
+
+		// The scores of all possible answers to the question asked.
+		const drawScores = () => {
+			const m = memory();
+			const j = Number(inAsk.value);
+			const right = m.answerOf[j];
+			const s = ask(m, W, j);
+			const wrong = highest(s, right);
+			const width = Math.round(svg.clientWidth) || 360;
+			const bottom = HEIGHT - 38;
+			const X = (v: number) => 10 + ((Math.max(LO, Math.min(HI, v)) - LO) / (HI - LO)) * (width - 20);
+			const bins = histogram(s.filter((_, v) => v !== right), LO, HI, 80);
+			const tallest = Math.max(...bins);
+			svg.setAttribute("viewBox", `0 0 ${width} ${HEIGHT}`);
+			svg.style.height = `${HEIGHT}px`;
+			svg.replaceChildren();
+			bins.forEach((count, i) => {
+				if (!count) return;
+				const x = X(LO + (i * (HI - LO)) / 80);
+				const h = Math.max(1.5, (count / tallest) * (bottom - 62));
+				el("rect", { x, y: bottom - h, width: Math.max(1, (width - 20) / 80 - 1), height: h, class: "wt-bar" }, svg);
+			});
+			el("line", { x1: 10, x2: width - 10, y1: bottom, y2: bottom, class: "dp-grid" }, svg);
+			for (const t of [-1, 0, 1, 2]) el("text", { x: X(t), y: bottom + 15, class: "dp-tick", "text-anchor": "middle" }, svg, String(t).replace("-", "−"));
+			el("text", { x: width / 2, y: HEIGHT - 5, class: "dp-name", "text-anchor": "middle" }, svg, "score of an answer");
+			const ok = s[right] > s[wrong];
+			// Names go to the outer sides of the two stems, so that they never cross.
+			const mark = (v: number, y: number, tone: string, outer: "start" | "end") => {
+				const x = X(s[v]);
+				el("line", { x1: x, x2: x, y1: y - 9, y2: bottom, class: `wt-stem ${tone}` }, svg);
+				el("circle", { cx: x, cy: bottom, r: 4.5, class: `dp-dot ${tone}` }, svg);
+				const name = answerName(v);
+				const fits = (outer === "start" ? width - x : x) > 7 * name.length + 10;
+				const side = fits ? outer : outer === "start" ? "end" : "start";
+				el("text", { x: x + (side === "start" ? 6 : -6), y, class: "dp-label", "text-anchor": side }, svg, name);
+			};
+			mark(wrong, 42, "t2", ok ? "end" : "start");
+			mark(right, 20, "t1", ok ? "start" : "end");
+			say("say", `Asked about ${questionName(j)}, the matrix says ${answerName(ok ? right : wrong)}. ${ok ? "Correct." : `Wrong: it should be ${answerName(right)}.`}`);
+			say("right", s[right].toFixed(2).replace("-", "−"));
+			say("wrong", s[wrong].toFixed(2).replace("-", "−"));
+		};
+
+		// Asking for every stored fact takes a moment for a big matrix, so it is spread over
+		// frames; a newer count cancels an older one.
+		const count = () => {
+			const m = memory();
+			const run = ++counting;
+			const perFrame = Math.ceil(5_000_000 / (d * m.V));
+			let done = 0;
+			let ok = 0;
+			const step = () => {
+				if (run !== counting) return;
+				const to = Math.min(n, done + perFrame);
+				ok += countRecalled(m, W, done, to);
+				done = to;
+				if (done < n) requestAnimationFrame(step);
+				else say("recalled", `${ok.toLocaleString("en-US")} of ${n.toLocaleString("en-US")} (${percent(ok / n)})`);
+			};
+			step();
+		};
+
+		const render = () => {
+			W = store(memory(), n);
+			say("n", n.toLocaleString("en-US"));
+			say("theory", percent(interpolate(theory[d], n)));
+			const asked = Math.min(Number(inAsk.value) || 0, n - 1);
+			const names = NAMED.slice(0, n).map((_, j) => new Option(questionName(j), String(j)));
+			inAsk.replaceChildren(...names);
+			inAsk.value = String(asked);
+			paint();
+			drawScores();
+			count();
+		};
+
+		inD.value = String(d);
+		inN.max = String(MAX[d]);
+		inN.value = String(n);
+		inN.addEventListener("input", () => {
+			n = Number(inN.value);
+			render();
+		});
+		inD.addEventListener("change", () => {
+			// Keep the load comparable: the same number of facts per weight.
+			n = Math.max(1, Math.min(MAX[Number(inD.value)], Math.round(n * (Number(inD.value) / d) ** 2)));
+			d = Number(inD.value);
+			inN.max = String(MAX[d]);
+			inN.value = String(n);
+			render();
+		});
+		inAsk.addEventListener("change", drawScores);
+		new ResizeObserver(() => drawScores()).observe(svg);
+		matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
+		render();
+	}
+</script>

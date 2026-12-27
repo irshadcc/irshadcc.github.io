@@ -1,0 +1,893 @@
+---
+title: "How Weights Know Things: Storing Facts, Finding Rules and Chaining Them"
+description: "How matrices of numbers store facts, find rules nobody stated and combine facts in steps. One equation, a sum of answers times questions, is followed through small networks that can be checked exactly and then through released language models."
+date: 2026-12-27
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import DataBars from "../../utils/charts/DataBars.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import HeatTable from "../../utils/charts/HeatTable.astro";
+import ClockNetwork from "../../utils/weights/ClockNetwork.astro";
+import MatrixMemory from "../../utils/weights/MatrixMemory.astro";
+import TwoStepWiring from "../../utils/weights/TwoStepWiring.astro";
+import {
+	capacityPlot,
+	completionPlot,
+	editBars,
+	grokPlot,
+	insideLarge,
+	insideSmall,
+	moveBars,
+	neuronPlot,
+	phasePlot,
+	pricePlot,
+	priceUnseenPlot,
+	releasedHead,
+	releasedRows,
+	repairBars,
+	tinyConeFigure,
+	tinyEditFigure,
+	tinyMemoryFigure,
+	tinyTableFigure,
+	tracePlot,
+	trainingPlot,
+	transplantBars,
+} from "../../utils/weights/weightsFigures";
+
+## Background
+
+Ask a language model where the Eiffel Tower is, and it says Paris. Nowhere inside the model is
+there a row that reads "Eiffel Tower, Paris". There are only **weights**: matrices of numbers,
+set by training and fixed afterwards. So in what sense does the model know this fact? And how
+can it answer questions that never appeared in its training text?
+
+The answers decide practical things: how much a model of a given size can remember, whether one
+fact can be corrected without retraining, when a network stops memorizing and starts to
+generalize, and why models reason better when they may write out their steps.
+
+This post follows one equation through all of these questions. It says that weights are a sum of
+small patterns, each of them an answer times a question. The post first builds the equation and
+predicts how many facts one matrix can hold. It then finds the same structure inside GPT-2 XL and
+uses it to rewrite a fact. Next, it watches a small network drop its memorized answers for a rule,
+and reads that rule from the weights. Last, it treats reasoning as one lookup that feeds the next,
+first in small transformers and then in seven released models.<Sidenote>All experiments ran on four CPU cores, for this post. A script computes the numbers from the recorded results. The setups are listed [near the end](#how-far-to-trust-this).</Sidenote>
+You need matrices, gradients and a little probability;
+[Matrix Calculus](/blog/matrix-calculus/) and [Backpropagation](/blog/backpropagation/) cover them.
+
+## One equation: a fact is a question times an answer
+
+Take one layer that multiplies its input $x$ by a weight matrix $W$ to give the output $y = Wx$.
+Both are vectors, lists of numbers that stand for something. The input may stand for "the Eiffel
+Tower", the output for "Paris". To know the fact, the layer must turn the first vector into the
+second.
+
+### Training writes outer products
+
+Training shows the layer an input and measures how wrong its output is with a **loss** $\ell$, a
+single number that is zero for a perfect answer. Then it changes every weight a little, in the
+direction that lowers the loss. This is [gradient descent](/blog/gradient-descent/). How much
+should the weight $W_{ab}$ change, which connects input number $b$ to output number $a$?
+
+$$
+\begin{aligned}
+\frac{\partial \ell}{\partial W_{ab}}
+&= \sum_c \frac{\partial \ell}{\partial y_c}\,\frac{\partial y_c}{\partial W_{ab}} && \text{chain rule, over every output number } y_c \\
+&= \frac{\partial \ell}{\partial y_a}\,\frac{\partial y_a}{\partial W_{ab}} && \text{only } y_a = \textstyle\sum_j W_{aj}\,x_j \text{ contains } W_{ab} \\
+&= \frac{\partial \ell}{\partial y_a}\,x_b && \text{the derivative of } W_{ab}\,x_b
+\end{aligned}
+$$
+
+Write $\delta = \partial\ell/\partial y$ for the errors of all output numbers. The result says that
+the gradient holds $\delta_a x_b$ in row $a$ and column $b$. A matrix made this way, every number of
+one vector times every number of another, is called an **outer product** and written
+$\delta x^\top$. After examples $t = 1, 2, \dots$ with step size $\eta$, the weights are
+
+$$
+W = W_0 - \eta \sum_t \delta_t\, x_t^\top .
+$$
+
+In words: the weights are the random start $W_0$ plus a running total of outer products, one for
+every example.<Sidenote>Batches and momentum only change how much each product counts. The popular optimizer Adam also rescales each weight on its own, which bends the products a little.</Sidenote>
+Gradient descent has no other way to change a layer.
+
+For memory, one special case matters. The input is a question, which we call a **key** $k$. The
+wanted output is its answer, which we call a **value** $v$. Start with weights of zero, and let the
+loss be the squared error:
+
+$$
+\begin{aligned}
+\ell &= \tfrac12 \lVert y - v \rVert^2 && \text{squared error} \\
+\delta &= y - v && \text{derivative with respect to } y \\
+&= -v && \text{weights of zero give } y = 0 \\
+-\eta\, \delta\, k^\top &= v\, k^\top && \text{one step of size } \eta = 1
+\end{aligned}
+$$
+
+One step has written the fact as its answer times its question. Storing $N$ facts in this way gives
+
+$$
+W = \sum_{i=1}^{N} v_i\, k_i^\top . \tag{1}
+$$
+
+From the second fact on, the output is no longer exactly zero before the step, because the questions
+overlap. Equation (1) leaves this out. Training that repeats the facts corrects it, and a
+[later section](#training-goes-further) shows how much that helps.
+
+The next figure does this with two facts and four weights. Step through it, and in the last two
+steps compare the scores: the right answer gets 1, the other one 0.6.
+
+<AlgoSteps figure={tinyMemoryFigure()} />
+
+One entry to check by hand: the top right weight is $0 \cdot 0 + 1 \cdot 0.8 = 0.8$. The first
+product comes from fact 1 and the second from fact 2.
+
+### Reading returns the answer plus noise
+
+To ask question $j$, multiply the matrix by its key. Assume that every key has length 1, so
+$k_j \cdot k_j = 1$ for each of them.
+
+$$
+\begin{aligned}
+W k_j &= \Big(\sum_i v_i\, k_i^\top\Big) k_j && \text{equation (1)} \\
+&= \sum_i v_i\, (k_i \cdot k_j) && \text{multiply the last two factors first} \\
+&= v_j\, (k_j \cdot k_j) + \sum_{i \neq j} v_i\, (k_i \cdot k_j) && \text{take fact } j \text{ out of the sum} \\
+&= v_j + \sum_{i \neq j} (k_i \cdot k_j)\, v_i && k_j \text{ has length 1}
+\end{aligned}
+$$
+
+The stored answer comes back whole. On top of it comes a bit of every other answer, in proportion
+to how much its question **overlaps** the one that was asked. The overlap $k_i \cdot k_j$ is the
+cosine of the angle between two questions: 1 for the same question, 0 for perpendicular ones. To
+turn the output into an answer, compare it with the vector $u$ of every possible answer and take
+the highest **score** $u \cdot W k_j$. Language models end in the same way: they score their final
+state against every word they know.
+
+So a memory works well when its questions are close to perpendicular. In two dimensions there is
+room for only two of them. In 256 dimensions there is plenty: two random directions typically
+overlap by only $1/\sqrt{256} \approx 0.06$.
+
+The next figure stores random facts in a $32 \times 32$ matrix and asks for one of them. Start
+with one fact and the weights show a clear weave. With 40 facts they look like noise, yet 38 of
+the 40 come back. Each fact touches all 1,024 weights, and no weight belongs to one fact. Now drag
+the slider further. The grey bell of wrong answers widens until the loudest of them passes the
+right one.
+
+<MatrixMemory title="One matrix as a memory" caption="Left: the weights. Right: the scores of all 1,000 possible answers to one question, the 999 wrong ones in grey. The predicted share comes from the theory in the next section." />
+
+## How many facts fit
+
+### The noise of all the other facts
+
+How wide is that grey bell? Take one wrong answer $u$ and work out its score:
+
+$$
+u \cdot W k_j = u \cdot v_j + \sum_{i \neq j} (k_i \cdot k_j)\,(v_i \cdot u) .
+$$
+
+All vectors here are random and have length 1. The dot product of two such vectors is zero on
+average and has variance $1/d$. To see why, rotate the space until the second vector is
+$(1, 0, \dots, 0)$; this changes no dot product. Now the dot product is simply the first number of
+the first vector. The squares of its $d$ numbers add up to 1, and no position is special, so each
+of them has an average square of $1/d$. We also need that variances multiply when two independent
+numbers with mean 0 are multiplied, because the average of $p^2 q^2$ is the average of $p^2$ times that
+of $q^2$. Therefore
+
+$$
+\begin{aligned}
+\operatorname{Var}(u \cdot W k_j)
+&= \operatorname{Var}(u \cdot v_j) + \sum_{i \neq j} \operatorname{Var}\big((k_i \cdot k_j)(v_i \cdot u)\big) && \text{the terms are uncorrelated} \\
+&= \frac{1}{d} + (N-1)\,\frac{1}{d}\cdot\frac{1}{d} && \text{each dot product has variance } 1/d \\
+&\approx \frac{N}{d^2} && \text{for } N \text{ much larger than } d
+\end{aligned}
+$$
+
+The last step drops the wrong answer's own overlap with the right one. At the limit computed below,
+that is 5% of the variance for $d = 256$, but still 30% for $d = 32$.
+
+Next, how far out is the loudest of $V$ wrong answers? A score is a sum of many small terms, so it
+follows a [bell curve](/blog/probability-foundations/#the-gaussian-distribution) closely. A bell
+curve passes $t$ standard deviations with a probability of roughly $e^{-t^2/2}$; the exact value has
+a slowly changing factor in front, which we drop. The loudest score sits about where one of the
+$V$ scores is expected to be:
+
+$$
+\begin{aligned}
+V e^{-t^2/2} &= 1 && \text{one score is expected beyond } t \\
+\ln V &= t^2/2 && \text{take logarithms} \\
+t &= \sqrt{2 \ln V} && \text{solve for } t
+\end{aligned}
+$$
+
+With $V = 1{,}000$ possible answers that is 3.7 standard deviations. Recall works as long as the
+loudest wrong answer stays below the right one, which scores 1 on average:
+
+$$
+\begin{aligned}
+\sqrt{2 \ln V}\;\frac{\sqrt{N}}{d} &< 1 && \text{loudest wrong score below the right one} \\
+2 \ln V\;\frac{N}{d^2} &< 1 && \text{square both sides} \\
+N &< \frac{d^2}{2 \ln V} && \text{solve for } N
+\end{aligned}
+$$
+
+So the number of facts grows with the number of weights, $d^2$, not with the number of neurons,
+$d$. Nichani et al. prove the same scaling for memories of this kind. The number of possible
+answers enters only through its logarithm. For a $256 \times 256$ matrix and 1,000 answers, the
+limit is $65{,}536 / 13.8155 = 4{,}744$ facts. A few lines of NumPy store that many and count how
+many come back:
+
+```python
+import numpy as np
+
+def recalled(d, N, V=1000, seed=0):
+    rng = np.random.default_rng(seed)
+    def unit(n):                          # n vectors of length 1, one per row
+        x = rng.normal(size=(n, d))
+        return x / np.linalg.norm(x, axis=1, keepdims=True)
+    K, U = unit(N), unit(V)               # questions and possible answers
+    right = rng.integers(V, size=N)       # the right answer of each fact
+    W = U[right].T @ K                    # sum of all N outer products v kᵀ
+    scores = (K @ W.T) @ U.T              # ask every question, score every answer
+    return (scores.argmax(1) == right).mean()
+
+for d in (32, 64, 128, 256):
+    N = round(d**2 / (2 * np.log(1000)))
+    print(d, N, np.mean([recalled(d, N, seed=s) for s in range(5)]).round(2))
+
+# 32 74 0.54
+# 64 296 0.6
+# 128 1186 0.57
+# 256 4744 0.51
+```
+
+At the predicted limit, a little over half of the facts come back at every size. The next figure
+turns the question around and shows how many facts can be stored until recall drops to exactly
+half. The line is an exact version of the calculation, which keeps the overlap dropped above and
+the noise on the right answer's own score.<Sidenote>The exact version integrates over the right answer's score and takes the probability that all other scores stay below it. The live figure above uses it too.</Sidenote>
+Nothing in it was fitted to the measurements.
+
+<DataPlot {...capacityPlot} title="Four times the weights hold about four times the facts" caption="Facts stored in one pass when recall has dropped to 50%, for matrices of 32 × 32 to 256 × 256 and 1,000 possible answers. Both axes are logarithmic." />
+
+### Training goes further
+
+Writing each fact once leaves all the overlaps in place. Training can do better: it goes over the
+facts again and again until the errors are gone, which also cancels the noise between them. How
+far can that go?
+
+Each fact asks for one thing. The output $W k_j$ must lie in the region where the right answer
+scores higher than all others. If an output lies in this region, so does any positive multiple of
+it, which makes the region a **cone**. To measure how much a cone $\mathcal{K}$ restricts a vector,
+let $g$ be a random point with $d$ independent standard normal numbers, and take the average squared
+distance from $g$ to the cone:
+
+$$
+D = \mathbb{E}\,\operatorname{dist}^2(g, \mathcal{K}) .
+$$
+
+If the cone were a flat space of dimension $m$, only the directions that leave it would count. There
+are $d - m$ of those, and each adds 1 on average, so $D = d - m$. Read the other way round, a cone of
+any shape behaves like a flat space with $d - D$ dimensions.
+
+The next figure shows such a cone in two dimensions, with three possible answers. In the last step,
+look at how much each point adds to the average: nothing inside the cone, and more the farther
+outside it lies.
+
+<AlgoSteps figure={tinyConeFigure()} />
+
+Now count dimensions. The $N$ outputs together form one point in a space of $Nd$ dimensions. The
+weights can move this point in only $d^2$ directions. The region where all facts are right behaves like
+a space of dimension $N(d-D)$. Two flat spaces in general position share more than one point only if
+their dimensions add up to more than the whole space. Amelunxen et al. proved that the same count
+decides, almost always, whether a random flat space meets a cone:
+
+$$
+\begin{aligned}
+d^2 + N(d - D) &> Nd && \text{reachable outputs meet the region} \\
+d^2 - ND &> 0 && \text{subtract } Nd \\
+N &< \frac{d^2}{D} && \text{solve for } N
+\end{aligned}
+$$
+
+Our flat space is not fully random, because the same $W$ acts on every key. Whether the formula
+holds is therefore a question for an experiment. For 1,000 possible answers, $D$ comes out between
+7.0 and 7.6 at the sizes tested, about half of $2 \ln V = 13.8$. So training should roughly double
+the capacity. The next figure packs in more and more facts. Look at where recall starts to fall.
+
+<DataPlot {...trainingPlot} title="Training fills the matrix to the limit, then recall collapses" caption="Share of facts recalled as more are packed in, against the predicted limit of each matrix: 82, 140 and 302 facts for 24, 32 and 48 dimensions." />
+
+Trained matrices recall everything up to 0.9 of the limit and collapse beyond it. A matrix written
+in one pass has already lost almost half of its facts at 0.6 of the limit.
+
+How much is that per weight? Choosing one of 1,000 answers is worth $\log_2 1000 \approx 10$ **bits**. At
+the limit, $d^2$ weights hold $d^2 / D$ such choices, so each weight holds $\log_2(1000) / D$, which is
+1.3 to 1.4 bits. Published estimates for whole language models are of the same order:
+about 2 bits per weight (Allen-Zhu and Li) and 3.6 bits (Morris et al.).
+
+## The same memory inside GPT-2 XL
+
+GPT-2 XL is a language model from 2019 with 1.6 billion weights in 48 blocks. Each block contains
+a **multilayer perceptron** (MLP), and that MLP has the form of equation (1), with a switch $\phi$
+between the question and the answer:
+
+$$
+\operatorname{MLP}(x) = \sum_{i=1}^{6400} \phi(k_i \cdot x + b_i)\; v_i .
+$$
+
+Here $x$ is the current state of one word, a vector of 1,600 numbers. Each of the 6,400 neurons
+compares it with its own question $k_i$. If they match, the switch opens and the neuron adds its
+answer $v_i$ to the state. Geva et al. showed that these layers work as key–value memories.
+
+### Votes for Paris
+
+An answer vector can be read without running the model: score it against every word, and see which
+words it pushes up. The table lists the six neurons, out of 307,200, that add most to the score of
+"Paris" after *The Eiffel Tower is located in the city of*.
+
+| Neuron | Adds | Words that its answer vector favours most |
+|:--|--:|:--|
+| layer 39, no. 1421 | 9.3 | François, Ré, Hollande, Franç, France |
+| layer 33, no. 2608 | 4.1 | François, Ré, Qué, Jacques, Franç |
+| layer 38, no. 3056 | 3.4 | Copenhagen, Warsaw, Jakarta, Vienna, Brussels |
+| layer 36, no. 3791 | 1.7 | les, oyer, Jacques, Hollande, Les |
+| layer 40, no. 3210 | 1.4 | Indianapolis, Palo, Newport, Greenwich, Oslo |
+| layer 31, no. 5766 | 1.0 | Frankfurt, Johannes, Cheng, Kuala, Zurich |
+
+No single neuron holds Paris. It is not among the eight favourite words of any of the six. The
+strongest neuron favours French words, another favours capital cities, and Paris is where their votes
+overlap.<Sidenote>GPT-2 splits rare words into pieces, which is why some entries, such as "Franç", are not whole words.</Sidenote>
+
+### Where a fact is looked up
+
+**Causal tracing**, introduced by Meng et al., finds the layers that matter. Add noise to the
+subject's word vectors (*The Eiffel Tower*), so that the model loses the fact. Then put back the
+original outputs of a few neighbouring layers at one word, and see how much of the right answer's
+probability returns.
+
+<DataPlot {...tracePlot} title="Looked up in the middle, carried to the end" caption="Probability of the right answer that comes back when ten neighbouring sub-layers are restored. Mean of 37 facts." />
+
+Two places stand out. The MLPs around layer 16 matter at the last word of the subject: this is where
+the fact is looked up. Attention around layer 28 matters at the last word of the sentence: this is
+where the result is carried to the place that needs it. **Attention** is the same equation with the
+table written on the spot. Every earlier word supplies a key and a value, and the current word asks
+the question. ([From Grouped-Query Attention to Multi-Head Latent Attention](/blog/grouped-query-and-multi-head-latent-attention/)
+explains it in detail.)
+
+### Rewriting a fact
+
+If a fact is one outer product, one outer product should rewrite it. We look for a change $\Delta$
+that sends the question $k^*$ to a new answer $v^*$ and disturbs all other questions as little as
+possible:
+
+$$
+\min_\Delta\; \mathbb{E}\,\lVert \Delta k \rVert^2
+\quad \text{subject to} \quad (W + \Delta)\,k^* = v^* .
+$$
+
+The average $\mathbb{E}$ runs over the questions $k$ that the layer usually sees. Let
+$r = v^* - W k^*$ be the change needed in the output, so that the constraint reads
+$\Delta k^* = r$. Let $C = \mathbb{E}[k k^\top]$ be the matrix that records how questions overlap.
+First, write the disturbance in terms of $C$:
+
+$$
+\begin{aligned}
+\mathbb{E}\,\lVert \Delta k \rVert^2
+&= \mathbb{E}\,\operatorname{tr}\big(\Delta k\, k^\top \Delta^\top\big) && \lVert a \rVert^2 = \operatorname{tr}(a a^\top) \\
+&= \operatorname{tr}\big(\Delta\, \mathbb{E}[k k^\top]\, \Delta^\top\big) && \text{only } k \text{ varies} \\
+&= \operatorname{tr}\big(\Delta C \Delta^\top\big) && \text{definition of } C
+\end{aligned}
+$$
+
+Then solve it with a [Lagrange multiplier](/blog/convex-optimization-and-duality/#the-lagrangian-and-the-dual-problem)
+$\lambda$ for the constraint. A factor $\tfrac12$ in front keeps the derivative tidy and does not move
+the minimum.
+
+$$
+\begin{aligned}
+\mathcal{L} &= \tfrac12 \operatorname{tr}(\Delta C \Delta^\top) - \lambda^\top(\Delta k^* - r) && \text{objective minus multiplier times constraint} \\
+0 &= \Delta C - \lambda\, k^{*\top} && \text{derivative with respect to } \Delta \\
+\Delta &= \lambda\, k^{*\top} C^{-1} && \text{multiply by } C^{-1} \text{ from the right} \\
+r &= \lambda\,\big(k^{*\top} C^{-1} k^*\big) && \text{apply both sides to } k^* \text{ and use } \Delta k^* = r \\
+\Delta &= \frac{r\,(C^{-1} k^*)^\top}{k^{*\top} C^{-1} k^*} && \text{solve for } \lambda \text{ and insert it}
+\end{aligned}
+$$
+
+The best change is again an answer times a question. The answer is what is missing, $r$. The
+question is $C^{-1} k^*$, which is $k^*$ with its overlaps removed. If $C$ is replaced by the
+identity matrix, what remains is the plain writing rule. Meng et al. call this formula rank-one model
+editing (ROME). In code it is two lines:
+
+```python
+def rewrite(W, k, v, C):
+    """Send question k to answer v and disturb the others as little as we can."""
+    u = np.linalg.solve(C, k)             # the question with the overlap removed
+    return W + np.outer(v - W @ k, u) / (k @ u)
+```
+
+The figure applies it to the two facts from above. Here $C = \tfrac12 (k_1 k_1^\top + k_2 k_2^\top)$ has
+the rows $(0.68, 0.24)$ and $(0.24, 0.32)$, which gives $C^{-1} k_1 = (2, -1.5)$. To check this, multiply
+back: $0.68 \cdot 2 - 0.24 \cdot 1.5 = 1$ and $0.24 \cdot 2 - 0.32 \cdot 1.5 = 0$, which is $k_1$ again.
+Dividing by $k_1 \cdot C^{-1} k_1 = 2$ leaves the corrected question $(1, -0.75)$. Compare the output for
+question 2 in the last two steps.
+
+<AlgoSteps figure={tinyEditFigure()} />
+
+The same formula moves the Eiffel Tower to Rome in GPT-2 XL. There, $W$ is the matrix of all answers
+$v_i$ in layer 17, and the question $k^*$ is the list of that layer's 6,400 switch values at the last
+word of the subject, where the fact is looked up:
+
+| Prompt | Before | Corrected write | Plain write |
+|:--|:--|:--|:--|
+| The Eiffel Tower is located in the city of | Paris | Rome | Rome |
+| To see the Eiffel Tower, tourists travel to the city of | Paris | Rome | Rome |
+| The Eiffel Tower is in the heart of | Paris | Rome | Rome |
+| The Eiffel Tower is located in the country of | France | Rome (wrong) | Rome (wrong) |
+| The Louvre is located in the city of | Paris | Paris | Rome (wrong) |
+| The Colosseum is located in the city of | Rome | Rome | Rome |
+| The Space Needle is located in the city of | Seattle | Seattle | Seattle |
+
+The plain write also moves the Louvre, whose question overlaps that of the Eiffel Tower. Neither
+write is perfect: asked for the country, both say Rome instead of Italy. This landmark is the exception,
+though. In ten such edits with the corrected write, the country followed the city nine times.
+
+The same test on 37 facts, edited one at a time, shows what the correction is good for.
+
+<DataBars groups={editBars} title="37 facts rewritten in GPT-2 XL" caption="Share of answers that are as wanted after each edit. The 111 rewordings, three for each fact, were not used to make the edits." />
+
+Both writes change the fact every time and carry over to about three quarters of the rewordings.
+The correction protects the other facts: it cuts the average disturbance to other lookups in that
+layer from 21% to 7% of the size of the edit.
+
+## New knowledge: a rule costs less than a table
+
+Weights cannot create information. If facts are unrelated, a fact that was never shown is
+independent of all those that were, and no method can beat chance. But when facts share a hidden
+structure, the examples may already pin down the rest. What looks like new knowledge is the
+network working out what its examples imply.
+
+A small table shows both cases. Look at the second step, where one missing cell follows from three
+known ones, and then at the last step.
+
+<AlgoSteps figure={tinyTableFigure()} />
+
+Why seven cells? Each row and each column has one hidden number, which makes eight. Doubling all
+row numbers and halving all column numbers gives the same table, so one of the eight is free to
+choose, and seven remain. In general, an $n \times n$ table with $r$ **hidden factors** is a product
+$M = P Q^\top$, where $P$ and $Q$ have $n$ rows and $r$ columns. That is $2nr$ numbers. But
+$(PR)(QR^{-\top})^\top = P R R^{-1} Q^\top = M$ for every invertible $r \times r$ matrix $R$, so
+$r^2$ of them change nothing, and $2nr - r^2 = r(2n - r)$ remain. For few factors, this is far less
+than the $n^2$ cells.
+
+### Small weights mean few hidden factors
+
+Nobody tells a network to look for hidden factors. One that is large enough to memorize everything
+could stop there. In these experiments, the push comes from
+[weight decay](/blog/regularization/#weight-decay), a penalty on the squared size of all weights.<Sidenote>Even without a penalty, gradient descent leans towards few factors in networks like this one, and more strongly with more layers (Arora et al.).</Sidenote>
+
+Take a network with two layers $A$ and $B$ whose output is the table $M = A B^\top$. Many pairs give
+the same table. What does the cheapest one cost? Write $M = U \Sigma Y^\top$, the
+[singular value decomposition](/blog/matrix-decompositions/). The columns of $U$ and of $Y$ are
+perpendicular and of length 1. The diagonal of $\Sigma$ holds the **singular values**
+$\sigma_i \ge 0$, one for each independent factor of the table. Then
+
+$$
+\begin{aligned}
+\sum_i \sigma_i &= \operatorname{tr}(U^\top M Y) && \text{since } U^\top U = Y^\top Y = I \\
+&= \operatorname{tr}(U^\top A\; B^\top Y) && M = A B^\top \\
+&\le \lVert U^\top A \rVert\, \lVert Y^\top B \rVert && \text{Cauchy–Schwarz} \\
+&\le \lVert A \rVert\, \lVert B \rVert && \text{projecting cannot make a matrix larger} \\
+&\le \tfrac12 \big( \lVert A \rVert^2 + \lVert B \rVert^2 \big) && \text{since } (\lVert A \rVert - \lVert B \rVert)^2 \ge 0
+\end{aligned}
+$$
+
+Here $\lVert A \rVert^2$ is the sum of the squares of all weights that $A$ contains. So no pair costs
+less than the sum of the singular values. The pair $A = U\sqrt{\Sigma}$, $B = Y\sqrt{\Sigma}$ costs
+exactly that much, because each of the two has squared size $\sum_i \sigma_i$. In words: a penalty on
+the weights of two layers is a penalty on the singular values of the table they produce, and tables
+with few hidden factors are the cheap ones.
+
+To test this, a network with room for 100 factors sees part of a $100 \times 100$ table and must
+fill in the rest. **R²** measures the unseen cells: 1 is perfect, 0 is no better than always guessing
+the average, and below 0 is worse than that.
+
+<DataPlot {...completionPlot} title="Unseen cells become predictable, unless there is no rule" caption="Every network fits the cells it was shown. Dashed lines: predicted thresholds for 2, 5 and 10 hidden factors. Mean of 3 runs." />
+
+With 2, 5 or 10 hidden factors, the prediction gets close to perfect at about 9%, 20% and 35% of the
+table, which is where the theory puts the threshold. A little further on, the learned matrix has
+exactly 2, 5 or 10 factors, although it had room for 100. With a random table, the unseen cells never
+become predictable, not even when 80% is shown.<Sidenote>The thresholds use the dimension count from the memory limit again: the cells shown leave a flat space of tables that fit, and the true table is the cheapest one if this space misses the cone of cheaper directions. That is proved for random measurements, not for single cells. Counting alone, r(2n − r), would allow 4%, 10% and 19%.</Sidenote>
+
+### Watching a rule appear
+
+Now a rule that is not a simple product. A small network learns to add on a clock with 59 hours,
+where 0 comes after 58. So $37 + 45 = 82$ becomes $82 - 59 = 23$. This is
+[addition modulo 59](/blog/number-theory/#modular-arithmetic-and-multiplicative-structure). To the
+network, the numbers are only 59 arbitrary symbols. Its score for the answer $c$ is
+
+$$
+\text{score}(c) = \sum_{m=1}^{256} \big(A_{am} + B_{bm}\big)^2\, W_{cm} ,
+$$
+
+with 256 neurons, each of which owns one column in each of the three weight matrices. It is shown 35%
+of the $59 \times 59 = 3{,}481$ sums. Compare when the two curves rise.
+
+<DataPlot {...grokPlot} title="Memorized first, understood later" caption="Share of sums answered correctly during training. The steps are on a logarithmic scale." />
+
+By step 70 the network has memorized 99% of the sums it was shown, and it still gets nearly every
+other sum wrong. Then, with nothing left to learn from its examples, it changes. By step 780 it
+answers 99% of the sums it was never shown, and soon all of them. This delayed jump is called
+**grokking** (Power et al.).
+
+The next figure runs that trained network. Move the sliders, or let the figure pick a sum that was
+never shown. The bars are the network's scores. The three waves above them were found in its weights,
+and the next section explains them: they agree only at the right answer.
+
+<ClockNetwork a={37} b={45} title="The trained network, adding on a 59-hour clock" caption="Bars: score of each of the 59 possible answers. Waves: three of the 29 cosines in the weights, for 1, 4 and 10 waves around the clock." />
+
+### The rule, read from the weights
+
+What did the network find? Look at the 59 weights that one neuron uses for the first number, $a$ in
+the formula. They start as random numbers. After training they lie on a single cosine wave.
+
+<DataPlot {...neuronPlot} title="One neuron's weights before and after training" caption="The line is one cosine with five waves around the clock." />
+
+Almost all neurons do this. In 244 of the 256, all three weight vectors are waves of one frequency
+$w = 2\pi k / 59$, for some whole number $k$ of waves around the clock. Only their **phases** $x$, $y$
+and $z$ differ, which shift the waves sideways. Leaving out the heights of the waves,
+
+$$
+A_a = \cos(wa + x), \qquad B_b = \cos(wb + y), \qquad W_c = \cos(wc + z) .
+$$
+
+Nanda et al. first read such waves from a small transformer, and Gromov gave a formula for this kind
+of network. To see why waves can add, follow one neuron. Let $s = wa + x$ and $t = wb + y$. Two rules
+for cosines are needed: $\cos^2 s = \tfrac12 + \tfrac12 \cos 2s$, and the product rule
+$2 \cos s \cos t = \cos(s+t) + \cos(s-t)$. The neuron squares the sum of its two inputs:
+
+$$
+\begin{aligned}
+(\cos s + \cos t)^2
+&= \cos^2 s + \cos^2 t + 2 \cos s \cos t && \text{expand} \\
+&= 1 + \tfrac12 \cos 2s + \tfrac12 \cos 2t + 2 \cos s \cos t && \text{first rule, twice} \\
+&= 1 + \tfrac12 \cos 2s + \tfrac12 \cos 2t + \cos(s+t) + \cos(s-t) && \text{product rule}
+\end{aligned}
+$$
+
+The square has turned two separate waves into a wave in $s + t = w(a+b) + x + y$. This is the step
+that adds. The neuron then multiplies by its answer wave $\cos(wc + z)$. Suppose that
+$z = x + y$. The term with $s + t$ becomes
+
+$$
+\begin{aligned}
+&\cos(s+t)\cos(wc+z) \\
+&\quad= \tfrac12 \cos(s + t - wc - z) + \tfrac12 \cos(s + t + wc + z) && \text{product rule} \\
+&\quad= \tfrac12 \cos\big(w(a+b-c)\big) + \tfrac12 \cos\big(w(a+b+c) + 2x + 2y\big) && \text{insert } s, t \text{ and } z
+\end{aligned}
+$$
+
+The first part has no phase left. It is the same for every neuron of this frequency, so it adds up.
+Each of the other products keeps a phase, such as $2x + 2y$, $2x$ or $x - y$. The phases differ from
+neuron to neuron, so these parts cancel. What remains is
+
+$$
+\text{score}(c) \approx \sum_{k=1}^{29} g_k \cos\!\Big(\frac{2\pi k}{59}\,(a + b - c)\Big) ,
+$$
+
+where $g_k$ is the combined strength of the neurons with frequency $k$.<Sidenote>A neuron whose waves have heights α, β and ω adds αβω/2 to the strength of its frequency. The identities were checked with SymPy.</Sidenote>
+All waves peak together at $c = a + b$ on the clock, and nowhere else.
+
+The argument needs $z = x + y$, and this can be checked neuron by neuron. The line in the next figure
+is that prediction, not a fit. The neurons scatter around it by only ±0.03 radians (one standard
+deviation). Random phases would scatter by ±1.81.
+
+<DataPlot {...phasePlot} hover={false} title="The phase rule z = x + y holds in the trained weights" caption="One dot for each of the 244 neurons, in radians." />
+
+Why does the network use many frequencies? One wave is enough to put the highest score in the right
+place, but the neighbours of the right answer score almost as high. Adding all 29 waves makes a spike.
+Let $m = a + b - c$. For a wrong answer, $m$ is not a multiple of 59, and
+
+$$
+\begin{aligned}
+0 &= \sum_{k=0}^{58} e^{2\pi i k m / 59} && \text{59 equal steps around a circle add up to zero} \\
+&= 1 + \sum_{k=1}^{29} \big( e^{2\pi i k m / 59} + e^{-2\pi i k m / 59} \big) && \text{pair step } k \text{ with step } 59 - k \\
+&= 1 + 2 \sum_{k=1}^{29} \cos \frac{2\pi k m}{59} && e^{i\theta} + e^{-i\theta} = 2\cos\theta
+\end{aligned}
+$$
+
+So the 29 cosines add up to $-\tfrac12$ for every wrong answer, and to 29 for the right one.
+([Fourier Analysis and Sampling](/blog/fourier-analysis-and-sampling/) uses the same sum.)
+
+If this is the rule, nobody has to train it. Nine neurons with one frequency are enough, with $x$ and
+$y$ each at 0, 120 or 240 degrees. Every unwanted product contains $x$ or $y$ a number of times that
+is not a multiple of 3, so its values cancel exactly.
+
+```python
+p, w = 59, 2 * np.pi / 59
+t = np.arange(p)[:, None]                 # the 59 symbols
+thirds = np.arange(3) * 2 * np.pi / 3     # 0, 120 and 240 degrees
+x = np.repeat(thirds, 3)                  # nine neurons:
+y = np.tile(thirds, 3)                    # every pair of input phases
+A, B, W = np.cos(w * t + x), np.cos(w * t + y), np.cos(w * t + x + y)
+
+a, b = np.divmod(np.arange(p * p), p)     # all 3,481 sums
+score = (A[a] + B[b]) ** 2 @ W.T
+print((score.argmax(1) == (a + b) % p).sum())   # 3481
+```
+
+The live figure above can switch to these nine neurons. They get every sum right, but by a hair: the
+right answer scores 4.50 and its neighbours 4.47. The figure can also reduce the trained network to
+its waves. That takes six numbers for each of the 244 neurons: the whole number $k$, the heights of
+the three waves, and the phases $x$ and $y$. The phase $z$ need not be stored, because the rule gives
+it. So 1,464 numbers replace 45,312, and all 3,481 sums stay correct. The scores of the formula and
+of the trained network have a correlation of 0.999.
+
+This was not one lucky run. Nine more networks, each with a new random start and a new choice of sums
+to show, all arrived at the same rule. Every one of them answers all unseen sums. The scatter around
+the phase rule never exceeds ±0.05 radians, and the correlation with the formula never falls below
+0.998.
+
+### Why training gives up the table
+
+The network had already memorized its examples, so why did it change? Weight decay makes it pay for
+the size of its weights $w$. A fair comparison of two solutions needs equally clear answers. Call the
+lead of the right answer over the best wrong one the **margin**, and define the **price** as the
+squared size $\lVert w \rVert^2$ needed for a margin of at least 1 on every shown fact. Scaling all
+weights by $\alpha$ scales every score by $\alpha^3$, because a score is a square times one more
+weight. So a solution whose smallest margin is $\gamma$ has to be rescaled first:
+
+$$
+\begin{aligned}
+\alpha^3 \gamma &= 1 && \text{bring the smallest margin to 1} \\
+\alpha &= \gamma^{-1/3} && \text{solve for } \alpha \\
+\lVert \alpha w \rVert^2 &= \alpha^2 \lVert w \rVert^2 = \frac{\lVert w \rVert^2}{\gamma^{2/3}} && \text{the price}
+\end{aligned}
+$$
+
+Now train two networks. One gets true sums. The other gets just as many questions, but with random
+answers, so that only a table can fit them. Compare how the two prices grow.
+
+<DataPlot {...pricePlot} title="A table costs more with every fact; the rule levels off" caption="Price of fitting a given number of facts. Mean of 2 runs." />
+
+The curves part at about 700 facts. If the price drives the change, unseen sums should begin to come out
+right at the same point. They do:
+
+<DataPlot {...priceUnseenPlot} title="Unseen sums come out right once the rule is cheaper" caption="Share of never-shown sums answered correctly by the network that was given true sums." />
+
+This fits the account of Varma et al.: training drifts from the table to the rule because the rule
+gives the same scores for less weight.
+
+## Reasoning: one lookup feeds the next
+
+"The employer of the mother of Ada" takes two facts: who Ada's mother is, and where she works. The
+answer of the first lookup is the question of the second. Call Ada $h$, "mother of" $r_1$, the mother
+$b$, "employer of" $r_2$ and the final answer $t$. We will call $b$ the **middle answer**. When a
+model answers at once, both lookups must happen in a single pass through its layers:
+
+$$
+b = \operatorname{read}(W_{\text{low}};\, h, r_1), \qquad
+t = \operatorname{read}(W_{\text{up}};\, b, r_2) .
+$$
+
+The first lookup reads the lower layers and the second one the upper layers. These are two different
+matrices, and that is where the trouble starts.
+
+### What a chain needs
+
+A small transformer learns an invented world with 60 entities and 12 relations, so 720 random facts.
+It practises single facts and two-step questions, and it is never told the middle answer. About 8% of
+the facts are **isolated**: they are taught on their own, but never appear inside a two-step example.
+A person who knew both facts would combine them without trouble. Wang et al. found that transformers
+do not.
+
+Equation (1) says why. The upper layers contain only what training has written there, which is the
+facts that were used as a second step:
+
+$$
+W_{\text{up}} = \sum_{(b,\, r_2)\ \text{used as step 2}} v_t\; k_{b,\, r_2}^\top .
+$$
+
+For any other fact the matching term is missing, and reading returns only noise. So a silent chain
+needs three things:
+
+1. **One shared memory.** The second lookup must read the matrix that holds all facts.
+2. **An early first answer.** The middle answer must be ready when the second lookup starts.
+3. **A common code.** The vector of $b$ as an answer must match the vector of $b$ in a question.
+
+Each of them can be built into the network and switched on or off.<Sidenote>Shared memory: layers 3 and 4 reuse the weights of layers 1 and 2. Early answer: single facts must be answered after layer 2 of 4. Common code: one matrix both reads words in and scores answers.</Sidenote>
+Every network in the next figure knows all 720 facts. They differ in how they are wired. Start with
+all switches off, then look for the settings that repair both kinds of question with an isolated fact.
+
+<TwoStepWiring title="Which wiring can combine two facts it knows?" caption="Accuracy on two-step questions that were never in training. Bars: mean of two or three networks, each with its own world. Black lines: from the lowest to the highest." />
+
+The pattern follows the equation. Without a shared memory, questions with an isolated second fact stay
+at about 10% or below, because the upper layers never saw that fact. No condition repairs them alone; the
+best network with a single switch gets 6% of them. All three together repair both kinds. So does the
+plain wiring, if the network has practised writing the middle answer before the final one.
+
+A transplant shows which step fails in the plain network. Take the internal state that holds the
+middle answer from an ordinary question with the same middle answer, and paste it in after layer 2 of 4.
+
+<DataBars groups={transplantBars} title="Handing the plain network its middle answer" caption="Two-step questions answered correctly before and after the transplant. Mean of three networks." />
+
+If the first fact is isolated, this repairs almost everything. The second lookup worked all along and
+was only waiting for its question. If the second fact is isolated, it repairs nothing. The question
+arrives, but the fact is not in the upper layers.
+
+### The right fact, asked in the wrong code
+
+One wiring needs a closer look. With a shared memory and an early answer, but no common code, the
+network reads one memory twice, and that memory holds every fact. Yet its second lookup finds only 3%
+of the isolated second facts. (This is the mean of six networks. The switches above show three of them,
+with 2%.) For a single stored fact, the reading formula says
+
+$$
+\text{output} = v_t\, (k_{\text{asked}} \cdot k_{\text{stored}}) + \text{noise} .
+$$
+
+An answer comes back only as strongly as the question asked **matches** the question stored. The
+match can be measured inside the network. Here it is 0.14, where 1 is perfect. In the network with
+all three conditions it is 0.93.
+
+The question has two halves, the middle answer and the relation. The first pass leaves both in a
+different code from the one in which the fact was learned. The next figure puts them back into the
+original code between the two lookups, without any training.
+
+<DataBars groups={repairBars} title="Restoring the question brings the facts back" caption="Two-step questions answered correctly by networks without a common code, with parts of the question put back into its original code. Mean of six networks. Match: how well the question then fits the stored one." />
+
+Either half alone does little. Both together raise the match to 0.90, and the same networks now find
+88% of the isolated second facts. This was found on three networks and then confirmed on three new
+ones, which reached 85%, 86% and 93%. Two checks support the explanation. Putting back the wrong
+middle answer gives 3%. And in networks without a shared memory the same repair finds only about 2%,
+because the upper layers never stored the facts. Longer training is no substitute: after 2.5 times as
+many steps, one network without a common code still finds only 4%.
+
+### Released models
+
+Do released language models have the same trouble? Seven of them answered four kinds of two-step
+question. The first kind runs through a country, such as "the phone code of the country that contains
+Osaka". Text often contains such combinations. The other three are just as simple but hardly ever
+written down, such as "the capital of Japan starts with the letter …". Only questions whose two facts
+the model knows on their own are counted, so every miss is a failure to combine. Press et al. call
+the share of such misses the **compositionality gap**, and found that it did not shrink with size in
+the GPT-3 family. In the figure, compare the first column with the next three.
+
+<HeatTable head={releasedHead} rows={releasedRows} title="Answering at once is patchy, answering in steps is reliable" caption="Share of questions answered correctly at once, when both facts are known. The last column lets the model write the middle answer first. A dash: fewer than ten questions." />
+
+On the first kind, even Llama 3.2 1B gets 94%. On the other three, the four models below two
+billion weights never get more than 10%, which is guessing level. Size closes part of the gap: Qwen3
+8B gets 98% and 95% of the two kinds of letter question. But birth years stay at guessing level at
+every size, although the models know the years.<Sidenote>One possible reason: Qwen3 and Llama 3.2 write a year in pieces, so no single pass ever has to hold all of it. Yang et al. found a similar split in larger models: up to 80% of silent chains through a country succeed, but only 5% of those through a year.</Sidenote>
+In steps, all but GPT-2 XL get 95% to 100% right.
+
+Where does the silent chain break? Take 40 questions such as "the capital of Japan starts with the
+letter …" and look at the state at the last word after every layer. Matching it to 80 names, 40
+capitals and their countries, shows what the model has in mind. The same is done for the 26 letters.
+First the smaller of the two Llama models:
+
+<DataPlot {...insideSmall} title="Llama 3.2 1B mostly stays with Japan" caption="Share of 40 questions for which the state at the last word matches each name best, after each of the 16 layers." />
+
+Its state mostly stays with the country, and in 39 of 40 cases it answers with the first letter of the
+country: J for Japan. So here it is mostly the first step that fails. More time does not help. Biran et
+al. suggested putting a late state back into an earlier layer, so that the remaining layers run again.
+For this model, that moves the score only from 3% to 8%. The larger model gets further:
+
+<DataPlot {...insideLarge} title="Llama 3.2 3B moves on to Tokyo, then to T" caption="The same questions in a model of the same family with 28 layers and 2.6 times as many weights." />
+
+Here the capital takes over from the country and is there in all 40 questions by layer 25. The right
+letter follows a few layers later. When the question does not ask for the capital, the capital shows up
+in at most 3% of cases (dashed line). So this is a hidden first step, not a loose association.
+
+Practice probably matters. By the equation for the upper layers, a second lookup finds only facts that
+training has placed there. In the small networks practice was controlled. For released models this
+is an inference, because their training text is not available.
+
+### Why writing helps
+
+A written word goes back in at the first layer, as a fresh word in the code that the memory expects.
+This meets all three conditions at once. It also buys depth. One pass through $L$ layers allows at
+most $L$ of these lookups in a row, one in each MLP. Writing $T$ words allows up to $T \times L$, all
+from the same weights. That is the mechanical reason why step-by-step answers can solve problems that
+instant answers cannot. Feng et al. prove a version of this for arithmetic and equations.
+
+Writing is not a cure by itself. The model must also look back at the right word. On the rarely written
+questions, GPT-2 XL gets only 32% right even in steps, mostly because it takes the letter of the wrong
+name on the page.
+
+### A rewritten fact and its conclusions
+
+One question is still open. Are the silent answers about cities real chains, or memorized pairs such as
+"Eiffel Tower, French"? Editing can tell. Take 15 landmarks and move them, one at a time, to cities
+with a different country, language and currency. Each of the 30 moves is one outer product added to layer
+17 of GPT-2 XL, made with the formula from above. A memorized pair would survive the move. A chain would
+follow it.
+
+<DataBars groups={moveBars} title="The conclusions follow the rewritten fact" caption="Country, language and currency of 15 landmarks, answered at once by GPT-2 XL. In the lower two bars the landmark has moved, and only the new answers count as correct." />
+
+The answers follow. With only the city rewritten, the model gives the new country, language or currency
+in 97% of 88 cases, at once, and the old one in 1%. So for these questions it finds the city first and
+works out the rest from there.<Sidenote>The first bar is held down by American landmarks: 9 of 15 answers right, against 93% for the others. None was moved to America.</Sidenote>
+Stating the same move in the prompt works less well in this model: 58% new answers and 38% old ones. A
+likely reason is that a sentence in the prompt competes with the stored fact, while the edit replaces
+it.
+
+## How far to trust this
+
+Several predictions failed, and these failures shaped the explanation above:
+
+- Plain networks were expected to stumble only when the second fact is isolated. They also stumble when
+  the first one is, because its answer is not ready when the second lookup starts.
+- A shared memory with an early answer was expected to repair questions with an isolated first fact. It
+  repaired neither kind. The first explanation, that only the middle answer is in the wrong code, failed
+  as well.
+- An early answer alone was expected to repair nothing. It repairs most questions with an isolated first
+  fact, probably because separate upper layers can learn to read the answer code.
+- The smaller Llama was expected to find the capital too late to use it. It mostly never gets that far.
+- Conclusions were expected to lag behind an edited fact. They did not.
+
+And these are the limits:
+
+- **Released models differ in several ways at once.** Size, the number of layers and practice all seem to
+  matter for silent chains, and these tests cannot separate them. The largest model tested has 8.2
+  billion weights, far fewer than the largest in use.
+- **The edits were tested on easy conclusions.** Text often ties a city to its country, language and
+  currency. Cohen et al. found that edits often fail to reach other related facts.
+- **Tracing is not a map for editing.** Hase et al. found that the layer where a fact traces to does not
+  tell you which layer is best to edit.
+- **Two ways of learning are left out:** learning a task from examples in the prompt, and models trained
+  to reason with [reinforcement learning](/blog/reinforcement-learning-and-llm-alignment/).
+
+<details>
+<summary>How each experiment was run</summary>
+
+| Experiment | Setup |
+|:--|:--|
+| Capacity, one pass | Random unit vectors, 1,000 answers, $d$ from 32 to 256, 15 values of $N$, 6 seeds, but only 3 at $d = 256$ |
+| Capacity, trained | $d$ = 24, 32, 48; cross-entropy with Adam, up to 3,000 steps, 3 seeds; $D$ from 1,500 random points |
+| Tracing | GPT-2 XL, 37 facts it knows; noise of 3 standard deviations on the subject, 4 samples; 10 neighbouring sub-layers restored |
+| Edits | MLP output matrix of layer 17; $C$ from 60,000 tokens of WikiText-2 with a small ridge; $k^*$ averaged over 6 prefixes; $v^*$ found by gradient descent |
+| Table completion | $100 \times 100$ tables, two layers of width 100, Adam, 2,500 steps, weight decay lowered to almost zero at the end, 3 seeds |
+| Clock network | 59 symbols, 256 neurons, square activation, squared error, AdamW with learning rate 0.002 and weight decay 1, 7,000 steps |
+| Price | Same network with cross-entropy plus $\tfrac{\lambda}{2}\lVert w \rVert^2$ with $\lambda = 0.0002$, 2,500 steps, 2 seeds |
+| Two-step networks | 4 layers, 4 heads, 128 dimensions, AdamW with weight decay 1; 2,400 steps (plain 5,000, written 500); 3 seeds, 2 for single switches |
+| Moved landmarks | GPT-2 XL, 15 landmarks, 30 moves (two of three planned rounds); three worked examples in the prompt; questions counted only where the model knows the new city's country, language or currency |
+| Released models | First kind of question: 64 cities, each asked for the capital, currency, phone code and internet domain of its country. The others: 40 capitals, 40 cities and 40 people. Three worked examples in the prompt; questions left out where the first letter of the name in the question gives the answer away |
+
+</details>
+
+## Summary
+
+- Weights remember by **adding**. Training writes each fact as an outer product, an answer times a
+  question, and all facts share all weights. With $V$ possible answers, a $d \times d$ matrix holds
+  about $d^2 / (2 \ln V)$ facts after one pass. Training roughly doubles that.
+- One more outer product **rewrites** a fact, also inside GPT-2 XL. Removing the overlap with other
+  questions protects the other facts.
+- Weights generalize by **compressing**. They cannot create information, but a rule costs less weight
+  than a long table, so training gives up the table. The rule can then be read from the weights and
+  even written by hand.
+- Weights reason by **chaining**. The answer of one lookup becomes the question of the next. In a
+  single pass, that needs a shared memory, an early first answer and a common code. Writing the middle
+  answer down provides all three.
+- Silent chains in released models are patchy and improve with size. Written ones are reliable in all but
+  the oldest model tested.
+
+## References
+
+- Meng et al. (2022), [Locating and Editing Factual Associations in GPT](https://arxiv.org/abs/2202.05262): causal tracing and the rank-one edit.
+- Geva et al. (2020), [Transformer Feed-Forward Layers Are Key-Value Memories](https://arxiv.org/abs/2012.14913).
+- Nichani et al. (2024), [Understanding Factual Recall in Transformers via Associative Memories](https://arxiv.org/abs/2412.06538): proofs that capacity grows with the number of weights.
+- Allen-Zhu and Li (2024), [Physics of Language Models: Part 3.3, Knowledge Capacity Scaling Laws](https://arxiv.org/abs/2404.05405): 2 bits per weight.
+- Morris et al. (2025), [How much do language models memorize?](https://arxiv.org/abs/2505.24832): 3.6 bits per weight.
+- Amelunxen et al. (2013), [Living on the edge: Phase transitions in convex programs with random data](https://arxiv.org/abs/1303.6672): the dimension count for cones.
+- Arora et al. (2019), [Implicit Regularization in Deep Matrix Factorization](https://arxiv.org/abs/1905.13655).
+- Power et al. (2022), [Grokking: Generalization Beyond Overfitting on Small Algorithmic Datasets](https://arxiv.org/abs/2201.02177).
+- Nanda et al. (2023), [Progress measures for grokking via mechanistic interpretability](https://arxiv.org/abs/2301.05217).
+- Gromov (2023), [Grokking modular arithmetic](https://arxiv.org/abs/2301.02679).
+- Varma et al. (2023), [Explaining grokking through circuit efficiency](https://arxiv.org/abs/2309.02390).
+- Wang et al. (2024), [Grokked Transformers are Implicit Reasoners](https://arxiv.org/abs/2405.15071): isolated facts and the call for shared memory.
+- Biran et al. (2024), [Hopping Too Late](https://arxiv.org/abs/2406.12775): putting late states back.
+- Press et al. (2022), [Measuring and Narrowing the Compositionality Gap in Language Models](https://arxiv.org/abs/2210.03350).
+- Yang et al. (2024), [Do Large Language Models Perform Latent Multi-Hop Reasoning without Exploiting Shortcuts?](https://arxiv.org/abs/2411.16679)
+- Feng et al. (2023), [Towards Revealing the Mystery behind Chain of Thought](https://arxiv.org/abs/2305.15408).
+- Hase et al. (2023), [Does Localization Inform Editing?](https://arxiv.org/abs/2301.04213)
+- Cohen et al. (2023), [Evaluating the Ripple Effects of Knowledge Editing in Language Models](https://arxiv.org/abs/2307.12976).

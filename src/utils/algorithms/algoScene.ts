@@ -70,7 +70,14 @@ export interface PlotPanel {
 		thick?: boolean;
 		fill?: boolean;
 	}[];
-	points?: { x: number; y: number; t?: string; tone?: Tone }[];
+	points?: {
+		x: number;
+		y: number;
+		t?: string;
+		tone?: Tone;
+		/** Put the text on the left of the dot. */
+		left?: boolean;
+	}[];
 	rects?: {
 		x0: number;
 		y0: number;
@@ -90,6 +97,8 @@ export interface AlgoStep {
 	label: string;
 	note: string;
 	panels: Panel[];
+	/** Panels side by side instead of stacked; they wrap when there is no room. */
+	row?: boolean;
 }
 
 export interface AlgoFigure {
@@ -285,7 +294,7 @@ function drawPlot(p: PlotPanel): string {
 			`<circle cx="${f(X(q.x))}" cy="${f(Y(q.y))}" r="4.5" class="alg-dot ${q.tone ?? ""}"/>`,
 		);
 		if (q.t) {
-			const right = X(q.x) > W - 60;
+			const right = q.left || X(q.x) > W - 60;
 			out.push(
 				txt(
 					X(q.x) + (right ? -8 : 8),
