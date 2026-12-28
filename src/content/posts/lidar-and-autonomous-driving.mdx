@@ -1,15 +1,14 @@
 ---
-title: "Lidar and Autonomous Driving for Software Engineers"
-description: "A car gives us 60 laser returns. A pedestrian behind a van gives us none. Explore the street in 3D, turn the points into tensors, train a detector in PyTorch and see how a planner uses its predictions."
+title: "LiDAR and autonomous driving, from a laser pulse to the brakes"
+description: "A parked van hides a pedestrian. Move a car through a 3D replay, turn one laser echo into a point, train a small detector in Python and work out how much road it takes to stop."
 date: 2026-12-23
-updated: 2026-12-26
+updated: 2026-12-28
 tags: [Machine learning, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
-import LineChart from "../../utils/charts/LineChart.astro";
 import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
-import CameraGeometry from "../../utils/splatting/CameraGeometry.astro";
+import LidarLab from "../../utils/lidar/LidarLab.astro";
 import LidarGeometry from "../../utils/driving/LidarGeometry.astro";
 import LidarScan from "../../utils/driving/LidarScan.astro";
 import SweepAlign from "../../utils/driving/SweepAlign.astro";
@@ -18,104 +17,225 @@ import CenterTargets from "../../utils/driving/CenterTargets.astro";
 import LiftSplat from "../../utils/driving/LiftSplat.astro";
 import ToyDetector from "../../utils/driving/ToyDetector.astro";
 import PlannerExplorer from "../../utils/driving/PlannerExplorer.astro";
-import { expectedPoints } from "../../utils/driving/driving";
 import {
 	stackNodes, stackEdges, schemaNodes, schemaEdges, detectorNodes, detectorEdges,
-	fusionNodes, fusionEdges, uniadNodes, uniadEdges,
 } from "../../utils/driving/drivingFigures";
 
 ## Background
 
-You're debugging a self-driving car. In a replay, a pedestrian steps out from behind a parked
-van. You pause a moment earlier. The pedestrian is missing from the list of objects the car
-detected. Where would you put the first breakpoint?
+You're in the white car. Someone is about to step into the road from behind a parked van.
+From above you can see their orange jacket. The car's computer reports zero pedestrians.
+Did the software miss something?
 
-Start with the sensor recording. **Lidar** (light detection and ranging) measures distance
-using laser light. Each reflected pulse, or **return**, tells us where the beam hit a surface.
-In the simulated street below, 60 returns land on the car ahead. None land on the pedestrian.
+The cylinder on the roof sends out brief pulses of laser light. This way of measuring
+distance is called **LiDAR**, short for *light detection and ranging*. Each echo the
+sensor detects is a **return**. In this replay the blue car gives us 60 returns.
+The person gives us none.
 
-Move our car forward to 5 metres, then to 5.5 metres. Then put it back at zero and uncheck **Van**.
-The pedestrian stays in exactly the same place.
+Move the white car forward to **5 m**, then **5.5 m**. Watch where the gold lines end.
+We'll follow one return through the maths and the software, then come back to this
+spot to see whether the car has room to stop.
 
 <LidarGeometry mode="visibility" />
 
-At 5 m the count is still zero. At 5.5 m seven rays get through. Remove the van at the starting
-position and 20 get through. This is **occlusion**. An object closer to the sensor blocks its
-view of something farther away.<Sidenote>The simulation finds the first surface along each ray.
-The boxes show us the scene used to generate the data. The sensor supplies the dots. To keep
-the picture readable, each horizontal direction shows just one of the rays aimed at the person.</Sidenote>
+At 5 m the van still blocks every ray aimed at the person. Half a metre later, 47 rays
+would reach the person if the van were gone. The van catches 40 of them.
+That leaves $47-40=7$ hits. Press **Reset** and uncheck **Van**. Now the sensor picks
+up 20 hits on the person from the starting position.<Sidenote>The street is a simulation.
+We calculate the first intersection of each thin ray with simple boxes around the vehicles
+and pedestrian. The detailed bodies are there to help you read the scene. We draw one path
+per horizontal direction, but count every height. Moving the sensor changes how many
+rays line up with the person.</Sidenote>
 
-Now consider a second puzzle. The lidar hits the back of the car ahead at $x=11.7$ m.
-The training data says the car is at $x=14$ m. Both numbers are correct.
+This is **occlusion**. Something nearby hides something farther away. To see why it
+matters, imagine deleting the person from the starting scene. Every measured distance
+would stay the same. A program that gets only those distances has no way to tell which
+version of the street it's on.
 
-We'll use these two cases to follow a scan through preprocessing, a neural network and a
-planner. Along the way we'll [train a small detector on a CPU](#train-a-detector-on-a-cpu)
-and see which of the two problems more training can help with.
+There's a second puzzle. All 60 hits on the blue car land **11.7 m ahead**.
+The label in the recording puts the car at **14 m**. We'll find out how both
+numbers can be right. You can do the calculations with a school calculator in degree
+mode. The expandable sections and the [Python exercise](#train-a-detector-on-a-cpu)
+show how to implement them.
 
-## What runs in the car?
+## How far did the light travel?
 
-The car carrying the sensors is the **ego vehicle**. Its **pose** is its position and
-orientation. **Localisation** estimates that pose using measurements such as satellite
-positions, wheel motion and inertial readings. The route tells the car where to go.
+### Timing a pulse of light
 
-Here is one way to split up the rest of the software. Select a box to inspect its job.
+Start with a wall. A bicycle moving at 5 metres per second covers 5 metres every second.
+In 3 seconds it covers $5+5+5=15$ metres. Multiplying speed by time is a short way to
+do that addition. The same rule works for light.
 
-<div class="driving-diagram">
-<BoxDiagram
-	nodes={stackNodes}
-	edges={stackEdges}
-	grid={{ cellW: 128, gapX: 36, gapY: 22 }}
-	selected="perc"
-	title="From sensor readings to steering and braking"
-/>
-</div>
+Light travels about 30 cm in one **nanosecond** (ns), a billionth of a second.
+Call its speed $c$ and the time between sending a pulse and receiving its echo
+$\Delta t$. The Greek letter $\Delta$ means a change, so $\Delta t$ is the difference
+between two clock readings.
 
-Suppose we can now see the pedestrian. Each stage answers a different question.
+Press **Play pulse** or drag **Trip progress** to 50%. The dot has reached the wall.
+How far has it travelled by the time the clock on the tripod can register the echo?
 
-| Stage | Question | Example output |
-| --- | --- | --- |
-| **Perception** | What is here? | A person at the kerb, with a position and size |
-| **Tracking** | Is this the same person as before? | A stable ID and a history of positions |
-| **Prediction** | Where might they go? | Two possible paths, waiting and crossing |
-| **Planning** | Where should our car go? | A sequence of positions and speeds over time |
-| **Control** | How do we follow that plan? | Steering and brake commands adjusted as the car moves |
+<LidarLab mode="flight" equations />
 
-The planner's sequence is a **trajectory**. Two cars can take the same path along a lane
-and arrive at a crossing at different times. That difference is why the planner needs a
-trajectory with times attached.
+The **range** $R$ is the one-way distance along the beam. The light covers $R$ metres
+on the way out and another $R$ on the way back. Equate the two ways of counting metres
+and divide both sides by two.
 
-Look back at the first frame. If perception sends only a list of objects, planning gets the
-same entry for a clear pavement and a pavement hidden by a van. Both give an empty list of
-pedestrians. We'll come back to what else the planner needs.
+$$
+\begin{aligned}
+c\,\Delta t &= R + R \\
+             &= 2R \\
+R &= \frac{c\,\Delta t}{2}.
+\end{aligned}
+$$
 
-## What a lidar scan contains
+Round the clock reading to 80 ns and the speed to 0.30 m/ns. The nanoseconds cancel,
+leaving metres.
 
-### From a pulse to an array
+$$
+\begin{aligned}
+\text{round trip} &\approx 0.30 \times 80 \text{ m}\\
+                  &= 24 \text{ m}\\
+R &\approx 24/2 \text{ m}\\
+  &= 12 \text{ m}.
+\end{aligned}
+$$
 
-A pulsed lidar measures the round-trip travel time of light. A pulse that returns after
-80 nanoseconds has travelled about 24 m. Light covers about 0.30 m per nanosecond, so
-$80 \times 0.30 = 24$. Half the journey was the return trip. The surface is about 12 m
-away.<Sidenote>This **time of flight** example rounds the speed of light and ignores delays in the
-electronics. [How Wi-Fi and Lidar Make Waves](/blog/wifi-and-lidar-waves/) follows the pulse
-through the transmitter and receiver.</Sidenote>
+Move the wall to 24 m. The clock now reads about 160.11 ns. Doubling the distance
+doubles the travel time.<Sidenote>The lab uses the speed of light in vacuum,
+$0.299792458$ m/ns. We ignore the small slowdown in air and assume the electronics'
+delay has been removed. Only a tiny fraction of the emitted light comes back.
+The [pulse timing experiment](/blog/wifi-and-lidar-waves/#pulsed-lidar-information-in-the-arrival-time)
+shows how the receiver estimates the arrival time from that faint echo.</Sidenote>
 
-The sensor also knows the horizontal and vertical angles of the beam. They give the direction.
-Multiplying that unit direction by the range gives a 3D point relative to the sensor. We will
-use metres, with **x forward, y left and z up**. In the street diagrams the origin is on the
-ground, so we add the sensor's mounting height of 1.8 m to the vertical coordinate.
+### Two triangles give us a 3D point
 
-One rotation of a spinning lidar is a **sweep**. The collection of points is a **point cloud**.
-Drag the upper view to rotate it, then move across the strip below to trace a beam back to its
-return. Switch the colouring from **object** to **range** to hide the simulator's object labels.
+A distance alone leaves a puzzle. A wall 12 m ahead and a tree 12 m to your left
+give the same time. To tell them apart we also need the direction the laser faced.
 
-<LidarScan title="One sweep of the street in 3D and as a range image" />
+Put the start of three measuring tapes at the sensor. Let **x** measure forwards,
+**y** to the left and **z** upwards. A negative number means the opposite direction.
+The sensor records two angles. **Azimuth** $\theta$ is the turn left from straight
+ahead. **Elevation** $\phi$ is the tilt up from level.
 
-The strip is a **range image**. Each row is a laser beam at a particular elevation. Each
-column is a horizontal direction. The simulator tries $32 \times 360 = 11{,}520$ rays.
-Some miss everything within range. The point cloud keeps the hits.
+In the next diagram, set both angles to zero. Increase the azimuth to $30°$, then
+tilt the beam up by $10°$. The wall still lies 12 m ahead. Watch the length of the
+sloping beam change. Choose **Top view** to see the triangle underneath it.
 
-A few rows from the back of the lead car look like this. **Intensity** is a measure of the
-returned signal strength. Here the simulator assigns a constant to each surface.
+<LidarLab mode="angles" equations />
+
+Here's how to read the triangles. In a **right triangle** two sides meet at $90°$.
+The longest side, opposite that corner, is the **hypotenuse**. Pick one of the
+other angles. Of the two shorter sides, one runs alongside that angle and the other
+lies across from it.
+
+| Calculator key | What fraction of the hypotenuse? |
+| --- | --- |
+| Cosine, $\cos$ | Length alongside the angle divided by the hypotenuse |
+| Sine, $\sin$ | Length opposite the angle divided by the hypotenuse |
+
+If you double every length, the fractions stay the same. That's why a calculator
+needs only the angle to give you the fraction. Multiply by the hypotenuse to
+recover the length. For example, $\sin 30°=0.5$, so a 10 m beam tilted up $30°$
+rises $10\times0.5=5$ m.
+
+**First, look from the side along the beam's vertical slice.** The beam of length $R$
+is the hypotenuse. Its horizontal reach $h$ runs alongside the tilt angle. Its rise $z$
+is opposite. Multiply each ratio by $R$.
+
+$$
+\begin{aligned}
+\cos\phi &= h/R & h &= R\cos\phi \\
+\sin\phi &= z/R & z &= R\sin\phi
+\end{aligned}
+$$
+
+**Now look straight down.** The horizontal reach $h$ becomes the hypotenuse of the
+second triangle. Forward distance $x$ is alongside the turn and leftward distance $y$
+is opposite. This time multiply by $h$.
+
+$$
+\begin{aligned}
+\cos\theta &= x/h & x &= h\cos\theta \\
+\sin\theta &= y/h & y &= h\sin\theta
+\end{aligned}
+$$
+
+At the original settings the sensor measures about 14.07 m. We keep the full precision
+for the calculations and round each result to the nearest centimetre.
+
+$$
+\begin{aligned}
+h &= R\cos 10° \approx 13.86\text{ m}\\
+z &= R\sin 10° \approx 2.44\text{ m}\\
+x &= h\cos 30° \approx 12.00\text{ m}\\
+y &= h\sin 30° \approx 6.93\text{ m}.
+\end{aligned}
+$$
+
+The forward distance still comes out to 12 m. That's a useful check. Try turning
+right to $-30°$. Only the sign of $y$ changes.<Sidenote>These are signed distances.
+For negative angles, use the triangle to find the length and the direction to choose
+the sign. At zero tilt the rise is zero and the horizontal reach equals the range.</Sidenote>
+
+## What the car records
+
+### Follow one return into the point cloud
+
+Back on the street, freeze everything at the start of the replay. The roof sensor is
+1.8 m above the road. We want height **above the road**, so we add 1.8 m to the
+vertical result. Take one beam pointing almost straight ahead and slightly down.
+Its echo comes back after about 78.824 ns.
+
+| Step | Calculation | Result |
+| --- | --- | ---: |
+| Range | $0.299792458\times78.824/2$ | 11.815 m |
+| Horizontal | $R\cos(-8°)$ | 11.700 m |
+| Forward | $h\cos(0.5°)$ | 11.700 m |
+| Left | $h\sin(0.5°)$ | 0.102 m |
+| Above road | $1.8+R\sin(-8°)$ | 0.156 m |
+
+The beam hits the lower part of the blue car. Its range is a little longer than
+its forward distance because the beam slopes down. A collection of these positions
+is a **point cloud**.<Sidenote>This is column 179, beam 17, counting from zero.
+The table rounds the elevation from $-7.99968°$ and displays lengths to the nearest
+millimetre. The forward and horizontal distances differ by less than half a millimetre.
+I checked the simulated hits independently by intersecting the rays with the six
+faces of each box in NumPy.</Sidenote>
+
+One turn of a spinning sensor is a **sweep**. Drag the cloud to rotate it. The strip
+below is a **range image**. Each column represents one horizontal direction and each
+row a beam at a different elevation. Choose **Trace example** to find the exact
+return from the table. Move over the strip to explore other rays. Then change
+**beams** from 32 to 64 and check the pedestrian count.
+
+<LidarScan title="One frozen street, shown as 3D points and as rows of laser readings" />
+
+With 32 rows and 360 columns the sensor tries $32\times360=11{,}520$ rays.
+Of these, 10,470 hit something within 70 m. Doubling the rows gives the sensor more
+samples of the van. The pedestrian count stays at zero.
+
+<details>
+<summary>Turn an echo into a row of data in Python</summary>
+
+Python's trigonometric functions expect **radians**. One complete turn is $360°$
+or $2\pi$ radians. Dividing by 360 gives $\pi/180$ radians per degree.
+`radians` performs that conversion. The final entry in a typical row is **intensity**,
+a measure of the strength of the echo. The simulator assigns the blue car 0.5.
+
+```python
+from math import cos, radians, sin
+
+def point(ns, azimuth, elevation, height=1.8):
+    r = 0.299792458 * ns / 2
+    theta, phi = radians(azimuth), radians(elevation)
+    h = r * cos(phi)
+    return h * cos(theta), h * sin(theta), height + r * sin(phi)
+
+xyz = point(78.824, 0.5, -7.99968)
+assert tuple(round(q, 3) for q in xyz) == (11.700, 0.102, 0.156)
+```
+
+Here are three adjacent elevations in that column. They all hit the same vertical face.
 
 ```python
 # x forward, y left, z above ground, intensity
@@ -126,58 +246,69 @@ points = [
 ]
 ```
 
-Those three beams hit the same vertical face at different heights. The name "lead car"
-exists in the simulator. A real detector gets numbers and has to infer which points belong
-together.
+The coloured object names in the replay come from the simulator. The software has to
+infer those names from measurements. Switch **colour by** to **range** to remove
+that hint.
 
-### Why the dots thin out
+</details>
 
-At twice the distance, the horizontal gap between adjacent rays roughly doubles. So does
-the vertical gap. A flat surface facing the sensor gets half as many columns and half as
-many rows, or about one quarter of the hits. This estimate assumes evenly spaced beams,
-small angles, a clear view and a detectable reflection.<Sidenote>At range $R$, rays separated
-by a small angle $a$ in radians are about $Ra$ apart. Divide the target width by the horizontal
-gap and its height by the vertical gap. Multiplying those counts gives the estimate in the
-plot. Actual counts jump as whole beams miss the edge.</Sidenote>
+### Why a distant car gets fewer hits
 
-<LineChart
-	x={() => Array.from({ length: 121 }, (_, i) => 10 + i * 0.5)}
-	series={[
-		{ name: "car, 32 beams", fn: (r) => expectedPoints(r, 1.9, 1.6, 1 / 3, 41.34 / 31) },
-		{ name: "car, 64 beams", fn: (r) => expectedPoints(r, 1.9, 1.6, 1 / 3, 41.34 / 63) },
-		{ name: "person, 32 beams", fn: (r) => expectedPoints(r, 0.6, 1.75, 1 / 3, 41.34 / 31) },
-	]}
-	title="Expected returns by distance"
-	xLabel="distance (m)"
-	yLabel="returns"
-	height={250}
-	zoom
-/>
+Hold two pencils together at one end and spread the tips apart. Halfway along,
+the gap is half as wide as it is at the tips. Laser rays spread the same way.
+At twice the distance, a flat target facing the scanner covers roughly half as
+many columns and half as many rows. That leaves about $\tfrac12\times\tfrac12=\tfrac14$
+as many hits.
 
-This plot uses 1,080 columns per revolution, three times the horizontal sampling of the interactive scan. With 32 beams,
-the estimated count on a car's rear drops from about 56 at 20 m to 14 at 40 m. Extra beams
-help at a distance. More beams from the same place can still hit the same van.
+Imagine ten columns of six hits on the rear of the car. That's 60 hits. At twice
+the distance we might get five columns of three, or 15. This estimate assumes
+small, evenly spaced angles and good reflections. At the edges, shifting the aim a
+fraction of a degree can add or lose a whole column.
 
-A **camera** adds colour and texture, useful for reading a traffic light. A **radar** can
-measure how fast an object approaches or recedes along the line of sight using the Doppler
-shift. A pedestrian moving across that line can have almost zero radial speed while moving
-quickly across the road. Each measurement answers a specific question.
+### Two kinds of motion
 
-## Preprocessing a recorded drive
+Now let the car move. Suppose a street sign is 20 m ahead. Our car travels at
+10 m/s for 50 milliseconds. There are 1,000 milliseconds in a second, so that's
+$50/1000=0.05$ seconds. We move $10\times0.05=0.5$ m. The very same sign is
+now $20-0.5=19.5$ m ahead.
 
-### Build a training example
+A **coordinate frame** tells us where zero is and which way the axes point.
+Our car carries its frame with it. If we plot both readings as though they came
+from the same place, we get two signs. On a straight road we can subtract 0.5 m
+from every old forward coordinate. During a turn we also have to rotate the axes.
 
-A detector learns from pairs. The **input** is what the car could have observed by a chosen
-time. The **label** is the answer we want it to predict, such as the class, centre, size and
-heading of a car. Looking at later frames can help an annotator establish that answer. Feeding
-those frames to the detector would leak information it will never have on the road.
+Even **within one sweep** the car moves. In this slowed-down 0.1 s sweep it
+travels $15\times0.1=1.5$ m and turns $20\times0.1=2°$. The walls appear to bend.
+Switch on **compensate ego motion** to put each point where it belongs.
 
-[nuScenes](https://arxiv.org/abs/1903.11027) is a useful public dataset for seeing how this
-works. It records a lidar at 20 sweeps per second and six cameras at 12 images per second
-each. Only two moments per second have human annotations. Each such moment is a **keyframe**.
+<SweepAlign mode="deskew" title="A moving sensor looking at a stationary street" />
 
-Treat the data loader as a set of joins. Start at `sample_data` in the diagram and follow the
-arrows to the pose and calibration records.
+The **ego vehicle** is the car carrying the sensor. Its position and orientation together
+are its **pose**. Correcting each return with the pose at its own timestamp is called
+**deskewing**.
+
+**Between sweeps** we can gather more hits by combining scans. Set the count to one,
+then ten. The parked van stays sharp. Why does the blue car leave a trail?
+
+<SweepAlign mode="sweeps" title="Older points fade as the car ahead moves" />
+
+There are nine gaps between ten sweeps. At 20 sweeps per second, the oldest sweep
+is $9/20=0.45$ s old. In that time the blue car moves $9\times0.45=4.05$ m.
+We've corrected for our own motion. The other car really did move.
+
+A useful debugging test follows. If a parked van leaves a trail too, check the
+timestamps and poses. Keep the **age** of each point so the detector can tell
+older evidence from a fresh measurement.
+
+<details>
+<summary>Build a training example from a recorded drive</summary>
+
+A **label** is the answer we want the model to learn, such as a car's centre and
+size. In [nuScenes](https://arxiv.org/abs/1903.11027) a **keyframe** is one of
+the two moments per second with human annotations. The LiDAR records 20 sweeps
+per second. Pick the keyframe's LiDAR record and follow `prev` to get earlier
+ones. Feeding in later sweeps would give the detector information unavailable at
+the time of the decision.
 
 <div class="driving-diagram">
 <BoxDiagram
@@ -185,120 +316,144 @@ arrows to the pose and calibration records.
 	edges={schemaEdges}
 	grid={{ cellW: 144, gapX: 26, gapY: 30 }}
 	selected="data"
-	title="The nuScenes records behind one example. Arrows follow foreign keys."
+	title="Start at sample_data and follow the links for each reading"
 />
 </div>
 
-For a lidar detector, start at the keyframe's lidar record. Follow its `prev` links to
-collect earlier sweeps from the same scene. Join **each reading** to its own pose and to the
-**extrinsics**, the fixed rotation and translation from the sensor to the car. Join the
-keyframe to its annotated boxes separately.<Sidenote>The [nuScenes schema](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/docs/schema_nuscenes.md)
-stores box centres in global coordinates and sizes in width, length, height order. Our
-detector uses length, width, height. A silent swap gives the right centre and the wrong footprint.</Sidenote>
-
-The labels we keep affect what the model can learn. The [OpenPCDet nuScenes loader](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/datasets/nuscenes/nuscenes_dataset.py)
-can filter boxes by the number of lidar points they contain. The [recipe used here](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/tools/cfgs/dataset_configs/nuscenes_dataset.yaml)
-requires at least one. A fully hidden pedestrian like ours would supply no positive example
-for this detector, even if an annotator knew they were there.
-
-### Put the points in one coordinate frame
-
-A **coordinate frame** specifies the origin and axes used to describe a position. Consider
-a stationary post. At the previous sweep it was 20 m ahead of the sensor. Our car travels
-10 m/s for 50 ms, covering $10 \times 0.05 = 0.5$ m. The post is now 19.5 m ahead.
-Concatenating the raw sweeps would give the post two locations.
-
-For a straight road we could subtract 0.5 from each old x coordinate. A turning car also
-changes which way "forward" points. The general solution is to go through a fixed frame,
-such as the map. Here is a runnable NumPy version for one point. The same operation works
-on a batch of points arranged as columns.
+Join each record to its own pose and **calibration**, which describes where the
+sensor sits and which way it points on the car. Take the old point from the sensor
+to the car, then to the map. Undo the new car pose to express it relative to the
+car now. This example uses translation only.
 
 ```python
 import numpy as np
 
-# Each matrix maps car coordinates to world coordinates.
-old_pose = np.eye(4)
-new_pose = np.eye(4)
-new_pose[0, 3] = 0.5       # car moved forwards
+sensor_hit = np.array([20., 2., -1.])
+mount = np.array([0., 0., 1.8])
+old_car = np.array([0., 0., 0.])
+new_car = np.array([0.5, 0., 0.])
 
-mount = np.eye(4)          # sensor to car
-mount[2, 3] = 1.8          # roof height
-hit = np.array([20., 2., -1., 1.])
-
-old_car = mount @ hit
-world = old_pose @ old_car
-now_car = np.linalg.inv(new_pose) @ world
-np.testing.assert_allclose(now_car, [19.5, 2., 0.8, 1.])
+world = old_car + mount + sensor_hit
+now = world - new_car
+np.testing.assert_allclose(now, [19.5, 2., 0.8])
 ```
 
-The fourth component, 1, lets one matrix carry both a rotation and a translation. The inverse
-undoes the current car pose. For a box already labelled in world coordinates, start at
-`world`. Transform its centre and rotate its heading. A velocity is a vector, so only the
-rotation applies when changing axes.<Sidenote>These are ground-relative velocities expressed
-in the car's axes. To get motion relative to the car you must also account for the car's motion.
-The [nuScenes multi-sweep loader](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/python-sdk/nuscenes/utils/data_classes.py#L58-L132)
-uses one more inverse mount transform because it returns points in the reference sensor's frame.</Sidenote>
+For turns, use the [interactive coordinate frames](/demo/frames/) to see how
+rotating the axes changes a point's coordinates. The [nuScenes schema](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/docs/schema_nuscenes.md)
+stores labelled centres in map coordinates, so transform those too. Split training
+and evaluation data by drive before sampling frames. Otherwise nearly identical
+views of one junction can appear in both sets.
 
-### Two kinds of motion
+</details>
 
-**Within a sweep**, the sensor moves while it rotates. In this deliberately slow 100 ms
-sweep, our car moves $15 \times 0.1 = 1.5$ m and turns $20 \times 0.1 = 2$ degrees.
-Everything else is stationary. Toggle **compensate ego motion** and watch the walls.
+## How can a car be at 11.7 m and 14 m?
 
-<SweepAlign mode="deskew" title="Correcting a single sweep while the car turns" />
+We can now answer the second puzzle. Each point describes a **surface**.
+An **object detector** uses those points to estimate a **bounding box**, a
+rectangular box enclosing the whole vehicle. The label gives the position of its **centre**. How far is that
+from the surface we can see?
 
-This correction is called **deskewing**. It uses the pose at each return's timestamp, often
-interpolated from nearby poses. A single pose per sweep cannot correct motion *within* that
-sweep. Check whether your data already includes this correction and whether it provides
-per-point timing before applying it.
+Assume the blue car faces straight ahead and is 4.6 m long. Its centre is halfway
+between the rear and the front. Starting at the rear, walk half the length forwards.
 
-**Between sweeps**, we can use the same idea to collect more evidence at a distance. Now let
-the other cars move. Turn the sweep count down to one, then back up to ten. Compare the
-parked van on the right of the road with the car ahead.
+$$
+\begin{aligned}
+x_{\text{centre}} &= x_{\text{rear}} + L/2\\
+&= 11.7 + 4.6/2\\
+&= 11.7 + 2.3\\
+&= 14.0\text{ m}.
+\end{aligned}
+$$
 
-<SweepAlign mode="sweeps" title="Ten sweeps aligned to the latest car pose" />
+Stretch the blue car to **7.8 m**. Look at the dots on its rear, then at the
+orange square on the road. Each square here is 0.8 m on a side.
 
-Nine intervals separate ten sweeps. At 20 Hz the oldest sweep is $9/20=0.45$ s old.
-The van's surfaces line up. The lead car, travelling at 9 m/s, has moved
-$9 \times 0.45=4.05$ m. Its older points leave a trail even with perfect localisation.
+<LidarGeometry mode="centre" />
 
-Keep the **age** of each point in seconds. Now a model can distinguish an old hit on a
-moving car from a fresh hit on a long stationary object. A useful debugging rule follows.
-If the parked van also leaves a trail, check the poses and timestamps before tuning the model.
+The new centre is $11.7+3.9=15.6$ m. The scanner still measures the same 60 points.
+It sees only the back of the box. We supplied the length ourselves. A side view could help us measure it. In a single rear view a
+detector has to make an educated guess.
 
-### Batch variable-length scans
+### Turn an uneven list into a grid
 
-Discard invalid measurements, filter returns from the sensor vehicle and crop to the region
-the model covers. In our example the horizontal axes each run from $-51.2$ m up to, but
-excluding, $51.2$ m. We keep heights from $-5$ to $3$ m. The upper boundary is excluded to
-avoid a point indexing one cell beyond the array.
+How could a program learn to make that guess? Start with squared paper and look
+straight down. In this **bird's-eye view**, each square covers a fixed patch of road.
+Place each return in its square and write down the highest point in each pile.
+You now have an image whose pixels record height.
 
-A **tensor** is a multidimensional array. Each example now has a different number of rows,
-so one way to build a batch is to concatenate rows and prefix a scene index.
+To find the square, measure from the edge of the paper and divide by the square's
+width. Number the columns from zero. Column 0 contains the first width of paper,
+column 1 contains the next, and so on. A result of 78.625 means we're in column
+78, partway across it. The **floor** operation rounds down to that whole number.
+
+Use the grid from the diagram. It starts at $-51.2$ m on each axis. For the return
+at $(11.700,0.102)$ m, subtracting a negative number adds 51.2.
+
+$$
+\begin{aligned}
+\text{column position} &= (11.7+51.2)/0.8\\
+&=62.9/0.8\\
+&=78.625\\[3pt]
+\text{row position} &= (0.102+51.2)/0.8\\
+&=51.302/0.8\\
+&=64.1275.
+\end{aligned}
+$$
+
+So the point belongs in column 78, row 64. All 60 points together fill just
+**three squares** in column 78. Their counts, from row 63 to row 65, are 24, 24
+and 12. A square extended upwards through the height of the scene is called a **pillar**.
+
+One height per pillar hides useful information. A single high point and a stack of
+points from the ground up can have the same maximum. [PointPillars](https://arxiv.org/abs/1812.05784)
+learns several measurements, or **features**, for each pillar. Each feature gets its
+own layer of the image, called a **channel**.
+
+Step through the parked van below. At the table of four channels, read down column
+**ch 0**. The largest of the five heights is 2.233 m, rounded to millimetres.
+That's what gets written into this pixel in channel 0.
+
+<PillarSteps title="Group the points, take a maximum in each channel and fill the grid" />
+
+The illustration keeps five points per occupied pillar and uses four fixed rules
+so you can check the arithmetic. Taking a maximum means shuffling those same five
+points cannot change the result. Choosing a different five could change it.
+
+<details>
+<summary>Implement the grouping and check the shapes in a larger detector</summary>
+
+A **tensor** is a multidimensional array. When several scenes share one **batch**
+of examples, prefix each point with its scene number. Group by scene, row and
+column. Forgetting the scene number mixes returns from unrelated streets.
+
+The [OpenPCDet example](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/tools/cfgs/nuscenes_models/cbgs_dyn_pp_centerpoint.yaml)
+uses finer 0.2 m squares at the input. From $-51.2$ to $51.2$ m there are
+$102.4/0.2=512$ squares per side. The upper edge belongs outside the array.
 
 ```python
-# scene,     x,     y,     z, intensity, age in seconds
-batch = [
-    [0, 11.700, 0.102, 0.156, 0.50, 0.00],
-    [0, 11.250, 0.102, 0.156, 0.50, 0.05],
-    [1, 11.700, 0.102, 0.900, 0.20, 0.00],
-]
+from math import floor
+
+def pillar_key(scene, x, y):
+    if not (-51.2 <= x < 51.2 and -51.2 <= y < 51.2):
+        return None
+    # Round away binary floating-point noise at decimal cell edges.
+    def index(a):
+        u = round((a + 51.2) / 0.2, 10)
+        return min(511, floor(u))
+
+    col, row = index(x), index(y)
+    return scene, row, col
+
+assert pillar_key(0, 11.7, 0.102) == (0, 256, 314)
+assert pillar_key(1, 51.2, 0) is None
 ```
 
-These illustrative rows expose a bug that passes every shape check. The first and last
-points share horizontal coordinates but come from different drives. Leave the scene index
-out of a grouping key and one car gets a feature from somebody else's street.
-
-## Detector architecture
-
-We want a function that takes points and returns a list of **3D bounding boxes**. Each
-box describes an object's centre, length, width, height and **yaw**, its angle about the
-vertical axis. The detector also estimates a class, a confidence score and horizontal velocity.
-
-We'll combine a [PointPillars](https://arxiv.org/abs/1812.05784) encoder with a
-[CenterPoint](https://arxiv.org/abs/2006.11275) detection head. Follow the arrows down the
-right side of the diagram, then back to the left. Select a block to inspect its inputs and
-outputs. Shapes omit the batch dimension.
+On this finer grid, the 60 points occupy ten pillars with six points each.
+The [dynamic encoder](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/models/backbones_3d/vfe/dynamic_pillar_vfe.py)
+keeps all the points. To each point's five values $(x,y,z,\text{intensity},\text{age})$
+it appends three offsets from the mean point and three from the pillar centre.
+It applies shared learned layers and takes maxima across points. **Scatter** writes
+the resulting 64 numbers to `grid[scene, :, row, col]`.
 
 <div class="driving-diagram">
 <BoxDiagram
@@ -306,240 +461,117 @@ outputs. Shapes omit the batch dimension.
 	edges={detectorEdges}
 	grid={{ cellW: 132, gapX: 28 }}
 	selected="backbone"
-	title="The lidar detector, showing the output branches for cars"
+	title="Follow the dimensions through a pillar encoder and a centre detector"
 />
 </div>
 
-### Group points into pillars
-
-Imagine looking straight down on the street. In this **bird's-eye view** (BEV), one pixel
-covers a fixed patch of ground. A 4.6 m car covers the same length on the grid wherever it is.
-The number of measurements on it still falls with distance.
-
-Divide the ground into 20 cm squares. Extend each square vertically through the entire
-height range to make a **pillar**. One side of our grid spans $51.2+51.2=102.4$ m, so
-$102.4/0.2=512$ squares fit along it. Grouping the points is much like a SQL `GROUP BY`.
-
-```python
-from math import floor
-
-def pillar_key(scene, x, y):
-    col = floor((x + 51.2) / 0.2)
-    row = floor((y + 51.2) / 0.2)
-    return scene, row, col
-
-assert pillar_key(0, 11.7, 0.102) == (0, 256, 314)
-```
-
-For the first return, the continuous column is $(11.7+51.2)/0.2=314.5$. Rounding down
-gives 314. The row is 256. All 60 returns on the lead car occupy just ten pillars along
-that column, six points per pillar.
-
-What should we aggregate? We could store the maximum height in each pillar. That loses
-the distinction between a single high point and a vertical surface. A **pillar encoder**
-learns several useful aggregates at once.
-
-1. Append each point's offsets from the mean point in its pillar and from the pillar's centre.
-   These describe local shape even when the object moves across the grid.
-2. Apply the same small neural network to each point. Each output number is a **feature**.
-3. Take the maximum of each feature across the points in that pillar. Different points can
-   win different channels. Reordering the same set of points leaves every maximum unchanged.
-4. **Scatter** the vector into the grid at `[scene, :, row, col]`. Leave unoccupied cells zero.
-
-Step through the parked van below. At the maximum step, channel 0 simply picks the highest
-point. Click another populated square and see which point contributes to each channel.
-
-<PillarSteps title="A close-up of grouping, pooling and scattering at the van" />
-
-The illustration uses 0.8 m squares, keeps up to five points and uses four hand-picked
-features so we can inspect the arithmetic. The [dynamic pillar encoder](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/models/backbones_3d/vfe/dynamic_pillar_vfe.py)
-in our [reference configuration](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/tools/cfgs/nuscenes_models/cbgs_dyn_pp_centerpoint.yaml)
-keeps all points in each occupied pillar. It starts with five input values and six offsets,
-uses two learned layers and produces 64 channels.
-
-The result is an image-shaped tensor, `[B, 64, 512, 512]` for a batch of `B` scenes.
-A zero here means no feature was written. It says nothing about whether a car can drive
-through that patch.
-
-### How a surface becomes a centre
-
-Now we can solve the second puzzle. Every return on our simplified car lands at $x=11.7$ m.
-Averaging the points will always give 11.7 m. The car is 4.6 m long, so its centre lies
-another $4.6/2=2.3$ m ahead. That puts it at $11.7+2.3=14.0$ m.
-
-The **backbone** is the part of the network that lets nearby cells exchange information.
-A **convolution** slides the same set of weights over the grid. A $3\times3$ filter can
-combine each cell with its eight neighbours. Stack several layers and an output can depend
-on a patch large enough to include the back of a car several metres away. That patch is
-called its **receptive field**.
-
-The [2D backbone](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/models/backbones_2d/base_bev_backbone.py)
-uses progressively coarser grids to see more of the street. A **stride** of two means
-stepping two input cells between outputs, halving the number of cells along each axis.
-
-| Stage | Channels | Grid | Spacing |
-| --- | ---: | ---: | ---: |
-| Pillars | 64 | 512 × 512 | 0.2 m |
-| Block 1 | 64 | 256 × 256 | 0.4 m |
-| Block 2 | 128 | 128 × 128 | 0.8 m |
-| Block 3 | 256 | 64 × 64 | 1.6 m |
-
-Resize all three block outputs to $128\times128$ and give each 128 channels. Concatenating
-them gives $3\times128=384$ channels. This keeps local detail and wider context available
-at the same location. A shared convolution reduces those to 64 channels for the output layers.
-
-The next diagram uses this **0.8 m output grid**. It shows where the original returns and
-the target fall on that grid. Stretch the car to 7.8 m. Watch the blue points and the orange
-dot separately.
-
-<LidarGeometry mode="centre" />
-
-The rear stays at 11.7 m. The centre moves to $11.7+7.8/2=15.6$ m. These two vehicles give
-the same scan in our simulation. A network trained only on 4.6 m cars has a good reason to
-predict 14 m for both. Seeing a side face from a different viewpoint could distinguish them.
-Adding more examples of identical rear faces cannot.
-
-### Read a box from the grid
-
-A **head** turns the shared features into predictions for a particular task. For cars,
-the [CenterPoint head](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/models/dense_heads/center_head.py)
-writes two arrays over the same grid.
-
-- A **heatmap** gives one score per cell. Peaks are candidates for car centres.
-- A **regression** array predicts ten continuous values per cell. They describe the
-  centre's two fractional offsets, vertical position, three dimensions, two heading
-  components and two velocity components.
-
-During training we need to turn the labelled centre $(14.0,0.2)$ into the exact array entries
-we want the network to output. First subtract the origin and divide by the grid spacing.
-
-$$
-\begin{aligned}
-u &= (14.0 + 51.2)/0.8 \\
-  &= 65.2/0.8 = 81.5 \\
-v &= (0.2 + 51.2)/0.8 \\
-  &= 51.4/0.8 = 64.25
-\end{aligned}
-$$
-
-The integer parts pick **column 81, row 64**. The fractional parts give offsets
-$(0.5,0.25)$. Put a 1 in `heatmap[64, 81]`. The order flips because array indexing
-uses row first. The geometry diagrams print $(x,y)$, or column first.
-
-<CenterTargets title="Move the labelled centre across a cell boundary" />
-
-Try moving x from 14.3 to 14.4 m. The column advances by one and the offset wraps back
-to zero. The decoded position moves smoothly. For the original car we can run the inverse
-operation as a unit test.
-
-```python
-from math import isclose
-
-def metres(index, offset):
-    return -51.2 + (index + offset) * 0.8
-
-assert isclose(metres(81, 0.50), 14.0)
-assert isclose(metres(64, 0.25), 0.2)
-```
-
-The other values need decoding too. Exponentiating the predicted log dimensions keeps sizes
-positive. Storing heading as cosine and sine keeps $179°$ and $-179°$ close together.
-Use `atan2(sin_yaw, cos_yaw)` to recover the angle.
-
-During **inference**, when the trained model runs on new data, there is no labelled cell.
-Rank the heatmap peaks, look up the regression values at those locations and decode each box.
-**Non-maximum suppression** removes duplicate detections by keeping the higher-scoring box
-when two candidates overlap too much.
-
-## Training the detector
-
-### What counts as an error?
-
-A **loss** is a number the training code tries to reduce. Our detector can make two
-different mistakes. It might miss the car entirely, or it might find the car and get the
-geometry wrong. We give each mistake its own loss.
-
-**Heatmap loss.** Imagine predicting "background" everywhere. With one car on a
-$128\times128$ grid, that gets 16,383 of 16,384 cells right and misses the only object we
-care about. **Focal loss** reduces the contribution of easy examples so the many obvious
-background cells have less influence on training.
-
-The bright patch around the centre in the previous figure is a Gaussian, a bell-shaped
-bump. Only its peak counts as a positive. The surrounding values reduce the penalty for
-near misses. Here are the [per-cell penalties](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/utils/loss_utils.py)
-for our car, rounded after calculation.
-
-| Cell | Predicted score | Loss |
-| --- | ---: | ---: |
-| Centre, confidently missed | 0.1 | 1.8651 |
-| Centre, confidently found | 0.9 | 0.0011 |
-| Distant background | 0.9 | 1.8651 |
-| One cell from the centre | 0.9 | 0.1294 |
-
-<details>
-<summary>Reproduce the four loss values in Python</summary>
-
-```python
-from math import exp, log, log1p
-
-def focal(p, target):
-    if target == 1:
-        return -(1 - p)**2 * log(p)
-    return -(1 - target)**4 * p**2 * log1p(-p)
-
-# Radius 2 gives a five-cell window and sigma = 5 / 6.
-neighbour = exp(-1 / (2 * (5 / 6)**2))
-for p, y in [(0.1, 1), (0.9, 1), (0.9, 0), (0.9, neighbour)]:
-    print(round(focal(p, y), 4))
-```
-
-The last row uses a target of about 0.487. The factor $(1-y)^4$ reduces the penalty for
-a nearby prediction. The peak at $y=1$ has its own branch.
+The middle layers, or **backbone**, combine information from nearby cells. Each
+block steps two cells at a time, halving the width from 512 to 256, then 128,
+then 64. The model resizes the three outputs to 128 squares per side and gives
+each 128 channels. Joining them gives $3\times128=384$ channels.
+The output spacing is $102.4/128=0.8$ m, back to our diagram's grid.
 
 </details>
 
-**Box loss.** Read the ten regression channels at the *labelled* centre, even if the model's
-highest score is elsewhere. Penalise the absolute error in each channel. For example, if
-the x offset should be 0.5 and we predict 0.2, the error is 0.3 cells, or
-$0.3\times0.8=0.24$ m. Background cells have no target box and contribute no box loss.
+### Teach the detector where to put the centre
 
-The reference configuration adds the heatmap loss to 0.25 times the weighted box loss.
-This coefficient controls how strongly the geometry errors affect the update.<Sidenote>Check
-the channel order when reading the [loss weights](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/tools/cfgs/nuscenes_models/cbgs_dyn_pp_centerpoint.yaml).
-Here the two 0.2 weights apply to cosine and sine of yaw. The two velocity weights are 1.</Sidenote>
+Our input squares contain hits at column 78. Where should the detector put its answer?
+Apply the same grid calculation to the labelled centre $(14.0,0.2)$.
+
+$$
+\begin{aligned}
+u &= (14.0+51.2)/0.8\\
+  &=65.2/0.8\\
+  &=81.5\\
+v &= (0.2+51.2)/0.8\\
+  &=51.4/0.8\\
+  &=64.25.
+\end{aligned}
+$$
+
+Split each answer into a whole number and a fraction. The whole numbers pick
+**column 81, row 64**. The fractions place the centre halfway across that square
+and a quarter of the way up. These fractions are called **offsets**.
+
+[CenterPoint](https://arxiv.org/abs/2006.11275) uses a **heatmap**, a grid of scores
+where a peak marks a likely object centre. During training we put a 1 at the labelled
+centre cell. A separate array holds the offsets and other box measurements.
+Move **x** from 14.3 to 14.4 m and watch the column advance as the offset goes back to zero.
+
+<CenterTargets title="The outlined square gives the cell and the red dot gives the precise centre" />
+
+To get metres back, undo the steps in reverse. Add the offset, multiply by the
+square width and add the grid's starting position.
+
+$$
+\begin{aligned}
+x &= -51.2+(81+0.5)\times0.8\\
+  &= -51.2+81.5\times0.8\\
+  &= -51.2+65.2\\
+  &=14.0\text{ m}.
+\end{aligned}
+$$
+
+That's a useful unit test. Arrays usually put the row first, so look up
+`heatmap[64, 81]`. Swapping the two indices still gives a legal address, somewhere
+else on the road.
+
+## How the software learns
+
+The centre sits three columns beyond the hits. How can a calculation at column 81
+use data at column 78?
+
+A **neural network** is a chain of calculations with adjustable numbers called
+**weights**. A **convolution** slides a small window across the grid. At each
+position it multiplies the entries by the same set of weights and adds the products.
+For a one-row window with values $[0,2,4]$ and weights $[0.25,0.5,0.25]$, the
+result is $0+1+1=2$.
+
+A $3\times3$ window reaches one square in each direction. Stack two such layers
+and information can travel two squares. Four layers can reach four squares each
+way, a total width of $4+1+4=9$. That includes column 78 when the output is at 81.
+The patch of input that can influence one output is its **receptive field**.
+The script below uses four such layers, then predicts a centre score and two
+offsets at each square.
 
 ### Train a detector on a CPU
 
-<a href="/examples/lidar_centres.py" download="lidar_centres.py">Download lidar_centres.py</a> and run it with Python and
-PyTorch. It generates all the data locally. No dataset download or GPU is required.
+<a href="/examples/lidar_centres.py" download="lidar_centres.py">Download lidar_centres.py</a>.
+The script generates its own data. With Python installed, run these two commands
+in the download folder.
 
 ```bash
 python -m pip install torch
 python lidar_centres.py
 ```
 
-We can isolate the part of the task that puzzled us earlier. Given just the visible
-surfaces of **one** simulated car, where is its centre? Each scene places a 4.6 m long
-box at a random position, always facing forward. The simulator fires rays and keeps their
-first intersections with that box. It omits ground returns, clutter and other objects.
+Each training scene contains one car, always 4.6 m long and facing forward. We vary its
+position, fire rays and keep the first hits on the box. The script uses the highest
+point in each 0.8 m square. It crops the street to a $32\times32$ grid starting at
+$(0,-12.8)$ m, so the target moves to column 17, row 16 in this smaller array.
+The physical position stays the same.
 
-The script simplifies the full architecture in three places.
+A **loss** is a number that measures a mistake. Here we penalise a missed centre,
+a high score in the wrong place and inaccurate offsets. If the correct horizontal
+offset is 0.5 and the model predicts 0.2, the difference is $0.5-0.2=0.3$ squares,
+or $0.3\times0.8=0.24$ m.
 
-- **Input.** Keep the maximum height per 0.8 m square in a $32\times32$ crop. Our 60
-  returns occupy three cells. The origin of this crop is $(0,-12.8)$ m, so the car's
-  target is now column 17, row 16. Its fractional offsets stay the same.
-- **Network.** Four $3\times3$ convolution layers each produce 16 channels. Each layer
-  extends the receptive field by one cell on every side. Four layers give a
-  $1+2\times4=9$ cell span, enough to reach from the centre to the rear face.
-- **Output.** A final $1\times1$ layer produces three numbers per cell, a raw centre
-  score and two offsets. One car per scene means we can simply decode the highest score.
+<details>
+<summary>Read the training loop and see which cells contribute to the loss</summary>
 
-The training loop samples 16 scenes at a time. A **forward pass** computes the predictions.
-**Backpropagation** computes the gradient of the loss with respect to each weight.
-The **optimiser** uses those gradients to update the weights.
+Suppose the model called every cell background. With one centre on a $32\times32$
+grid it would get 1,023 of 1,024 cells right while missing the only car.
+**Focal loss** reduces the influence of easy background cells. Cells close to the
+true centre also receive a smaller background penalty. The script measures offset
+error only at the labelled centre, even when the highest predicted score is elsewhere.
+
+The script adds the heatmap loss to 0.25 times the offset loss. Suppose the
+heatmap loss is 0.6. If the two absolute offset errors are 0.3 and 0.1, the
+offset loss is $0.3+0.1=0.4$. The total loss is $0.6+0.25\times0.4=0.7$. The [larger detector](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/pcdet/models/dense_heads/center_head.py)
+also learns height, size, direction and velocity.
 
 ```python
-# Inside the training loop in lidar_centres.py
+# Inside main() in lidar_centres.py
 ids = torch.randint(len(train_x), (16,))
 optim.zero_grad()
 objective = loss(model(train_x[ids]), train_y[ids])
@@ -547,248 +579,239 @@ objective.backward()
 optim.step()
 ```
 
-Here is one CPU run with PyTorch 2.9.1, 512 training scenes and 128 separate validation
-scenes. The error is the median distance in the ground plane between the predicted and
-true centres across the validation set. The last column follows our original car alone.
+Each update selects 16 examples, clears the old gradients and runs the model.
+A **gradient** tells us how sensitive the loss is to small changes in the weights.
+`backward()` computes those gradients by tracing the calculation backwards, a process
+called **backpropagation**. The optimiser uses them in `step()` to adjust the weights.
 
-| Updates | Median error | Predicted centre (m) |
+At prediction time we take the highest score and read the offsets there. That shortcut
+works because the exercise guarantees one car per scene. A real detector needs to
+handle multiple peaks, suppress duplicates and allow an empty result.
+
+</details>
+
+I ran the script with PyTorch 2.9.1 on a CPU. It trained on 512 scenes and used
+128 other scenes for **validation**, a check on examples the model didn't train on.
+The middle column gives the **median** error, halfway through the sorted list of
+distances between predicted and true centres. The last column follows our blue car.
+
+| Updates | Median error | Predicted $(x,y)$ in m |
 | ---: | ---: | ---: |
 | 0 | 2.406 m | (11.23, 0.69) |
 | 30 | 0.806 m | (14.68, 0.40) |
 | 100 | 0.378 m | (14.06, 0.50) |
 | 300 | 0.321 m | (13.89, 0.35) |
 
-The model has learned to put the centre beyond the dots. Now read the two
-`assert_close` calls in the script. They compare the 4.6 m car with the 7.8 m vehicle
-from the diagram. The inputs agree to floating-point tolerance. The model returns the
-same x estimate of 13.89 m in both cases. For the longer vehicle the x error is
-$15.6-13.89=1.71$ m, despite the low validation error.
+Now consider the 7.8 m vehicle. The script's two `assert_close` checks show that both
+the raw hits and the height grid agree to floating-point tolerance. The model gives
+the same answer. This time its forward error is $15.6-13.89=1.71$ m.
 
-What did validation measure? Generalisation to new **positions**. Every training and
-validation vehicle had the same **length**. Testing a different length exposed an
-assumption shared by the data generator and the model.<Sidenote>The script sets the
-random seeds. Results can vary with the PyTorch build and CPU. The reference detector
-also learns size, heading and velocity. This exercise trains only centre localisation.</Sidenote>
+The model learned something useful about cars in new **positions**. Our validation
+set never asked it to handle new **lengths**. When a score sounds good, ask what
+the test set let the model take for granted.<Sidenote>The script fixes its random
+seeds. Different PyTorch builds or processors can give slightly different results.
+The scenes omit ground returns, clutter and other road users.</Sidenote>
 
-### What changes with real drives?
+### A second test for the detector
 
-Split whole scenes or drives into training and validation sets before sampling frames.
-Otherwise a model can train on a junction and get tested on the same junction half a
-second later. Report performance by distance, visibility and class. A single average
-can hide consistently poor results for pedestrians near parked vehicles.
+Even a correct centre can hide a bad prediction. Turn a rectangular box halfway
+around. It covers exactly the same patch of road, but its front now points the
+other way. The angle a vehicle faces in the road plane is its **yaw**.
 
-**Data augmentation** creates new training examples by transforming recorded ones.
-Mirror a scene across the forward axis and the car's y coordinate goes from 0.2 to
-$-0.2$ m. Its lateral velocity and yaw also change sign. Mirror the points alone and
-you have just taught the network to place a box on the wrong side of the road.
+This is a separate recorded experiment with several cars. Choose scene 1 and compare
+steps 0 and 900. Switch **Show headings** off, then on. The little circles mark the fronts.
 
-One practical test is to train on a single batch with augmentation disabled. Can the
-model memorise those examples? If it cannot, overlay decoded targets on the original
-points. Check the crop, axis order, heading units and loss masks before launching a
-long training run. Once the test passes, restore the training split and augmentation.
+<ToyDetector title="Compare predicted boxes with the labelled cars on a held-out street" />
 
-### Check which way the cars face
+At step 900 all seven cars have a predicted centre within 1 m. Four of the seven
+headings are wrong by more than $90°$. A planner that wants to know which way a
+vehicle might move needs more evidence.<Sidenote>The displayed mAP is **mean average
+precision**, a summary of detection quality across score thresholds and matching
+criteria. This recorded run uses simulated cars. The [nuScenes evaluation](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/python-sdk/nuscenes/eval/detection/README.md)
+also reports orientation and velocity errors separately.</Sidenote>
 
-For a scene with several cars, we need to measure both **precision**, the fraction of
-detections that are correct, and **recall**, the fraction of labelled objects found.
-Varying the confidence threshold trades one for the other. **Average precision** (AP)
-summarises that curve.
+## From a box to a braking decision
 
-[nuScenes detection evaluation](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/python-sdk/nuscenes/eval/detection/README.md)
-matches objects of the same class by horizontal centre distance. It averages AP over
-classes and distance limits of 0.5, 1, 2 and 4 m to get **mean average precision**
-(mAP). Heading and velocity errors are measured separately and contribute to the
-broader nuScenes detection score.
+A list of boxes describes a moment. Driving involves choosing what to do over
+the next few seconds. Follow the blue car through these stages of the software.
 
-Here is a separate, previously recorded run of a small pillar detector trained on 1,200
-simulated scenes. Unlike the CPU exercise, it predicts several boxes and their headings.
-Start with scene 1. Move from step 0 to 900, then compare the small circles marking the
-front of each predicted and labelled car.
+<div class="driving-diagram">
+<BoxDiagram
+	nodes={stackNodes}
+	edges={stackEdges}
+	grid={{ cellW: 128, gapX: 36, gapY: 22 }}
+	selected="perc"
+	title="Select a stage to see what it contributes to a driving decision"
+/>
+</div>
 
-<ToyDetector title="Four checkpoints of a multi-car detector on held-out synthetic scenes" />
-
-At step 900 in scene 1, all seven labelled centres have a prediction within 1 m.
-**Four of the seven headings are off by more than 90 degrees.** Turn off the heading
-markers and the outlines look convincing. Rotating a plain rectangular box by 180 degrees
-leaves exactly the same surfaces for a single sweep to measure.
-
-The validation mAP in the figure comes from the recorded single-class simulation. The
-per-scene counts use a fixed score threshold of 0.3 and a 1 m centre check. Neither number
-tells us whether the planner can trust the direction of travel. For that, look at tracks
-over time and evaluate velocity directly.
-
-## Adding cameras
-
-We have two ways to describe the same street. Lidar gives a sparse set of 3D locations.
-A camera gives a dense grid of pixels. **Sensor fusion** combines evidence from both.
-Before joining features, check that a point on the car lands on the right image pixel.
-
-### Project a point into an image
-
-Transform the point to the camera at the image timestamp. In this example camera
-coordinates are x right, y down, z forward. The **intrinsics** include focal lengths
-$f_x,f_y$ in pixels and the principal point $(c_x,c_y)$, where the optical axis meets
-the image plane.
-
-The side view below shows two similar triangles. The ratio of vertical displacement
-to depth is the same at the object and the image plane. Increase depth while holding
-height fixed and watch the projection approach the centre.
-
-<CameraGeometry mode="pinhole" title="A pinhole camera seen from the side" />
-
-The horizontal direction follows the same rule. For a point in front of the camera,
+**Perception** finds the blue car in the current observations. **Tracking** links
+it to earlier detections. Suppose its centre was at 14 m on a fixed map. Half a
+second later a detection appears at 18.5 m. Subtract the old position to find
+how far it moved, then divide by the elapsed time.
 
 $$
 \begin{aligned}
-(u-c_x)/f_x &= x/z \\
-u &= c_x + f_x(x/z) \\
-(v-c_y)/f_y &= y/z \\
-v &= c_y + f_y(y/z).
+\text{distance} &= 18.5-14=4.5\text{ m}\\
+\text{average speed} &= 4.5/0.5=9\text{ m/s}.
 \end{aligned}
 $$
 
-For example, a point 10 m forward and 1 m right projects 50 pixels right of the
-principal point when $f_x=500$ pixels, since $500\times1/10=50$.
-Discard points with non-positive depth before dividing. If the loader halves the image
-size, the 50-pixel offset becomes 25 pixels. Apply the resize and any crop to the
-projection too. Overlaying lidar points on the resized image catches this error quickly.
+That's a plausible match for a track already moving at 9 m/s. We used a fixed
+map because our own motion would change the distances measured from our roof.
 
-### Bring both sensors onto the same grid
+**Prediction** estimates where each road user may go. **Planning** chooses
+a **trajectory** for our car, a series of positions with times attached.
+**Control** adjusts steering, throttle and brakes to follow it. Timing matters.
+Two people can use the same crossing without meeting if they arrive at different times.
 
-The reverse direction is harder. An image pixel gives us a ray, and many 3D locations lie
-along that ray. [Lift, Splat, Shoot](https://arxiv.org/abs/2008.05711) predicts a
-distribution over possible depths for each image feature.
+<details>
+<summary>What can a camera or radar add?</summary>
 
-Suppose the feature has value 10 in one channel and the network gives two depths
-probabilities 0.7 and 0.3. **Lift** places values 7 and 3 along the ray. **Splat** adds
-each contribution to the ground cell under it. Increase the uncertainty below and watch
-the same evidence spread across more cells.
+A camera can show brake lights and lane paint. Radar can measure how quickly an
+object is approaching along the line of sight. A person walking across that line
+can have nearly zero approach speed. **Sensor fusion** combines evidence from
+several sensors.
 
-<LiftSplat title="Where one row of camera features lands in a bird's-eye view" />
+To line up a LiDAR hit with a camera image, express it relative to the camera
+when the shutter opened. Here $X$ points right and $Z$ points forwards.
+In a simple pinhole camera the ray makes two similar triangles, one reaching
+the object and one reaching the image. The ratio of sideways distance to depth
+is the same in both. Let $f$ be the focal length in pixels and $s$ the horizontal
+pixel displacement from the image's optical centre.
 
-[BEVFusion](https://arxiv.org/abs/2205.13542) builds a top view from each sensor.
-Its lidar branch uses **voxels**, small 3D cells that preserve separate height levels.
-A sparse 3D convolutional neural network (CNN) processes the occupied regions before
-folding the remaining height levels into channels.
+$$
+\begin{aligned}
+s/f &= X/Z\\
+s &= fX/Z\\
+  &= 500\times1/10\\
+  &= 50\text{ pixels}.
+\end{aligned}
+$$
 
-<div class="driving-diagram">
-<BoxDiagram
-	nodes={fusionNodes}
-	edges={fusionEdges}
-	grid={{ cellW: 136, gapX: 28, gapY: 30 }}
-	selected="fuse"
-	title="Camera and lidar features meet at the fusion layer"
-/>
-</div>
+So a point 1 m right and 10 m ahead lands 50 pixels right of centre. A point
+2 m right and 20 m ahead lands in the same image column. If both points are at
+camera height, they land on the very same pixel. Which distance should we
+assign to that pixel?
 
-In [this configuration](https://github.com/mit-han-lab/bevfusion/tree/326653dc06e0938edf1aae7d01efcd158ba83de5/configs/nuscenes/det/transfusion/secfpn/camera%2Blidar),
-both branches produce $180\times180$ grids. The camera contributes 80 channels and the
-lidar 256. Concatenate them to get 336 channels, then learn how to combine them with a
-convolution. For this to work, cell $[i,j]$ must cover the same patch of road in each
-branch. Matching tensor shapes alone cannot establish that.
+[Lift, Splat, Shoot](https://arxiv.org/abs/2008.05711) spreads the evidence from a
+pixel over possible depths. If a feature has value 10 and two depths have probabilities
+0.7 and 0.3, they receive $10\times0.7=7$ and $10\times0.3=3$. Add those contributions
+to their ground cells. Increase the depth uncertainty below and watch the spread.
 
-## From boxes to a driving decision
+<LiftSplat title="How a camera feature can contribute to several road cells" />
 
-### Track objects and predict their motion
+A system such as [BEVFusion](https://arxiv.org/abs/2205.13542) combines the resulting
+top view with LiDAR features. Before joining the arrays, check that the same row and
+column represent the same patch of road at the same time.
 
-Run the detector twice and you have two lists with no shared IDs. A **tracker**
-associates detections over time. First put both lists in a common, fixed coordinate
-frame. Suppose the lead car was at 14 m in that frame. Half a second later a detection
-appears at 18.5 m with velocity 9 m/s. Assuming constant velocity, it travelled
-$9\times0.5=4.5$ m. Rewinding gives $18.5-4.5=14$ m, a plausible match.
+</details>
 
-With several objects, restrict matches by class and distance, and assign each detection
-at most once. Keep unmatched tracks for a limited time to bridge short occlusions.
-A tracker can remember a person seen before they walked behind a van. In our opening
-case the person might never have been visible.
+### Can the white car stop in time?
 
-A **motion predictor** uses track histories, lane geometry and nearby road users to
-estimate several possible futures. A person at the kerb could wait or cross. Averaging
-those positions might put them in the road at a speed they never actually walk.
+Return to the first half-metre step where the pedestrian appeared, at 5.5 m.
+Remove the blue car so we can study the crossing alone. Draw a line across the road
+at the pedestrian's position, 13.5 m from our starting point.
 
-One training approach predicts several paths and a score for each. Compare each path
-with the subsequent recorded positions. Train the closest path to reduce its position
-error and the score branch to favour that path. At inference the planner can consider
-several alternatives. Even when one path matches the recording perfectly, the probability assigned to it can be wrong.
+The roof sensor has $13.5-5.5=8$ m to go. The white car is 4.6 m long and the
+sensor is over its centre. The front bumper is already $4.6/2=2.3$ m closer.
+That leaves **$8-2.3=5.7$ m** between the bumper and the line.
 
-### Compare possible trajectories
+Suppose the car is moving at 6 m/s. Allow 0.3 seconds for sensing, computation and
+the brakes to respond. During this **delay** the car keeps moving at the same speed.
+It uses $6\times0.3=1.8$ m before it begins to slow down.
 
-For a separate example, put a **visible** pedestrian 19 m ahead, 4 m to the right.
-Our car is travelling at 9 m/s. An oncoming car occupies the next lane. The planner below
-tries five lateral shifts and six accelerations, giving $5\times6=30$ trajectories over
-four seconds. It charges for getting close to other road users, losing progress and
-accelerating or shifting abruptly.
+Now suppose it loses 5 m/s of speed every second. This is a constant
+**deceleration** of $5\text{ m/s}^2$. To lose all 6 m/s takes $6/5=1.2$ s.
+Because the speed falls evenly from 6 to 0, the average speed during braking is
+halfway between them, $(6+0)/2=3$ m/s. Multiply by the time again.
 
-<PlannerExplorer title="How a simple cost function can choose a dangerous trajectory" />
+$$
+\begin{aligned}
+\text{braking distance} &= 3\times1.2\\
+                         &= 3.6\text{ m}\\
+\text{total distance} &= 1.8+3.6\\
+                      &= 5.4\text{ m}.
+\end{aligned}
+$$
 
-Leave the crossing probability at 5% and the safety weight at 10. The cheapest trajectory
-**accelerates** at 1 m/s². Move the time slider to 2 seconds. The car's speed has
-increased from 9 to 11 m/s. With constant acceleration its average speed is
-$(9+11)/2=10$ m/s, so it travels $10\times2=20$ m. The pedestrian crosses at 1.8 m/s
-in one of the two forecasts. At 2 seconds that puts them at
-$x=19$ m and $y=-4+1.8\times2=-0.4$ m. The two footprints overlap.
+Try **8 m/s** below. The blue strip shows how far the car goes during the delay.
+The orange strip shows the distance under braking. The dashed line stays fixed.
+The equation uses $v$ for speed, $\tau$ for the delay and $b$ for deceleration.
 
-Raise the weight to 100. The selected trajectory now brakes. The exercise exposes a flaw.
-The reward for getting farther down the road can outweigh the penalty for a possible
-collision. Adjusting a weight fixes this example without guaranteeing the next one.<Sidenote>The toy
-planner samples time every 0.25 s, uses simplified rectangular footprints and ignores
-proximity costs once our car has stopped. Its scores are for inspecting the algorithm,
-not estimating road safety.</Sidenote>
+<LidarGeometry mode="braking" />
 
-Return to the van. A planner that scores only known tracks has no pedestrian trajectory
-to check at all. One way to handle this is to pass along **visibility**. Along a ray,
-the sensor observed space up to the first hit. The space beyond the van is unknown.
-An [occlusion-aware planner](https://arxiv.org/abs/2107.02326) can consider someone emerging
-from that hidden region before a detector has a box for them.
+At 6 m/s the bumper stops just $5.7-5.4=0.3$ m before the line. At 8 m/s the
+delay uses $8\times0.3=2.4$ m. Braking takes $8/5=1.6$ s at an average of
+4 m/s, using another $4\times1.6=6.4$ m. The total is 8.8 m.
+The bumper passes the line by **3.1 m**.
 
-This is where the first breakpoint pays off. A missing detection with dozens of good
-returns calls for inspecting the detector. A missing detection with no returns calls
-for inspecting what the planner knows about the blind spot.
+Here's why the equation has a square in it. Braking takes $v/b$ seconds at an
+average speed of $v/2$. Add the distance during the delay to the distance under braking.
 
-### Train several stages together
+$$
+\begin{aligned}
+d_{\text{stop}} &= v\tau + \frac{v}{2}\times\frac{v}{b}\\
+                &= v\tau + \frac{v^2}{2b}.
+\end{aligned}
+$$
 
-Another design trains perception, prediction and planning together. In
-[UniAD](https://arxiv.org/abs/2212.10156), the camera encoder builds a shared top view.
-A **query** is a learned vector that carries information about an object or map element.
-The motion module can use those vectors and the shared features to predict future motion.
+Speed appears twice in the braking term. Double the speed and it takes twice as
+long to brake, at twice the average speed. That makes **four times the braking
+distance**. The delay distance only doubles.
 
-<div class="driving-diagram">
-<BoxDiagram
-	nodes={uniadNodes}
-	edges={uniadEdges}
-	grid={{ cellW: 132, gapX: 28, gapY: 20 }}
-	selected="plan"
-	title="UniAD shares learned features across tracking, mapping, motion and planning"
-/>
-</div>
+This calculation tests a line on a level road under idealised braking. It leaves
+out tyre grip changes, slope, measurement error and the space a moving person
+occupies. Even the 0.3 m margin says very little about safety. The useful question
+for the planner is how early to slow down **while the van still blocks the view**.
 
-The [planning head](https://github.com/OpenDriveLab/UniAD/blob/609ee083ea51c3521c323f1279dfc4cee0e60467/projects/configs/stage2_e2e/base_e2e.py)
-predicts six future positions for the ego vehicle. Training encourages agreement with
-the recorded driver's path and penalises overlap with other vehicles. The tracking and
-mapping tasks supply additional training signals.
+### What if the planner can see the pedestrian?
 
-However the planner is built, test it in **closed loop**. An **open-loop** replay feeds
-the next recorded frame even if the software chose to brake. In a closed-loop simulation,
-braking changes the next pose and therefore the next view past the van. The pedestrian
-may become visible later, from a different distance. [nuPlan](https://arxiv.org/abs/2106.11810)
-is a useful example of this distinction.
+In this separate simulation, a visible pedestrian stands 19 m ahead and 4 m to
+the right. They might wait or cross. Our car starts at 9 m/s. The planner tries
+five sideways shifts and six accelerations, giving $5\times6=30$ possible trajectories.
+Each gets a **cost**, a score that rises for close encounters, lost progress and
+abrupt manoeuvres. The planner picks the lowest cost.
+
+Leave the chance of crossing at 5% and the safety weight at 10. Move **time** to
+2 seconds. Look at the crossing forecast. Then raise the safety weight to 100.
+
+<PlannerExplorer title="What happens when a possible collision costs too little?" />
+
+At weight 10 the planner accelerates by 1 m/s each second. After two seconds
+its speed is $9+2=11$ m/s. Its average speed is $(9+11)/2=10$ m/s, so its
+centre moves $10\times2=20$ m. In the crossing forecast the person walks
+$1.8\times2=3.6$ m towards the lane. That puts them just $4-3.6=0.4$ m right
+of its centre line. The car's footprint overlaps the person's.
+
+At weight 100 the planner brakes. Changing the weight fixed this example.
+It gives no guarantee about the next street.<Sidenote>This teaching model checks
+rectangles every 0.25 s, scores proximity and ignores it once the car stops.
+A low cost has no interpretation as a probability of safe driving.</Sidenote>
+
+And in the original street, what would either weight do about a person who never
+appears in the list? There would be **no pedestrian trajectory to score**.
+
+One practical answer is to pass **visibility** to the planner. Along a ray the
+sensor has evidence about the space up to the first surface. Beyond the van the
+view is unknown. An [occlusion-aware planner](https://arxiv.org/abs/2107.02326)
+can consider someone emerging from that region and slow down before the first hit.
+
+Test that decision in **closed loop**. In a recorded replay, the next frame is
+fixed even if the software decides to brake. In a closed-loop simulation, braking
+changes the next camera and LiDAR positions. In the [opening scene](#background), check **Van**
+and move from 5.5 m back to 5 m. Half a metre changes seven returns into zero.
+That difference can change the next decision.
 
 ## Summary
 
-- A return locates a surface. The centre of an object and the contents of a blind spot
-  require different kinds of inference.
-- Align measurements by time and coordinate frame. A parked object that moves after
-  alignment is a useful test for a broken transform.
-- A pillar encoder groups points, a convolutional backbone gathers context and a centre
-  head turns that context into boxes. Test the round trip from metres to cells and back.
-- Evaluate the assumptions behind a training score. Our small model generalised to new
-  positions but made the same prediction for two different vehicle lengths.
-- Pass visibility and uncertainty to planning. Test how the next observation changes
-  after the vehicle acts.
+- Multiply the round-trip time by the speed of light and divide by two to find range. Two right triangles turn that range and the beam angles into a 3D position.
+- Align scans using the car's pose at each measurement. A moving object can still leave a trail.
+- A return locates a surface. Estimating a centre requires information about the object's size, which a single view can hide.
+- Keep track of hidden space. In the replay, waiting for the first return on a pedestrian can leave less road than the car needs to stop.
 
 ## References
 
-- [nuScenes](https://arxiv.org/abs/1903.11027) and the [dataset schema](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/docs/schema_nuscenes.md) describe the sensors, labels and timestamps.
-- [PointPillars](https://arxiv.org/abs/1812.05784), [CenterPoint](https://arxiv.org/abs/2006.11275) and the [OpenPCDet configuration](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/tools/cfgs/nuscenes_models/cbgs_dyn_pp_centerpoint.yaml) cover the detector and its training targets.
-- [Lift, Splat, Shoot](https://arxiv.org/abs/2008.05711) and [BEVFusion](https://arxiv.org/abs/2205.13542) describe the camera projection and fusion architectures.
-- [Pedestrian Emergence Estimation](https://arxiv.org/abs/2107.02326), [UniAD](https://arxiv.org/abs/2212.10156) and [nuPlan](https://arxiv.org/abs/2106.11810) cover hidden road users, joint training and closed-loop evaluation.
+- [nuScenes](https://arxiv.org/abs/1903.11027) and its [data schema](https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/docs/schema_nuscenes.md) describe the sensors, poses and annotations.
+- [PointPillars](https://arxiv.org/abs/1812.05784), [CenterPoint](https://arxiv.org/abs/2006.11275) and the [OpenPCDet configuration](https://github.com/open-mmlab/OpenPCDet/blob/233f849829b6ac19afb8af8837a0246890908755/tools/cfgs/nuscenes_models/cbgs_dyn_pp_centerpoint.yaml) describe the larger detector behind the grid examples.
+- [Pedestrian Emergence Estimation](https://arxiv.org/abs/2107.02326) and [nuPlan](https://arxiv.org/abs/2106.11810) cover hidden pedestrians and the evaluation of driving decisions.

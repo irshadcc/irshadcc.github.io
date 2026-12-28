@@ -272,6 +272,16 @@ export interface Pillar {
 	total: number;
 }
 
+// Decimal grid boundaries such as x = 13.6 m can land a few ulps below
+// their exact integer index. Keep floor and the sub-cell offset consistent.
+function cellCoordinate(position: number, origin: number, size: number) {
+	const u = (position - origin) / size;
+	const nearest = Math.round(u);
+	return Math.abs(u - nearest) <= 4 * Number.EPSILON * Math.max(1, Math.abs(u))
+		? nearest
+		: u;
+}
+
 /** Group points into pillars, keeping at most `cap` points per pillar. */
 export function pillarize(
 	points: readonly LidarPoint[],
@@ -280,8 +290,8 @@ export function pillarize(
 ): Pillar[] {
 	const map = new Map<number, Pillar>();
 	for (const p of points) {
-		const ix = Math.floor((p.x - g.x0) / g.size);
-		const iy = Math.floor((p.y - g.y0) / g.size);
+		const ix = Math.floor(cellCoordinate(p.x, g.x0, g.size));
+		const iy = Math.floor(cellCoordinate(p.y, g.y0, g.size));
 		if (ix < 0 || iy < 0 || ix >= g.nx || iy >= g.ny) continue;
 		const key = iy * g.nx + ix;
 		let q = map.get(key);
@@ -370,8 +380,8 @@ export function centerTarget(
 	y0: number,
 	cell: number,
 ): CenterTarget {
-	const fx = (bx.x - x0) / cell;
-	const fy = (bx.y - y0) / cell;
+	const fx = cellCoordinate(bx.x, x0, cell);
+	const fy = cellCoordinate(bx.y, y0, cell);
 	const ix = Math.floor(fx);
 	const iy = Math.floor(fy);
 	const radius = Math.max(

@@ -1,4 +1,4 @@
-// Two orthographic views for LidarGeometry.astro. Ray casting and labelling use
+// Street models and their SVG projections. Ray casting and labelling use
 // the same world coordinates as the other driving figures. The diagrams are
 // rendered once at build time and again in the browser when a control changes.
 import {
@@ -12,17 +12,17 @@ import {
 	street,
 } from "./driving.ts";
 
-type XYZ = [number, number, number];
-const [car, van, person] = ["lead car", "parked van", "pedestrian"].map(
+export type XYZ = [number, number, number];
+export const [car, van, person] = ["lead car", "parked van", "pedestrian"].map(
 	(name) => {
 		const box = street.find((b) => b.name === name);
 		if (!box) throw new Error(`Missing object ${name}`);
 		return { ...box, vx: 0, vy: 0 };
 	},
 );
-const rear = car.x - car.l / 2;
-const cell = 0.8;
-const origin = -51.2;
+export const rear = car.x - car.l / 2;
+export const cell = 0.8;
+export const origin = -51.2;
 const xyz = (p: LidarPoint): XYZ => [p.x, p.y, p.z];
 
 /** Freeze the scene, moving only the sensor. Match firings by ring and
@@ -66,13 +66,13 @@ export function carSample(length: number) {
 	};
 }
 
-function view(zoom: boolean, top: boolean) {
+function view(zoom: boolean, top: boolean, brake = false) {
 	const yaw = top ? 0 : zoom ? 0.55 : 0.35;
 	const tilt = top ? Math.PI / 2 : zoom ? 0.48 : 0.61;
-	const scale = zoom ? (top ? 55 : 51) : top ? 26 : 25;
+	const scale = brake ? 23 : zoom ? (top ? 55 : 51) : top ? 26 : 25;
 	const layers: string[] = [];
 	function project([x, y, z]: XYZ) {
-		const a = x - (zoom ? 15 : 7);
+		const a = x - (brake ? 13 : zoom ? 15 : 7);
 		const b = y - (zoom ? 0 : -2);
 		const u = Math.cos(yaw) * a - Math.sin(yaw) * b;
 		const v = Math.sin(yaw) * a + Math.cos(yaw) * b;
@@ -172,15 +172,31 @@ export function streetScene(distance: number, parked: boolean, top: boolean) {
 	}
 	v.dots(actual.filter((p) => p.obj !== 1).map(xyz), "ls-hits");
 	v.dots(actual.filter((p) => p.obj === 1).map(xyz), "ls-direct");
-	v.label([distance, 0, spec32.height], "Our lidar", top ? -35 : -29);
+	v.label(
+		[distance, 0, spec32.height],
+		`x = ${distance.toFixed(1)} m`,
+		top ? -35 : -29,
+	);
 	v.label([car.x, car.y, car.h], "Lead car", top ? -35 : -32);
 	if (parked) v.label([van.x, van.y, 0], "Parked van", 43);
 	v.label([person.x, person.y, 0], "Pedestrian", 32);
 	const blocked = rays.length - seen;
 	const note = blocked
-		? `The van intercepts ${blocked} of the ${rays.length} rays that would reach the pedestrian. Dashes show the blocked paths.`
-		: `All ${seen} rays to the pedestrian get through. The dots mark the surfaces the sensor can measure.`;
-	return { svg: v.svg(), note, metric: `${seen} returns on the pedestrian` };
+		? "The dashed paths show where the light would have gone without the van. The dots mark actual hits."
+		: "All the rays aimed at the pedestrian get through. The dots mark actual hits.";
+	return {
+		mode: "visibility" as const,
+		distance,
+		parked,
+		seen,
+		blocked,
+		actual,
+		fan: [...fan.values()],
+		svg: v.svg(),
+		note,
+		metric: "Pedestrian returns",
+		equation: `${rays.length} aimed − ${blocked} blocked = ${seen} hits`,
+	};
 }
 
 export function centreScene(length: number, top: boolean) {
@@ -206,7 +222,56 @@ export function centreScene(length: number, top: boolean) {
 	v.label([box.x, box.y - 1.1, 0], `Centre at ${box.x.toFixed(1)} m`, 31);
 	return {
 		svg: v.svg(),
-		metric: `Target cell (${ix}, ${iy})`,
-		note: `${points.length} returns occupy ${pillars.length} blue cells. The orange cell contains the labelled centre, ${(length / 2).toFixed(1)} m beyond the rear face.`,
+		mode: "centre" as const,
+		box,
+		points,
+		pillars,
+		target,
+		metric: "Centre = rear + L / 2",
+		equation: `${rear.toFixed(1)} + ${length.toFixed(1)} ÷ 2 = ${box.x.toFixed(1)} m`,
+		note: `${points.length} returns occupy ${pillars.length} blue cells. The orange cell (${ix}, ${iy}) contains the labelled centre, ${(length / 2).toFixed(1)} m beyond the rear face.`,
 	};
 }
+
+// Start at the first visible position in the half-metre replay. The reference
+// line is through the centre of the pedestrian, not the edge of a safety zone.
+export const start = 5.5;
+export const bumper = start + car.l / 2;
+export const available = person.x - bumper;
+export const deceleration = 5;
+
+export function brakeScene(speed: number, delay: number, top: boolean) {
+	const coast = speed * delay;
+	const brake = speed ** 2 / (2 * deceleration);
+	const stop = coast + brake;
+	const margin = available - stop;
+	const v = view(false, top, true);
+	v.tile(1, -6, 24, 8, "ls-road");
+	v.line([1, -2, 0], [25, -2, 0], "ls-divider");
+	v.solid({ ...car, x: start, y: 0 }, "ls-ego");
+	v.solid(van, "ls-vehicle");
+	v.solid(person, "ls-person");
+	v.tile(bumper, -0.65, coast, 1.3, "ls-input");
+	v.tile(bumper + coast, -0.65, brake, 1.3, "ls-target");
+	v.line([person.x, -5, 0], [person.x, 1.8, 0], "ls-shadow");
+	v.line([bumper + stop, -1, 0], [bumper + stop, 1, 0], "ls-ray");
+	v.label([bumper + stop, 1, 0], `Stop · ${stop.toFixed(1)} m`, -18);
+	v.label([person.x, -5.2, 0], `Line at ${available.toFixed(1)} m`, 28);
+	return {
+		mode: "braking" as const,
+		speed,
+		delay,
+		coast,
+		brake,
+		stop,
+		margin,
+		svg: v.svg(),
+		metric: "Stopping distance   d = vτ + v² / (2b)",
+		equation: `${speed} × ${delay.toFixed(1)} + ${speed}² ÷ ${2 * deceleration} = ${stop.toFixed(1)} m`,
+		note: `The bumper travels ${coast.toFixed(1)} m during the delay and ${brake.toFixed(1)} m while braking. It stops ${Math.abs(margin) < 1e-9 ? "on the line" : `${Math.abs(margin).toFixed(1)} m ${margin > 0 ? "before" : "past"} the line`}.`,
+	};
+}
+
+export type StreetFrame = ReturnType<
+	typeof streetScene | typeof centreScene | typeof brakeScene
+>;

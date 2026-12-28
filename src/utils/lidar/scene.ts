@@ -1,7 +1,7 @@
 // The camera can move independently of the instrument. Re-render only when
 // controls, animation or viewport change. All measurements use optics.ts.
 import * as T from "three";
-import { type Mode, fixed } from "./diagrams";
+import { type Mode, fixed, formula } from "./diagrams";
 import {
 	HEIGHT,
 	POST,
@@ -68,7 +68,7 @@ type Update = (a: number, b: number, tag: Tag, cloud: boolean) => void;
 const origin = v(0, 0, HEIGHT);
 const flat = v(WALL, 0, HEIGHT);
 
-function timeOfFlight(group: T.Group): Update {
+function timeOfFlight(group: T.Group, equations: boolean): Update {
 	const core = solid(cyan);
 	const aura = transparent(cyan, 0.32);
 	const rail = bar(group, aura, origin, flat, 0.049);
@@ -91,7 +91,7 @@ function timeOfFlight(group: T.Group): Update {
 		dot.scale.setScalar(0.115 * scale);
 		glow.scale.setScalar(0.24 * scale);
 		tag(origin, "LiDAR", 0, -36);
-		tag(end, `Wall · ${r} m`, 0, 28);
+		tag(end, equations ? `${formula.range} = ${r} m` : `Wall · ${r} m`, 0, 28);
 		tag(point, `${fixed(f.elapsed)} ns`, 0, -30);
 	};
 }
@@ -147,7 +147,7 @@ function edge(group: T.Group): Update {
 	};
 }
 
-function triangles(group: T.Group): Update {
+function triangles(group: T.Group, equations: boolean): Update {
 	const floor = triangle(group, transparent(0x2875bf, 0.34));
 	const slice = triangle(group, transparent(0x11bcbd, 0.28));
 	const beam = bar(group, solid(cyan), origin, flat, 0.045);
@@ -199,10 +199,24 @@ function triangles(group: T.Group): Update {
 					6,
 				),
 		);
-		tag(origin.clone().lerp(edge, 0.58), "x · 12 m", 0, 22);
+		tag(
+			origin.clone().lerp(edge, 0.58),
+			equations ? formula.x : "x · 12 m",
+			0,
+			22,
+		);
 		tag(origin.clone().lerp(end, 0.44), `R · ${fixed(p.range)} m`, 0, -25);
-		if (a !== 0) tag(edge.clone().lerp(q, 0.5), `y · ${fixed(p.y)} m`, 10, 22);
-		if (b !== 0) tag(end, `z · ${fixed(p.z)} m`, 0, -22);
+		if (a !== 0)
+			tag(
+				edge.clone().lerp(q, 0.5),
+				equations ? formula.y : `y · ${fixed(p.y)} m`,
+				equations ? 30 : 10,
+				equations ? -6 : 22,
+			);
+		if (b !== 0)
+			tag(end, equations ? formula.z : `z · ${fixed(p.z)} m`, 0, -22);
+		if (equations && a !== 0 && b !== 0)
+			tag(origin.clone().lerp(q, 0.65), formula.h, 0, 5);
 	};
 }
 
@@ -249,6 +263,7 @@ export function createView(
 	canvas: HTMLCanvasElement,
 	labels: HTMLElement,
 	mode: Mode,
+	equations = false,
 ) {
 	const context = canvas.getContext("webgl2", {
 		antialias: true,
@@ -300,7 +315,7 @@ export function createView(
 	const guide = new T.Group();
 	scene.add(yard, guide);
 	const preset = views[mode];
-	const draw = preset.draw(guide);
+	const draw = preset.draw(guide, equations);
 	const focus = v(0, 0, 0);
 	let yaw = preset.yaw;
 	let pitch = preset.pitch;

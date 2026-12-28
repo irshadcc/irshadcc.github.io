@@ -1,10 +1,17 @@
-import { type Mode, projection, readouts, waveform } from "./diagrams";
+import {
+	type Mode,
+	projection,
+	readouts,
+	waveform,
+	workedEquations,
+} from "./diagrams";
 import type { createView } from "./scene";
 
 export function attach(fig: HTMLElement) {
 	const mode = fig.dataset.view as Mode;
 	const [first, second] = fig.querySelectorAll<HTMLInputElement>("input");
 	const fields = fig.querySelectorAll<HTMLDivElement>(".ll-values div");
+	const steps = fig.querySelectorAll<HTMLDivElement>(".ll-equations div");
 	const canvas = fig.querySelector("canvas");
 	const labels = fig.querySelector<HTMLElement>(".ll-labels");
 	const svg = fig.querySelector<SVGElement>(".ll-fallback");
@@ -35,6 +42,16 @@ export function attach(fig: HTMLElement) {
 		for (const [i, [name, value]] of readouts(mode, a, b).entries()) {
 			setText(fields[i].firstElementChild, name);
 			setText(fields[i].lastElementChild, value);
+		}
+		if (steps.length) {
+			for (const [i, [, , expression, result]] of workedEquations(
+				mode,
+				a,
+				b,
+			).entries()) {
+				setText(steps[i].children[2], expression);
+				setText(steps[i].lastElementChild, result);
+			}
 		}
 		if (plot) plot.innerHTML = waveform(a, b);
 		if (!view) svg.innerHTML = projection(mode, a, b);
@@ -130,7 +147,7 @@ export function attach(fig: HTMLElement) {
 			observer.disconnect();
 			try {
 				const { createView } = await import("./scene");
-				view = createView(canvas, labels, mode);
+				view = createView(canvas, labels, mode, steps.length > 0);
 				if (!view) {
 					fallback();
 					return;

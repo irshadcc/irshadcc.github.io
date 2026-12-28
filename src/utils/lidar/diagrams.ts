@@ -1,9 +1,48 @@
 // Compact, server-renderable projections also used when WebGL is unavailable.
 // Only numeric control values and fixed strings go into the SVG markup.
+import { C_LIGHT } from "../waves/waves.ts";
 import { WALL, flight, mixedEcho, scanPatch, wallHit } from "./optics.ts";
 
 export type Mode = "flight" | "edge" | "angles" | "scan";
 export const fixed = (v: number, n = 2) => v.toFixed(n);
+
+// The labels in the 3D view and the worked examples share the same notation.
+export const formula = {
+	range: "R = c Δt / 2",
+	h: "h = R cos φ",
+	z: "z = R sin φ",
+	x: "x = h cos θ",
+	y: "y = h sin θ",
+};
+
+export function workedEquations(mode: Mode, a: number, b: number) {
+	if (mode === "flight") {
+		const { roundTrip } = flight(a, b);
+		return [
+			[
+				"Range",
+				formula.range,
+				`≈ ${C_LIGHT / 1e9} m/ns × ${fixed(roundTrip)} ns / 2`,
+				`≈ ${fixed(a)} m`,
+			],
+		];
+	}
+	if (mode !== "angles") return [];
+	const p = wallHit(a, b);
+	// Keep enough digits to reproduce each result to the nearest centimetre.
+	const project = (
+		length: number,
+		fn: string,
+		angle: number,
+		value: number,
+	) => [`≈ ${fixed(length, 5)} m × ${fn}(${angle}°)`, `≈ ${fixed(value)} m`];
+	return [
+		["Horizontal", formula.h, ...project(p.range, "cos", b, p.horizontal)],
+		["Up", formula.z, ...project(p.range, "sin", b, p.z)],
+		["Forward", formula.x, ...project(p.horizontal, "cos", a, p.x)],
+		["Left", formula.y, ...project(p.horizontal, "sin", a, p.y)],
+	];
+}
 
 export function readouts(mode: Mode, a: number, b: number) {
 	switch (mode) {
