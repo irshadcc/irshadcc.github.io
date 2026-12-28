@@ -11,7 +11,12 @@ import { mlir } from "./src/utils/mlir/shikiMlir";
 export default defineConfig({
 	site: "https://irshadcc.github.io",
 	output: "static",
-	integrations: [mdx(), sitemap()],
+	integrations: [
+		// Turn static HTML in posts (mostly KaTeX) into strings. Without this every formula becomes
+		// JavaScript that the bundler has to parse, and the build needs more than 6 GB of memory.
+		mdx({ optimize: true }),
+		sitemap(),
+	],
 	markdown: {
 		// remark/rehype pipeline so we can render $inline$ and $$block$$ math with KaTeX.
 		processor: unified({ remarkPlugins: [remarkMath], rehypePlugins: [rehypeKatex] }),
