@@ -64,7 +64,7 @@ equation number.
 
 ## Part 1: foundations
 
-- [ ] **Ch. 1. Introduction** — slug `deep-learning-introduction`
+- [ ] **Ch. 1. The Deep Learning Revolution** — slug `deep-learning-introduction`
   *Depends on: none.*
   Learning from data, polynomial curve fitting, training, validation and test sets,
   overfitting, and the bias–variance trade-off.
