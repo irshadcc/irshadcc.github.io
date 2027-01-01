@@ -55,7 +55,7 @@ equation number.
 
 ## Status
 
-- Done: ch. 2 (`probability-foundations`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`),
+- Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`),
   ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
@@ -64,7 +64,7 @@ equation number.
 
 ## Part 1: foundations
 
-- [ ] **Ch. 1. The Deep Learning Revolution** — slug `deep-learning-introduction`
+- [x] **Ch. 1. The Deep Learning Revolution** — slug `deep-learning-introduction` (done: `/blog/deep-learning-introduction/`)
   *Depends on: none.*
   Learning from data, polynomial curve fitting, training, validation and test sets,
   overfitting, and the bias–variance trade-off.
