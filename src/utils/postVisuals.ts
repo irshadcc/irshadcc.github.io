@@ -42,6 +42,7 @@ export type DiagramKind =
 	| "attention-links"
 	| "message-graph"
 	| "mixture-clusters"
+	| "latent-decoder"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -177,6 +178,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"transformers-attention": { mode: "diagram", kind: "attention-links" },
 	"graph-neural-networks": { mode: "diagram", kind: "message-graph" },
 	"discrete-latent-variables": { mode: "diagram", kind: "mixture-clusters" },
+	"continuous-latent-variables": { mode: "diagram", kind: "latent-decoder" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {
