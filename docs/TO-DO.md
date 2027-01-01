@@ -54,8 +54,8 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`).
-- Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`).
+- Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
   link to them and do not repeat them.
@@ -142,7 +142,7 @@ equation number.
 
 - [x] **Ch. 14. Sampling** — slug `sampling-methods` (done)
 
-- [ ] **Ch. 15. Discrete latent variables** — slug `discrete-latent-variables`
+- [x] **Ch. 15. Discrete latent variables** — slug `discrete-latent-variables` (done: `/blog/discrete-latent-variables/`)
   *Depends on: Ch. 5, Ch. 14.*
   Mixtures, the EM algorithm, k-means as a limit, vector quantization.
   - Proof: EM increases the log-likelihood at each step (use Jensen's inequality).
