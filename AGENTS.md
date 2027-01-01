@@ -25,7 +25,8 @@ in two or three short paragraphs:
 - **Why does it matter?** A cost, a failure mode or a design choice it explains.
 - **What will this post cover?** Name the parts, in order, so the reader can find their way.
 
-The new posts should always have "Draft" tag.
+The new posts should always have "Draft" tag (plus one topic tag, so `/drafts` places the post
+in the right topic folder; see "Draft folder & post icon" below).
 
 Link related posts on the blog (`[title](/blog/<slug>/)`) instead of re-explaining them.
 
@@ -305,15 +306,53 @@ When no component fits, build one rather than settling for a static image.
 - Test the logic with a script (run `.ts` files with `node --experimental-strip-types`) for
   several sizes, including edge cases.
 
+## Draft folder & post icon
+
+Draft posts live on `/drafts`, organized into sleek tabbed topic folios with no literal folder
+icons (`src/components/DraftFolderBrowser.astro`). Opening a folder hides the top `Drafts` header
+and folder title and lists each post with a full-row-height dark-obsidian SVG tile beside its
+title and a 1–2 line short description (no date or reading-time column).
+
+Whenever you add a new draft post:
+
+1. **Tag & topic folder (`src/utils/draftFolders.ts`, `src/components/DraftTopicSvg.astro`)**:
+   - Give the post `tags: [Draft, <Topic>]` (match an existing topic tag when one fits).
+   - If you introduce a new topic tag, register it in `TOPIC_META` in `src/utils/draftFolders.ts`
+     and add a matching `180 × 96` hairline technical diagram to
+     `src/components/DraftTopicSvg.astro` (never use a folder icon).
+2. **Per-post SVG visual (`src/utils/postVisuals.ts`, `src/components/PostVisualSvg.astro`)**:
+   - Add the post's slug to `POST_VISUAL_MAP` in `src/utils/postVisuals.ts`.
+   - **3D Viridis surface graphs (`mode: "surface"`)**: Use a 3D surface (`saddle`, `loss-bowl`,
+     `gaussian-peak`, `bimodal`, `ripple-wave`, `rl-ridge`, `vol-smile`, `roofline`, `terrain`,
+     or a new `SurfaceKind`) *only* when a 3D surface $z = f(x, y)$ genuinely represents the
+     post's subject (loss landscapes, saddles/duality, 2D waves, 3D terrain, roofline or
+     volatility surfaces). Do not default to a surface graph for unrelated topics.
+   - **Technical vector diagrams (`mode: "diagram"`)**: For all other posts, map to a fitting
+     `DiagramKind` or add a new bespoke diagram in `src/components/PostVisualSvg.astro` inside
+     `viewBox="0 0 96 64"` that illustrates the post's core idea (e.g. compiler passes, memory
+     layouts, curves, trees, rings, circuits).
+   - **Dark obsidian + Viridis theme**: Post visuals sit on a dark obsidian tile (`#0b0b0f` with
+     subtle radial vignette). Author diagram SVGs strictly with the shared dark-theme classes in
+     `PostVisualSvg.astro` (`d-dim`, `d-main`, `d-accent`, `d-box`, `d-box-accent`,
+     `d-fill-accent`, `d-node`, `d-node-accent`, `d-dot-dim`, `d-dot-accent`) so strokes glow in
+     the blue/teal/emerald/yellow Viridis palette; do not hardcode light-mode backgrounds or dark
+     ink strokes.
+3. **Short description**: Keep the first sentence of `description` in frontmatter punchy and
+   self-contained, as `/drafts` renders a concise 1–2 line summary next to the post's icon.
+
 ## Workflow
 
 1. **Research** the topic from primary sources; collect the code, docs and numbers you will cite.
 2. **Outline** the sections and decide which figure goes with each.
 3. **Compute** examples and figure data with scripts; cross-check them.
 4. **Write** the post in `src/content/posts/<slug>.mdx`. The filename is the URL. Set `date` to
-   today. Use `draft: true` only if the user asks for a draft.
-5. **Build and check** (below).
-6. **Report back** with what the post covers, what was verified and how, and anything you could
+   today. Include `"Draft"` and one topic tag in `tags`. Use `draft: true` only if the user asks
+   for a hidden draft.
+5. **Register the post's `/drafts` icon** in `src/utils/postVisuals.ts` (and add a new diagram in
+   `src/components/PostVisualSvg.astro` if none of the existing ones fit; register any new topic
+   folder in `src/utils/draftFolders.ts` and `src/components/DraftTopicSvg.astro`).
+6. **Build and check** (below).
+7. **Report back** with what the post covers, what was verified and how, and anything you could
    not verify. Do not commit or push unless the user asks.
 
 ### Checks before handing a post back
@@ -325,6 +364,9 @@ When no component fits, build one rather than settling for a static image.
 - Figure data matches the computation it came from.
 - Every non-definition equation is derived step by step (see "Derivations a reader can follow"):
   no unexplained jumps, every `\approx` says what it drops.
+- Draft post is registered in `POST_VISUAL_MAP` (`src/utils/postVisuals.ts`) with an appropriate
+  dark-obsidian SVG (3D Viridis surface only when fitting, otherwise a tailored diagram) and
+  renders cleanly on `/drafts`.
 - New `.ts` and `.astro` files pass `npx biome check <files>`.
 
 ## Pitfalls seen in this repo
