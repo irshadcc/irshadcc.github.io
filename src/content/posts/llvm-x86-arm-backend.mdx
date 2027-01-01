@@ -1,0 +1,948 @@
+---
+title: "Inside LLVM's CPU Backends: SelectionDAG on x86 and Arm"
+description: "How the same LLVM IR becomes x86-64 and AArch64 machine code. This post follows one small function through both backends: the SelectionDAG phase by phase, how instructions are chosen by covering the graph, how TableGen describes an instruction and turns into the matcher table, and the optimizations made during selection: addressing modes, load folding, LEA arithmetic, division by multiplication, flag reuse, conditional selects and bitfields. Every listing is real LLVM 23 output."
+date: 2027-01-01
+tags: [Compilers, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LayoutPanels from "../../utils/cute/LayoutPanels.astro";
+import AsmPair from "../../utils/compiler/AsmPair.astro";
+import CodeStages from "../../utils/compiler/CodeStages.astro";
+import SelectionDag from "../../utils/compiler/SelectionDag.astro";
+import TilingSteps from "../../utils/compiler/TilingSteps.astro";
+import PtxAnatomy from "../../utils/gpu/PtxAnatomy.astro";
+import {
+	add128X86Dag,
+	addrmStages,
+	addrmTags,
+	addrsStages,
+	addrsTags,
+	asmPairs,
+	mulPanels,
+	pickArmDag,
+	pickArmStages,
+	pickArmTiles,
+	pickTags,
+	pickX86Dag,
+	pickX86Stages,
+	pickX86Tiles,
+} from "../../utils/compiler/cpuSelectData";
+
+## Background
+
+Compile `return p[i + 4] + b;` for an Intel laptop and you get one instruction that computes an
+address, loads from memory and adds. Compile it for an Arm server and you get three. Neither
+compiler is smarter: both are LLVM, both start from identical LLVM IR, and both outputs are good
+code for their chip. The difference comes from **instruction selection**, the step that turns
+target-independent operations into the instructions a particular CPU has.
+
+That step decides a lot of what you see in a disassembler. Why is there a `lea` where the source
+multiplies? Why did `x / 10` become a multiplication by 3435973837? Why does reading a variable
+twice stop a load from being folded into the `add`? Where did the `cmp` go? Each answer is a
+pattern, a cost rule or a safety check in LLVM's backend, and you can look it up.
+
+The [NVPTX post](/blog/llvm-nvptx-backend/) followed a CUDA kernel through LLVM and taught LLVM IR,
+Machine IR and TableGen syntax from the beginning. This post is its CPU companion and goes deeper on
+selection. It starts with **one function on two machines**, then takes the **SelectionDAG** apart:
+building, combining, legalizing, and choosing instructions by covering the graph. Next comes
+**TableGen**, the language the x86 and Arm instruction sets are written in, and how a definition
+becomes an entry in the matcher table. The longest part goes through the **optimizations made during
+selection**, one at a time, with both targets side by side. A short look at **32-bit Arm** closes
+it. You need to be able to read simple LLVM IR; everything else is explained here.
+
+Every listing is real output from LLVM 23.1.2, and links into LLVM's source point at that
+release.<Sidenote>I built `llc` and `llvm-tblgen` from the 23.1.2 source with assertions on, because
+release builds leave out the `-debug-only=isel` dumps that the DAG figures are drawn from. The
+assembly was generated, not run, except where a note says so.</Sidenote>
+
+## One function, two machines
+
+### What the two instruction sets offer
+
+"Arm" here means **AArch64**, the 64-bit instruction set in phones, Apple's Macs and Arm servers. It
+has its own backend in LLVM, separate from the 32-bit `ARM` one, which has
+[its own section](#32-bit-arm) below.
+
+The instruction sets differ in ways that matter to a compiler:
+
+| | x86-64 | AArch64 |
+| --- | --- | --- |
+| Instruction length | 1 to 15 bytes | always 4 bytes |
+| Arithmetic operands | registers, constants or **one memory operand** | registers or constants only |
+| Result register | overwrites the first operand (**two-address**) | separate (**three-address**) |
+| General registers | 16 | 31, plus a zero register |
+| Address forms | base + index × 1, 2, 4 or 8 + constant, all together | base + constant, **or** base + shifted index |
+| Condition flags | written by nearly every arithmetic instruction | written only by the `S` forms (`adds`, `subs`) |
+| Extras inside an `add` | none | shift or extend the second operand |
+
+Recent x86 extensions (APX) add 16 more registers and three-operand forms, and LLVM 23 supports
+them, but nothing here turns them on.
+
+So x86 wants memory access merged into arithmetic, and AArch64 wants shifts and extensions merged
+into arithmetic. Instruction selection is where both merges happen.
+
+### pick, end to end
+
+The running example, `pick`, is one load and one add:
+
+```llvm
+define i32 @pick(ptr %p, i64 %i, i32 %b) {
+  %j = add nsw i64 %i, 4
+  %a = getelementptr inbounds i32, ptr %p, i64 %j
+  %v = load i32, ptr %a
+  %r = add nsw i32 %v, %b
+  ret i32 %r
+}
+```
+
+Here it is on x86-64. Step through the stages, from IR to bytes:
+
+<CodeStages stages={pickX86Stages} tags={pickTags} step={0} title="pick on x86-64" />
+
+And the same function on AArch64:
+
+<CodeStages stages={pickArmStages} tags={pickTags} step={0} title="pick on AArch64" />
+
+Look at the second stage of each, the Machine IR straight after selection. The x86 version already has
+only one real operation, `ADD32rm`: the load, the address and the add are inside it. The AArch64
+version has three. Nothing later merges or splits them. By the time selection is over, the main
+decisions are made.
+
+Two things do happen afterwards. **Register allocation** replaces virtual registers (`%2`) by
+physical ones, and on x86 it has to respect the **tied operand**: `ADD32rm` overwrites its first
+input with the result. That is why the x86 code opens with a `movl %edx, %eax`, a
+copy of `b` into the result register. AArch64's `add` names its destination separately, so no copy is
+needed.
+
+### Where selection sits
+
+`llc`, the backend driver, runs these phases:
+
+1. **IR preparation**: passes such as `CodeGenPrepare` reshape the IR for the target.
+2. **Instruction selection**: each basic block becomes a SelectionDAG, then a list of machine
+   instructions.
+3. **Machine IR optimization**, in SSA form (each virtual register is assigned once).
+4. **Register allocation**, then stack frame layout.
+5. **Late passes** and **emission** as assembly or object code.
+
+SelectionDAG is LLVM's main selector but not the only one. At `-O0`, x86 uses **FastISel**, which
+translates one IR instruction at a time and only falls back to the DAG when it meets something it
+can't handle. AArch64 uses **GlobalISel** at `-O0`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp#L406-L417)), a newer selector that works on
+whole functions. Both trade code quality for compile time there. With optimization on, both targets use
+the SelectionDAG, and that is what the rest of this post is about.
+
+## The SelectionDAG
+
+### Nodes, edges and chains
+
+A **SelectionDAG** is a directed acyclic graph of one basic block. A **node** is an operation, such
+as `add` or `load`. Its operands are edges to the nodes that compute them. There are no variables and no
+order, apart from what the edges say.
+
+A program does need some order: a load must not move above a store to the same address. The DAG
+expresses this with a **chain**, an extra value of type `ch`. A load or store takes a chain as input and
+produces a new one, and a node that takes that chain must come later. `EntryToken` is where chains
+start, and `TokenFactor` joins several into one.
+
+`llc -debug-only=isel` prints each node on one line. This is the load in `pick`:
+
+<PtxAnatomy
+	title="One SelectionDAG node from llc -debug-only=isel"
+	parts={[
+		{ text: "t14:", kind: "guard", label: "node id", note: "Other lines refer to this node by its id, and to its second result, the chain, with the suffix <code>:1</code>." },
+		{ text: "i32,ch", kind: "type", label: "result types", note: "Two results: the loaded 32-bit integer and a chain." },
+		{ text: "= load", kind: "op", label: "opcode", note: "A target-independent node, <code>ISD::LOAD</code>. Target-specific nodes carry the target's name, such as <code>X86ISD::CMP</code>." },
+		{ text: "<(load (s32) from %ir.a)>", kind: "mod", label: "memory operand", note: "What is accessed: 32 bits, from IR value <code>%a</code>. Alias analysis uses it later." },
+		{ text: "t0,", kind: "operand", label: "chain in", note: "The entry token: nothing has to happen before this load." },
+		{ text: "t24,", kind: "operand", label: "address", note: "The node that computes the address." },
+		{ text: "undef:i64", kind: "operand", label: "offset", note: "Used only by loads that also update their base register, like AArch64's post-indexed form." },
+	]}
+/>
+
+Two properties make the DAG convenient to rewrite. Nodes are **unique**: asking for an `add` of the same
+two operands twice returns the same node, so common subexpressions within a block merge by
+themselves. And each node knows its **users**, so a rewrite can check whether a value is needed
+anywhere else. That second check decides many of the optimizations below.
+
+The graph covers one block only. Values from other blocks come in through `CopyFromReg`, and the
+selector can't see how they were computed. `CodeGenPrepare` exists partly to work around this, as
+[a later section](#before-selection-codegenprepare) shows.
+
+### The phases
+
+For each block, `SelectionDAGISel::CodeGenAndEmitDAG`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp#L947)) runs a fixed sequence:
+
+| Step | What it does | Heading in the `isel` dump |
+| ---: | --- | --- |
+| 1 | Build the graph from IR | `Initial selection DAG` |
+| 2 | Combine: simplify | `Optimized lowered selection DAG` |
+| 3 | Legalize types | `Type-legalized selection DAG` |
+| 4 | Combine again, if step 3 changed anything | `Optimized type-legalized selection DAG` |
+| 5 | Legalize vector operations; if changed, legalize types and combine again | `Vector-legalized selection DAG` |
+| 6 | Legalize operations | `Legalized selection DAG` |
+| 7 | Combine once more | `Optimized legalized selection DAG` |
+| 8 | Select instructions | `Selected selection DAG` |
+| 9 | Schedule: flatten the graph into a list | the Machine IR |
+
+The combiner runs up to four times because each legalization step exposes new chances to simplify,
+and because some rewrites are only valid, or only worthwhile, once the types and operations are final.
+
+Here are the steps that change something for `pick`. Operands sit above their users, so data flows down.
+First x86:
+
+<SelectionDag stages={pickX86Dag} target="X86" step={0} title="pick's SelectionDAG on x86-64" />
+
+Then AArch64:
+
+<SelectionDag stages={pickArmDag} target="AArch64" step={0} title="pick's SelectionDAG on AArch64" />
+
+The second stage is the interesting one. The index `i + 4` was computed before scaling. The combiner moved the
+constant to the outside, $4(i + 4) = 4i + 16$, where it can become the displacement of an address. That single rewrite is what
+lets x86 finish with one instruction.
+
+### The DAG combiner
+
+The **DAG combiner** is a peephole optimizer for graphs. It keeps a worklist of nodes, visits each
+one, and tries to replace it with something better
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp#L1846)). When a rewrite succeeds, the new node
+and its neighbours go back on the worklist, so small rewrites build on each other until nothing changes.
+There are two kinds:
+
+- **Generic rewrites** in `DAGCombiner.cpp`, 31,999 lines at this release, which apply to every target.
+  They fold constants, merge shifts and recognize idioms such as rotates and byte swaps.
+- **Target rewrites**, through a hook named `PerformDAGCombine`. This is where x86 turns
+  multiplications into `lea`, for instance.
+
+The generic code asks the target before doing anything that could hurt, through methods on
+`TargetLowering` with names like `isOperationLegal` and `decomposeMulByConstant`. So "generic" rewrites
+still produce different results on different targets.
+
+### Legalization
+
+IR can use any type and operation: a 128-bit add, an 8-bit multiply, a count of set bits.
+**Legalization** rewrites the DAG until only things the target supports are left. It has two halves.
+
+**Types** come first. A type is legal when the target has a register class for it. x86 registers 8-,
+16-, 32- and 64-bit integers ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86ISelLowering.cpp#L180-L184)); AArch64
+registers only 32 and 64 ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp#L471-L472)). An
+illegal type is either **promoted** to a wider one or **expanded** into two halves (vectors can also
+be split or widened).
+
+**Operations** come second. For each operation and type, the target chose one of these actions in its
+`TargetLowering` constructor:
+
+| Action | Meaning | Example |
+| --- | --- | --- |
+| Legal | there is an instruction (or pattern) for it | `add i32` on both |
+| Promote | do it in a wider type | `ctpop i8` as `i32`, on x86 with `popcnt` |
+| Expand | rewrite using other operations | `srem i32` on AArch64, which has no remainder instruction |
+| Custom | call the target's C++ | `ctpop i32` on x86 without `popcnt` |
+
+A 128-bit add needs both halves. Neither target has 128-bit integer registers, so the type is expanded:
+each `i128` becomes two `i64`s, and the add becomes an add of the low halves that produces a carry,
+followed by an add of the high halves that consumes it. Step through it on x86:
+
+<SelectionDag stages={add128X86Dag} target="X86" step={0} title="A 128-bit add on x86-64" />
+
+Watch the carry. After "Operations legal" it takes a pointless detour, from flag to register and back to flag, because
+legalization lowers one node at a time. The final combine removes it. This is a common division of labour: legalization only has to
+be correct, and the combiner cleans up.
+
+Both targets have a pair of instructions for this, so the result is short:
+
+<AsmPair pair={asmPairs.add128} mark={["addq", "adcq", "adds", "adc"]} title="A 128-bit add: expanded into two 64-bit adds and a carry" />
+
+Counting set bits is a case where the targets part ways. Baseline x86-64 has no instruction for it, so
+legalization writes out the classic bit trick. Baseline AArch64 has one only for vectors of bytes, so the
+value takes a trip through a vector register: count per byte, then add up the bytes. Compiled with
+`-mattr=+popcnt`, the x86 version is a single `popcntl`.
+
+<AsmPair pair={asmPairs.pop} mark={["cnt"]} title="Counting set bits on the baseline CPUs" />
+
+### Choosing instructions: covering the graph
+
+After legalization every node is something the target can do. Selection now has to **cover** the graph with
+instructions. One instruction can cover several nodes: x86's `add` with a memory operand covers an `add`, a
+`load` and the address computation. Most graphs can be covered in many ways, and a larger piece
+usually means fewer instructions.
+
+LLVM's method is simple and greedy. `DoInstructionSelection`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp#L1287)) visits nodes from the root, the
+end of the block, towards the inputs, so that it sees a node's users before the node itself. At each one:
+
+1. The target's `Select` function gets first refusal. Hand-written C++ handles cases that patterns can't
+   express.
+2. Otherwise the generated **matcher table** tries the target's patterns for this opcode, in order of
+   decreasing **complexity**, a score that grows with the size of the pattern.
+3. The first pattern that matches wins. The node becomes a **machine node**, and nodes swallowed by the
+   pattern disappear if nobody else uses them.
+
+Here is that walk for `pick` on x86. Colours show which instruction covers which node, and the table
+lists the patterns that match at the current node with their scores from the generated table.
+
+<TilingSteps figure={pickX86Tiles} title="Covering pick with x86-64 instructions" />
+
+The same graph on AArch64 needs more pieces, because no AArch64 `add` can read memory and no address form
+takes an index and a constant together:
+
+<TilingSteps figure={pickArmTiles} title="Covering pick with AArch64 instructions" />
+
+This algorithm is called **maximal munch**: always take the biggest bite. It makes no attempt to find the
+cheapest overall cover, and it never goes back on a choice. It is fast, and good in practice because the
+DAG combiner has already put the graph into the shape the patterns expect. When the greedy choice is
+known to be wrong, the fix is a check in C++ or a manual score adjustment; you will meet both.
+
+#### From graph back to list
+
+Machine code is a sequence, so the last step **schedules** the selected DAG: it picks an order that
+respects every edge. Nothing else about the order is fixed, and the scheduler uses the freedom to
+keep register use low and avoid waiting on slow results. How it weighs the two is a setting of each target. With that, the block's Machine IR exists and the DAG is thrown away. Later, a second scheduler that
+works on Machine IR reorders instructions using a model of the CPU's latencies and execution ports.
+
+## TableGen: describing a CPU
+
+Each backend describes its CPU in **TableGen**, LLVM's record language: 89,324 lines of `.td` files for
+x86 and 113,067 for AArch64. The [NVPTX post](/blog/llvm-nvptx-backend/#tablegen) teaches the
+language itself. In short: a `class` is a template for records, `def` makes one record, `multiclass` and
+`defm` make several at once, `let` overrides a field, and `dag` values such as `(add $a, $b)` are patterns
+stored as data. Here is what the CPU backends do with it.
+
+### Registers
+
+A register class lists the registers an operand may use and the types they hold. These are the 32-bit
+classes of both targets ([x86](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86RegisterInfo.td#L574-L578),
+[AArch64](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64RegisterInfo.td#L191-L206)):
+
+```tablegen
+// X86RegisterInfo.td
+def GR32 : RegisterClass<"X86", [i32], 32,
+                         (add EAX, ECX, EDX, ESI, EDI, EBX, EBP, ESP, R8D, R9D,
+                              R10D, R11D, R16D, R17D, R18D, R19D, R22D, R23D,
+                              R24D, R25D, R26D, R27D, R14D, R15D, R12D, R13D,
+                              R20D, R21D, R28D, R29D, R30D, R31D)>;
+
+// AArch64RegisterInfo.td, shortened
+def GPR32common : RegisterClass<"AArch64", [i32], 32, (sequence "W%u", 0, 30)>;
+def GPR32   : RegisterClass<"AArch64", [i32], 32, (add GPR32common, WZR)>;
+def GPR32sp : RegisterClass<"AArch64", [i32], 32, (add GPR32common, WSP)>;
+```
+
+The order matters: the allocator prefers registers that come first, which is why the callee-saved ones (`EBX` and
+`EBP` are exceptions) sit near the end of the x86 list. `R16D` to `R31D` are the APX registers and are reserved
+unless that extension is on.
+
+AArch64 has two nearly equal classes because register number 31 means the **zero register** in some
+instructions and the **stack pointer** in others. Every instruction definition says which reading it uses,
+and selection inserts a copy or picks another form when a value needs the other one.
+
+### An x86 instruction, from class to bytes
+
+`ADD32rm` is the instruction at the heart of `pick` on x86. The name reads as: `add`, 32 bits, a
+**r**egister and a **m**emory operand. Follow it through five stages:
+
+<CodeStages stages={addrmStages} tags={addrmTags} step={0} maxLines={26} title="ADD32rm: classes, record, matcher table, Machine IR, bytes" />
+
+A few things to read off:
+
+- **One line makes a family.** `defm ADD : ArithBinOp_RF<0x01, 0x03, 0x05, "add", ...>` creates every form
+  of `add`, and `sub`, `and`, `or` and `xor` are each one more `defm` line with other opcodes.
+- **`X86TypeInfo`** bundles what depends on the width: for `Xi32`, the suffix `l`, the class `GR32`, the load
+  fragment `loadi32` and the memory operand `i32mem`. The same class body then serves 8, 16, 32 and 64 bits.
+- **`Constraints = "$src1 = $dst"`** is the two-address rule. Selection ignores it; the copy is added just
+  before register allocation.
+- **`Defs = [EFLAGS]`** records the side effect on the flags, so no later pass moves the instruction between a
+  compare and its user.
+- **`addr:$src2`** is one name for five machine operands: base, scale, index, displacement and segment.
+
+The encoding is worth doing by hand once. `addl 16(%rdi,%rsi,4), %eax` is four bytes, `03 44 b7 10`:
+
+<PtxAnatomy
+	title="addl 16(%rdi,%rsi,4), %eax, byte by byte"
+	parts={[
+		{ text: "03", kind: "op", label: "opcode", note: "<code>BaseOpc2</code> from the <code>defm</code> line: add a register or memory operand to a register." },
+		{ text: "44", kind: "mod", label: "ModRM", note: "<code>01 000 100</code>: an 8-bit displacement follows; the register operand is 0, <code>eax</code>; the value 4 says that a SIB byte describes the address." },
+		{ text: "b7", kind: "operand", label: "SIB", note: "<code>10 110 111</code>: scale 2² = 4; index register 6, <code>rsi</code>; base register 7, <code>rdi</code>." },
+		{ text: "10", kind: "operand", label: "disp8", note: "The displacement: hexadecimal 10 is 16 bytes, four <code>int</code>s." },
+	]}
+/>
+
+### An AArch64 instruction, from class to bits
+
+The AArch64 counterpart is `ADDXrs`: `add`, 64-bit (`X`), **r**egister plus **s**hifted register. It computes
+`p + (i << 2)`:
+
+<CodeStages stages={addrsStages} tags={addrsTags} step={0} maxLines={26} title="ADDXrs: classes, record, matcher table, Machine IR, bits" />
+
+Fixed-length instructions make the encoding part of the class itself. `let Inst{20-16} = Rm` says that bits 16
+to 20 hold the number of the second source register. From those lines TableGen generates both the encoder and the
+disassembler. For `add x8, x0, x1, lsl #2` the word is `0x8b010808`:
+
+<PtxAnatomy
+	title="add x8, x0, x1, lsl #2, bit by bit"
+	parts={[
+		{ text: "1", kind: "type", label: "sf", note: "Bit 31: 1 for 64-bit registers (<code>X</code>), 0 for 32-bit (<code>W</code>). Set by <code>let Inst{31} = 1</code> in the multiclass." },
+		{ text: "00", kind: "mod", label: "op, S", note: "Bits 30 and 29: <code>isSub</code> and <code>setFlags</code>. Setting the second one gives <code>adds</code>." },
+		{ text: "01011", kind: "op", label: "opcode", note: "Bits 28 to 24: add or subtract with a shifted register." },
+		{ text: "00", kind: "mod", label: "shift type", note: "Bits 23 and 22: 00 is <code>lsl</code>, 01 <code>lsr</code>, 10 <code>asr</code>." },
+		{ text: "0", kind: "mod", label: "fixed", note: "Bit 21: 0 for this form. The extended-register form has 1 here." },
+		{ text: "00001", kind: "operand", label: "Rm", note: "Bits 20 to 16: register 1, <code>x1</code>, the index." },
+		{ text: "000010", kind: "operand", label: "amount", note: "Bits 15 to 10: shift by 2." },
+		{ text: "00000", kind: "operand", label: "Rn", note: "Bits 9 to 5: register 0, <code>x0</code>, the base." },
+		{ text: "01000", kind: "operand", label: "Rd", note: "Bits 4 to 0: register 8, <code>x8</code>, the result." },
+	]}
+/>
+
+### The vocabulary of patterns
+
+A pattern is a small DAG to look for. Its building blocks are themselves TableGen records:
+
+| Record | What it is | Example |
+| --- | --- | --- |
+| `SDNode` | a DAG opcode and its operand types | `def add : SDNode<"ISD::ADD", SDTIntBinOp, ...>` |
+| `PatFrag` | a named pattern piece, with an optional C++ check | `loadi32`: a `load` that doesn't extend |
+| `ImmLeaf` | a constant that passes a C++ check | `i32immSExt8`: fits in a signed byte |
+| `ComplexPattern` | a C++ function that matches whatever it likes | `addr`: any x86 address |
+
+`ImmLeaf` is how a target says which constants an instruction can hold. x86 has a shorter encoding for
+constants from −128 to 127. AArch64's `and` accepts only repeating bit patterns, so its check calls a
+function that tests for one:
+
+```tablegen
+// X86InstrFragments.td
+def i32immSExt8  : ImmLeaf<i32, [{ return isInt<8>(Imm); }]>;
+
+// AArch64InstrFormats.td, shortened
+def logical_imm32 : Operand<i32>, IntImmLeaf<i32, [{
+  return AArch64_AM::isLogicalImmediate(Imm.getZExtValue(), 32);
+}], logical_imm32_XFORM>;
+```
+
+`ComplexPattern` is the way out when a fixed tree is not enough. An x86 address can be a sum in any order, with any
+part missing, a shift or a multiplication as the index, and constants scattered about. Listing all those
+shapes as patterns would be hopeless, so the pattern hands over to C++:
+
+```tablegen
+def addr      : ComplexPattern<iPTR, 5, "selectAddr">;    // x86, 5 operands
+def lea64addr : ComplexPattern<i64, 5, "selectLEAAddr",   // x86, for lea
+                        [add, sub, mul, X86mul_imm, shl, or, xor, frameindex,
+                         X86WrapperRIP], []>;
+// AArch64
+def ro_Xindexed32 : ComplexPattern<iPTR, 4, "SelectAddrModeXRO<32>", []>;
+```
+
+Instructions often carry their own pattern, but patterns can also be separate `Pat` records that map a tree
+onto any instruction, or onto several. AArch64 has no plain multiply instruction; `mul` is a multiply-add
+whose addend is the zero register ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64InstrInfo.td#L2917-L2918)):
+
+```tablegen
+def : Pat<(i32 (mul GPR32:$Rn, GPR32:$Rm)),
+          (MADDWrrr GPR32:$Rn, GPR32:$Rm, WZR)>;
+```
+
+### Where the scores come from
+
+The selector tries patterns in order of complexity, and TableGen computes that number from the pattern's shape.
+The rules, from `getPatternSize`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/utils/TableGen/Common/CodeGenDAGPatterns.cpp#L1460-L1506)):
+
+- each operation node counts 3, plus 1 if it has a C++ check;
+- a specific constant, such as the 1 in `add x, 1`, counts 5;
+- a `ComplexPattern` counts 3, plus 3 for each operand it returns, unless it states its own number
+  ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/utils/TableGen/Common/CodeGenTarget.cpp#L404-L412));
+- a plain register operand counts nothing;
+- the record's `AddedComplexity` is added at the end.
+
+Check the winner in `pick` on x86, `(add GR32:$src1, (loadi32 addr:$src2))`:
+
+$$
+\begin{aligned}
+\text{size}(\texttt{addr}) &= 3 + 3 \cdot 5 = 18
+  && \text{ComplexPattern returning 5 operands} \\
+\text{size}(\texttt{loadi32 addr}) &= 3 + 1 + 18 = 22
+  && \text{node, its check, its child} \\
+\text{size}(\texttt{add GR32, load}) &= 3 + 0 + 22 = 25
+  && \text{node, register operand, child}
+\end{aligned}
+$$
+
+The generated table says `Complexity = 25` for that pattern and 22 for the plain load, `MOV32rm`. The
+competitors at an `add` score lower: an `lea` has just the address, 18, and the register form `ADD32rr` has
+just the node, 3. So LLVM prefers folding a load over using `lea`, and `lea` over a plain add, without anyone
+having written that ranking down.
+
+When size gives the wrong answer, the author adds a correction. AArch64's `add` has three forms whose second operand
+is a `ComplexPattern`: a constant, a shifted register, or an extended register. By shape alone they tie. A comment in
+the `AddSub` multiclass ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64InstrFormats.td#L3094-L3125)) says that the
+constant form should be tried first, so it gets `AddedComplexity = 6`:
+
+| Instruction | Second operand | Size | Added | Score |
+| --- | --- | ---: | ---: | ---: |
+| `ADDWri` | constant | 3 + 9 | 6 | 18 |
+| `ADDWrx` | extended register | 3 + 9 | 1 | 13 |
+| `ADDWrs` | shifted register | 3 + 9 | 0 | 12 |
+| `ADDWrr` | register | 3 | 0 | 3 |
+
+The score is a guess about quality, fixed when LLVM itself is built. It knows nothing about latencies, and the
+comment in TableGen's source calls the handling of complex patterns a hack. It works because "covers more
+of the graph" and "fewer instructions" are mostly the same thing.
+
+### The matcher table
+
+`llvm-tblgen -gen-dag-isel` sorts all patterns by score, merges common prefixes and writes one byte array per
+target. `SelectCodeCommon`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp#L3354)) interprets it as a small program:
+
+| | x86 | AArch64 |
+| --- | ---: | ---: |
+| `.td` lines in the target's directory | 89,324 | 113,067 |
+| Instruction records | 22,373 | 9,196 |
+| Patterns in the matcher table | 27,595 | 19,073 |
+| Size of the matcher table | 626,914 bytes | 584,862 bytes |
+
+The opcodes are simple. `OPC_Scope` opens a list of alternatives with the offset to jump to on failure.
+`OPC_MoveChild1` steps into operand 1, and `OPC_MoveParent` steps back. `OPC_RecordNode` remembers a node for later,
+`OPC_CheckOpcode` and `OPC_CheckPredicate` test it, `OPC_CheckComplexPat` calls the C++ function, and
+`OPC_MorphNodeTo` ends the match by turning the node into an instruction. The third stage of the two figures above
+shows real excerpts.
+
+The same records feed other generators: the assembler and disassembler, the register and scheduling
+tables, the calling conventions, and the tables for FastISel and GlobalISel. x86 runs 19 of them
+([CMakeLists.txt](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/CMakeLists.txt#L5-L26)). Scheduling information hangs off the instructions
+too: `SchedRW = [WriteALULd, ReadAfterLd]` on `ADD32rm` names abstract resource classes, and each CPU model file maps
+them to latencies and ports. That is what makes `-mcpu` change the order of instructions.
+
+## Optimizations made during selection
+
+The middle-end optimizer has already run by now: loops are transformed, dead code is gone. What's left are
+the improvements that need to know the target's instructions. They happen in three places, and it
+helps to know which is which when something goes wrong:
+
+- in the **DAG combiner**, which changes the graph (division, multiplication, rotates, byte swaps);
+- in **lowering** to target nodes, during legalization (compares, conditional moves, shuffles);
+- in **pattern matching**, which decides what merges into one instruction (addresses, loads, shifts).
+
+### Addressing modes
+
+An address computed inside a load or store costs no extra instruction. The selector therefore tries
+to push as much arithmetic as it can into each address. Here are eight ways to compute one, each compiled as a
+function that loads an `int` from it:
+
+| Address | x86-64 | AArch64 |
+| --- | --- | --- |
+| `p + 40` | `movl 40(%rdi), %eax` | `ldr w0, [x0, #40]` |
+| `p + 4*i` | `movl (%rdi,%rsi,4), %eax` | `ldr w0, [x0, x1, lsl #2]` |
+| `p + 4*i, 32-bit signed i` | `movslq %esi, %rax`<br />`movl (%rdi,%rax,4), %eax` | `ldr w0, [x0, w1, sxtw #2]` |
+| `p + 4*i + 16` | `movl 16(%rdi,%rsi,4), %eax` | `add x8, x0, x1, lsl #2`<br />`ldr w0, [x8, #16]` |
+| `p + 12*i + 4` | `leaq (%rsi,%rsi,2), %rax`<br />`movl 4(%rdi,%rax,4), %eax` | `mov w8, #12`<br />`madd x8, x1, x8, x0`<br />`ldr w0, [x8, #4]` |
+| `p - 4` | `movl -4(%rdi), %eax` | `ldur w0, [x0, #-4]` |
+| a global variable | `movl g(%rip), %eax` | `adrp x8, g`<br />`ldr w0, [x8, :lo12:g]` |
+| `p, then p += 4` | `movl (%rdi), %eax`<br />`movl %eax, (%rsi)`<br />`leaq 4(%rdi), %rax` | `ldr w8, [x0], #4`<br />`str w8, [x1]` |
+
+The last row also stores the value it loaded, so that the function can return the new pointer.
+
+On x86, `selectAddr` walks the address tree recursively and fills in a structure with one slot per
+part: base, index, scale, displacement and symbol
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp#L2536)). Meeting an `add`, it tries both operands. Meeting a
+shift by 1, 2 or 3, it takes the shifted value as the index. Meeting a constant, it adds it to the displacement.
+Whatever it can't absorb becomes the base register. It even matches a multiplication by 3, 5 or 9, as
+a base plus the same register scaled by 2, 4 or 8.
+
+AArch64 chooses between separate forms. `SelectAddrModeXRO` looks for base plus index and
+`SelectAddrModeIndexed` for base plus constant. `pick` has both an index and a constant, so one has to be computed
+separately. In exchange, AArch64 can sign-extend a 32-bit index inside the address (`sxtw`), for which x86
+needs its own instruction.
+
+Folding an address into its uses is not always a win. If an address feeds three loads, folding the
+shift into each means doing it three times. AArch64's check, `isWorthFoldingAddr`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64ISelDAGToDAG.cpp#L837-L864)), says yes if the value has one use or the
+function is optimized for size. Otherwise it folds a small shift only if every use is a memory access, and some CPUs
+are excluded because shifted addresses are slow on them.
+
+### Folding loads and stores into arithmetic
+
+x86 can merge a load into the instruction that uses it, and even a load, an operation and a store to the same
+address. `a[i] += b` is the clearest case:
+
+<AsmPair pair={asmPairs.rmw} mark={["addl", "ldr", "str"]} title="Load, add, store: one instruction or a sequence" />
+
+The merged form saves an instruction and a register. But the selector may not always use it. Two questions come
+first.
+
+**Is it legal?** Folding moves the load down to where the arithmetic happens. If something in between must come
+after the load, the merged instruction would have to run both before and after it. In the DAG this
+shows up as a **cycle**, and `IsLegalToFold` looks for one
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp#L2429)): it checks whether the instruction reaches the load by a
+second path that avoids the edge being folded.
+
+These two functions both compute `*p + (*r) * (*r)`. The second one also stores to `*q` between the two loads:
+
+<AsmPair pair={asmPairs.folds} mark={["addl"]} title="Without a store in between: the load of *p is folded" />
+
+<AsmPair pair={asmPairs.cycle} mark={["addl"]} title="With a store in between: it isn't" />
+
+Follow the chain in the second version. The store to `*q` must come after the load of `*p`, because `p` and `q` may
+be equal. The load of `*r` must come after the store, for the same reason. The final `add` needs the load of `*r`. So a
+merged add-and-load of `*p` would have to run before the store and after it. The fold is refused, and
+`*p` gets a `movl` of its own. AArch64 never had the choice, and its two versions differ only by the store.
+
+**Is it profitable?** If the loaded value has another use, folding would mean loading it twice. `pick2` is `pick`, plus
+a store of the loaded value:
+
+<AsmPair pair={asmPairs.pick2} mark={["movl\t16", "leal", "addl"]} title="pick2: the loaded value is needed twice, so it isn't folded" />
+
+The load is now separate. Both inputs of the add are now in registers, and `leal` writes their sum to a third one, which
+avoids a copy.
+
+`IsProfitableToFold` in the x86 backend ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp#L667)) has more rules
+of this kind. An instruction has room for a memory operand or a short constant, and sometimes the constant is the better thing to
+fold. Adding 100 to a loaded value folds the constant; adding 1000, which doesn't fit in a signed byte, folds the
+load instead:
+
+<AsmPair pair={asmPairs.addimm} mark={["addl"]} title="*p + 100: the constant is folded" />
+
+<AsmPair pair={asmPairs.addimm2} mark={["addl"]} title="*p + 1000: the load is folded" />
+
+The comment in the source gives the reason: with a small constant, folding the constant saves two bytes of code.
+
+### LEA and cheap multiplication
+
+`lea`, **load effective address**, computes an x86 address and puts it in a register without touching memory.
+That makes it an adder with extras: it adds two registers and a constant, scales one of them, writes to a third
+register and leaves the flags alone. LLVM uses it for ordinary arithmetic whenever at least three things can be done
+at once. `selectLEAAddr` ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp#L3151)) counts the
+parts (base, index, a scale above 1, a displacement) and gives up when the total is 2 or less, since a plain `add` or `shl`
+does as well.
+
+<AsmPair pair={asmPairs.lea3} mark={["leal", "add"]} title="x + 4*y + 7" />
+
+Multiplying by a constant benefits most. `imul` takes about three cycles on current CPUs, simple additions and
+shifts take one.<Sidenote>Agner Fog's instruction tables list a latency of 3 cycles for 32-bit `imul` on
+recent Intel and AMD cores and 1 for a two-component `lea`.</Sidenote> So the DAG combiner splits a
+multiplication when a few cheap steps are enough. $45x = 5 \cdot 9x$ becomes two `lea`s, with
+$9x = x + 8x$ and $5y = y + 4y$:
+
+<AsmPair pair={asmPairs.m45} mark={["leal", "mul"]} title="x * 45" />
+
+Which constants are worth it differs by target. This map shows the instructions both backends really chose for
+`x * c`, for every $c$ from 2 to 65. Hover a cell to read them; cells with the same kind of sequence
+light up together.
+
+<LayoutPanels panels={mulPanels} label="Choose a target" />
+
+On x86, 43 of the 64 constants avoid `imul`, and on AArch64 32 avoid `mul`. The sets differ because the building
+blocks do. `lea` gives x86 a cheap multiplication by 3, 5 and 9, which chain well: 45 is 5 · 9, and 11 is 2 · 5 + 1. Some of
+these, such as 11, 13 and 29, are listed one by one in `combineMulSpecial`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86ISelLowering.cpp#L50344)). The longest, 29, takes four instructions. AArch64's shifted operand handles
+$2^n + 1$ for any $n$: `x * 33` is one `add`, where x86 needs a shift and an add. But each AArch64 `mul` by a constant also needs a `mov` to load
+the constant, since `mul` only takes registers.
+
+### Dividing by a constant
+
+Division is among the slowest integer operations a CPU has, so when the divisor is a constant the DAG combiner
+replaces it by a multiplication and a shift, in `BuildUDIV`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/TargetLowering.cpp#L6880)). An unsigned 32-bit `x / 10` becomes:
+
+<AsmPair pair={asmPairs.div10} mark={["imulq", "shrq", "umull", "lsr"]} title="x / 10, unsigned" />
+
+Both targets compute $\lfloor x m / 2^{35} \rfloor$ with $m = 3435973837$, which is `0xCCCCCCCD`. Why does that equal
+$\lfloor x/10 \rfloor$ for every 32-bit $x$? Start with what is special about $m$:
+
+$$
+\begin{aligned}
+10\,m &= 34359738370 = 2^{35} + 2
+  && \text{since } 2^{35} = 34359738368 \\
+m &= \frac{2^{35} + 2}{10}
+  && \text{divide by 10} \\
+\frac{x\,m}{2^{35}} &= \frac{x\,(2^{35} + 2)}{10 \cdot 2^{35}}
+  && \text{multiply by } x / 2^{35} \\
+&= \frac{x}{10} + \frac{2x}{10 \cdot 2^{35}}
+  && \text{split the fraction}
+\end{aligned}
+$$
+
+So the product is slightly too large. Call the excess $\varepsilon$ and bound it, using $x < 2^{32}$:
+
+$$
+\begin{aligned}
+\varepsilon &= \frac{2x}{10 \cdot 2^{35}} < \frac{2 \cdot 2^{32}}{10 \cdot 2^{35}}
+  && \text{largest possible } x \\
+&= \frac{2}{10 \cdot 2^{3}} = \frac{1}{40}
+  && \text{cancel } 2^{32}
+\end{aligned}
+$$
+
+The excess does no harm if it can't push the value up to the next whole number. Write $x = 10q + r$ with remainder
+$0 \le r \le 9$. Then
+
+$$
+\begin{aligned}
+\frac{x}{10} + \varepsilon &= q + \frac{r}{10} + \varepsilon
+  && \text{divide } x = 10q + r \text{ by 10} \\
+&< q + \frac{9}{10} + \frac{1}{40}
+  && r \le 9 \text{ and } \varepsilon < \tfrac{1}{40} \\
+&= q + \frac{37}{40} < q + 1
+  && \text{add the fractions}
+\end{aligned}
+$$
+
+and the floor is exactly $q$. In words: the multiplier is rounded up, and $2^{35}$ is large enough that the
+rounding error never adds up to a whole unit.<Sidenote>I checked the identity with a script on 400,000
+32-bit values, including remainders 0 and 9 and the values next to the top of the range. With shifts of 32, 33 and 34 and the
+multiplier rounded up in the same way, the excess can exceed 1/10, so 35 is the smallest shift this argument allows.</Sidenote>
+
+Testing for divisibility is cheaper still, because the quotient isn't needed. For `x % 10 == 0` the
+combiner ([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/TargetLowering.cpp#L7193)) multiplies by the inverse of 5
+modulo $2^{32}$, rotates right by one and compares:
+
+<AsmPair pair={asmPairs.mult10} mark={["imull", "rorl", "cmpl", "mul", "ror", "cmp"]} title="x % 10 == 0, unsigned" />
+
+Multiplying by the inverse of 5 permutes the 32-bit numbers and sends exactly the multiples of 5 to the smallest
+values. The rotation moves the lowest bit to the top, so an odd number becomes huge. Only a multiple of both 5 and 2 ends up below
+429496730.
+
+### Saving a compare: reusing flags
+
+A conditional needs a comparison, and a comparison is a subtraction that keeps only the flags. If the code subtracts
+anyway, the compare is free. In the DAG this is a matter of sharing nodes: x86's `X86ISD::SUB` and AArch64's
+`AArch64ISD::SUBS` have **two results**, the difference and the flags, so one node can serve both the arithmetic and the
+condition.
+
+<AsmPair pair={asmPairs.subsat} mark={["subl", "subs"]} title="a < b ? 0 : a - b, unsigned" />
+
+There is no `cmp` in either version. The same happens with zero: almost every x86 arithmetic instruction sets the
+zero flag, so a reference count that is decremented in memory and tested for zero needs no test at all:
+
+<AsmPair pair={asmPairs.dec} mark={["decq", "subs"]} title="return --*p == 0" />
+
+This one can't be written as a TableGen pattern, because patterns have no way to say that the flags of the original node
+carry over to the merged instruction. The comment above `foldLoadStoreIntoMemOperand`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp#L3698)) explains the problem, and the function does it in C++.
+
+### Conditions without branches
+
+A mispredicted branch costs far more than a few arithmetic instructions, so short conditionals are
+compiled as selects. x86 has `cmov`, a conditional copy. AArch64 has a family: `csel` picks one of two
+registers, and `csinc`, `csinv` and `csneg` also increment, invert or negate the second one on the way.
+
+<AsmPair pair={asmPairs.inc} mark={["sete", "addl", "cinc"]} title="n + (a == b)" />
+
+`cinc` is an alias of `csinc`. Its TableGen pattern matches an `add` of a register and a 0-or-1 select, so the comparison
+result never needs a register of its own. x86 has to turn the flag into a number with `sete`, and then add it.
+
+Conditions joined by `&&` show a bigger difference. AArch64 has a **conditional compare**, `ccmp`: if the
+previous condition held, compare; otherwise set the flags to a given constant. Chains of comparisons then
+need only one final select:
+
+<AsmPair pair={asmPairs.range} mark={["cmovgel", "cmovll", "ccmp"]} title="(a > 5 && b < 9) ? x : y" />
+
+`ccmp w0, #5, #4, lt` reads: if `b < 9`, compare `a` with 5, else set the flags to `#4`, which is Z = 1, "equal", and so makes the
+final `gt` false. Building these chains is done by `emitConjunction`, whose comment
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp#L4001-L4051)) works out which mixtures of `&&`, `||` and `!`
+can be expressed. Baseline x86 uses two conditional moves.
+
+### Bitfields, rotates and byte swaps
+
+C has no operators for rotating, extracting a bitfield or swapping bytes, so programs spell them out with shifts and
+masks. Both the combiner and the selectors recognize the spellings.
+
+<AsmPair pair={asmPairs.field} mark={["ubfx", "shrl", "andl"]} title="(x >> 5) & 127: extract a bitfield" />
+
+<AsmPair pair={asmPairs.insert} mark={["bfi"]} title="(x & ~0xff0) | ((y & 0xff) << 4): insert a bitfield" />
+
+AArch64's `ubfx` and `bfi` each cover the whole expression. Baseline x86 has no such instruction and follows the
+source step by step. For rotates and byte swaps both targets have one. The combiner's `MatchRotate` turns
+`(x << 7) | (x >> 25)` into a `rotl` node. `MatchLoadCombine`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp#L10027)) does something more surprising: it traces each
+byte of an integer back to memory, and replaces four byte loads by one wide load when they turn out to be
+neighbours.
+
+<AsmPair pair={asmPairs.be32} mark={["bswapl", "rev"]} title="p[0]<<24 | p[1]<<16 | p[2]<<8 | p[3]: read a big-endian integer" />
+
+Four loads, three shifts and three ors became a load and a swap. Portable code for reading network data compiles to the same
+thing as a hand-written intrinsic.
+
+#### Free extensions
+
+Both architectures clear the upper half of a 64-bit register whenever they write its 32-bit part. Converting an
+unsigned 32-bit result to 64 bits therefore needs no instruction, and the patterns for zero extension exploit it:
+
+<AsmPair pair={asmPairs.zadd} mark={["leal", "add"]} title="(uint64_t)(a + b), 32-bit unsigned a and b" />
+
+Sign extension is real work, but AArch64 can do it inside the next `add`:
+
+<AsmPair pair={asmPairs.sadd} mark={["movslq", "sxtw", "add"]} title="a + (int64_t)b" />
+
+### Vector shuffles
+
+A `shufflevector` in IR can ask for any arrangement of the elements of two vectors. Hardware offers a limited set of
+shuffles, so lowering one is a search for a cheap sequence. The x86 backend has dozens of helper functions for it, named
+`lowerShuffleAs...` and `lowerShuffleWith...`, tried roughly from cheap to expensive. Some requests are one
+instruction on both targets:
+
+<AsmPair pair={asmPairs.unpk} mark={["unpcklps", "zip1"]} title="Interleave the low halves: elements 0, 4, 1, 5" />
+
+Others suit one instruction set better. x86's `pshufd` reorders four elements any way you like. AArch64 has fixed
+arrangements and combines two:
+
+<AsmPair pair={asmPairs.rev4} mark={["pshufd", "rev64", "ext"]} title="Reverse four integers" />
+
+<AsmPair pair={asmPairs.rot4} mark={["shufps", "ext"]} title="Elements 1, 2, 3, 4 of two vectors: slide by one" />
+
+Here it is AArch64 that has an exact match in `ext`, which extracts a window from two joined registers. x86 gained
+the equivalent `palignr` with SSSE3, which is newer than the baseline compiled for here. Options such as
+`-march=x86-64-v3` matter most for this kind of code.
+
+### Adding it up
+
+Here are the functions from this section, counted. The target columns give the number of
+instructions, including the return:
+
+| Function | x86-64 | bytes | AArch64 | bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `a[i] += b` | 2 | 4 | 4 | 16 |
+| `x + 4*y + 7` | 2 | 5 | 3 | 12 |
+| `x * 45` | 3 | 7 | 3 | 12 |
+| `x / 10` | 5 | 16 | 5 | 20 |
+| `x % 10 == 0` | 5 | 17 | 9 | 36 |
+| `a < b ? 0 : a - b` | 4 | 8 | 3 | 12 |
+| `--*p == 0` | 3 | 7 | 6 | 24 |
+| `n + (a == b)` | 5 | 10 | 3 | 12 |
+| `(a > 5 && b < 9) ? x : y` | 6 | 15 | 4 | 16 |
+| `(x >> 5) & 127` | 4 | 9 | 2 | 8 |
+| bitfield insert | 5 | 16 | 2 | 8 |
+| big-endian read | 3 | 5 | 3 | 12 |
+| `a + (int64_t)b` | 3 | 7 | 2 | 8 |
+| **Total** | **50** | **126** | **49** | **196** |
+
+The instruction totals are almost the same, but they come from different rows: x86 wins where memory or large constants are involved,
+AArch64 where bitfields, extensions and conditions are. x86 needs about a third fewer bytes, because its common instructions are two to four
+bytes long.
+Neither number is speed: a memory-operand `addl` is still a load, an add and a store inside the CPU.
+
+### What selection leaves to others
+
+Some work that looks like instruction selection happens just before or after it.
+
+#### Before selection: CodeGenPrepare
+
+The DAG covers one block, so an address computed in one block and used in another can't be folded. `CodeGenPrepare` moves
+the computation next to its use, in IR, so that the selector sees both
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/CodeGen/CodeGenPrepare.cpp#L5838-L5858)). In this function the address is computed before the branch and
+used after it:
+
+```llvm
+define i32 @xblk(ptr %p, i64 %i, i1 %c) {
+entry:
+  %a = getelementptr inbounds i32, ptr %p, i64 %i
+  br i1 %c, label %t, label %e
+t:
+  %v = load i32, ptr %a
+  ret i32 %v
+e:
+  ret i32 0
+}
+```
+
+The `getelementptr` sits in `entry` and the load in `t`. After `CodeGenPrepare`, `entry` contains only the branch, and the
+address is computed in `t`, right before the load. With the pass and without it (`-disable-cgp`), block `t` becomes:
+
+| | x86-64 | AArch64 |
+| --- | --- | --- |
+| with CodeGenPrepare | `movl (%rdi,%rsi,4), %eax` | `ldr w0, [x0, x1, lsl #2]` |
+| without it | `leaq (%rdi,%rsi,4), %rax`<br />`movl (%rax), %eax` | `ldr w0, [x0, x1, lsl #2]` |
+
+AArch64 recovers without help, because it has a second chance: a later pass, `MachineSink`, can fold an address into the loads that use it on
+Machine IR. With that turned off too (`-aarch64-enable-sink-fold=false`), AArch64 also needs two instructions.
+
+#### After selection: multiply-add and load pairs
+
+AArch64 has `madd`, which multiplies and adds. An obvious pattern, `(add (mul a, b), c)`, and yet selection doesn't use it.
+The multiclass says why in a comment:
+`MADD/MSUB generation is decided by MachineCombiner.cpp`
+([source](https://github.com/llvm/llvm-project/blob/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target/AArch64/AArch64InstrFormats.td#L2799-L2801)).
+
+<AsmPair pair={asmPairs.madd} mark={["madd", "imull", "leal"]} title="a * b + c" />
+
+A pattern can only say "fewer instructions". Whether a fused `madd` is faster depends on timing: if `c` arrives late,
+separate instructions can start the multiplication earlier. The **MachineCombiner** runs on Machine IR with the
+CPU's latency model and fuses when that doesn't lengthen the critical path. The NVPTX backend, whose output is compiled again by
+NVIDIA's own compiler, makes the [opposite choice](/blog/llvm-nvptx-backend/#patterns-and-the-generated-c) and fuses in a pattern.
+
+Loads of two neighbouring values are merged into AArch64's `ldp` (load pair) later still, after register allocation, because the
+pass needs to know which registers the values ended up in. And the two-address copies of x86 are inserted, and
+where possible removed again, between selection and register allocation.
+
+## 32-bit Arm
+
+The 32-bit `ARM` backend is separate from AArch64 in LLVM's source tree, with 51,752 lines of `.td` files of its own. It
+uses the SelectionDAG too, and covers the older ARM instruction set as well as Thumb, whose instructions are 2 or 4 bytes long.
+
+Two features change what selection can do. The second operand of most arithmetic instructions can be
+shifted, as in AArch64. And nearly every ARM instruction can be **predicated**: it carries a condition and does nothing if
+the condition is false. So instead of selecting between two values, the backend can make a plain
+`mov` conditional. For `max(a, b)`:
+
+```asm
+; armv7-linux-gnueabihf                ; thumbv7m-none-eabi
+cmp   r0, r1                           cmp   r0, r1
+movle r0, r1                           it    le
+bx    lr                               movle r0, r1
+                                       bx    lr
+```
+
+`movle` copies `b` into the result only if `a` was less than or equal to `b`. Apart from branches, Thumb instructions have no room for a condition, so there an `it`
+("if-then") instruction in front supplies it for up to four instructions that follow. The ARM version is 12 bytes, the Thumb one 8.
+
+The IR is the same as for the other targets, and the DAG goes through the same phases. Only the register classes, the
+legal operations and the patterns differ.
+
+## Trying it yourself
+
+These commands reproduce everything in the post. `-debug-only` needs an LLVM built with
+`-DLLVM_ENABLE_ASSERTIONS=ON`; the others work with any release. [Compiler Explorer](https://godbolt.org) offers
+`llc` in the browser.
+
+| To see | Run |
+| --- | --- |
+| assembly with encodings | `llc -O2 -mtriple=x86_64-linux-gnu -show-mc-encoding f.ll -o -` |
+| the same for Arm | replace the triple by `aarch64-linux-gnu` or `armv7-linux-gnueabihf` |
+| every phase of the DAG | `llc -O2 -debug-only=isel f.ll` |
+| what the combiner tries | `llc -O2 -debug-only=dagcombine f.ll` |
+| Machine IR after selection | `llc -O2 -stop-after=finalize-isel f.ll -o -` |
+| Machine IR after register allocation | `llc -O2 -stop-after=virtregrewriter f.ll -o -` |
+| a particular CPU or feature | `-mcpu=znver4`, `-mattr=+popcnt`, `-mcpu=neoverse-v2` |
+| one instruction's record | `llvm-tblgen --print-records -I include -I lib/Target/X86 lib/Target/X86/X86.td`, then search for `def ADD32rm` |
+| the matcher table with scores | `llvm-tblgen -gen-dag-isel -omit-comments=false ...` |
+
+The `llvm-tblgen` commands run from the `llvm/` directory of the source tree. A good exercise: take a function from this post, guess which nodes
+each instruction will cover, and check with `-debug-only=isel`. Then give a value a second use and see what stops folding.
+
+## Summary
+
+- **Selection covers a graph.** Each block becomes a SelectionDAG, is combined and legalized, and is then covered from the
+  root with the largest patterns that fit. Legality and use counts limit what a pattern may swallow.
+- **The ISA decides the shape.** x86 folds memory operands and rich addresses into arithmetic and pays with two-address
+  copies. AArch64 folds shifts, extensions, bitfields and conditions, and keeps memory separate.
+- **TableGen holds the knowledge.** Classes and multiclasses define encoding, operands, side effects and patterns once.
+  The pattern's size becomes its priority, with `AddedComplexity` and C++ checks as corrections.
+- **Much of the gain comes before matching.** The DAG combiner turns multiplication into `lea`, division into
+  multiplication, and shifts with masks into rotates, byte swaps and wide loads, asking the target what is cheap.
+- **Selection isn't alone.** CodeGenPrepare moves addresses into the right block first. Choices that depend on latency or on
+  physical registers, such as `madd` and `ldp`, wait for later passes.
+
+## References
+
+- The LLVM Target-Independent Code Generator, [llvm.org/docs/CodeGenerator.html](https://llvm.org/docs/CodeGenerator.html):
+  the SelectionDAG phases and the rest of the backend.
+- Writing an LLVM Backend, [llvm.org/docs/WritingAnLLVMBackend.html](https://llvm.org/docs/WritingAnLLVMBackend.html).
+- TableGen Overview, [llvm.org/docs/TableGen/](https://llvm.org/docs/TableGen/).
+- Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 2: ModRM and SIB encoding.
+- Arm Architecture Reference Manual for A-profile architecture (DDI 0487): A64 instruction encodings.
+- Agner Fog, Instruction Tables, [agner.org/optimize](https://www.agner.org/optimize/).
+- Torbjörn Granlund and Peter Montgomery, "Division by Invariant Integers using Multiplication", PLDI 1994.
+- Henry S. Warren, *Hacker's Delight*, 2nd edition: division by constants and divisibility tests.
+- LLVM source at commit [`85ac560`](https://github.com/llvm/llvm-project/tree/85ac560262434c9ccfc0c183ec22d4138ed647fb/llvm/lib/Target)
+  (tag `llvmorg-23.1.2`): `lib/CodeGen/SelectionDAG/`, `lib/Target/X86/`, `lib/Target/AArch64/`.
