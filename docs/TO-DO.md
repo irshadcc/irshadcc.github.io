@@ -54,9 +54,9 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows),
-  ch. 17 (GANs), ch. 20 (diffusion). The existing posts
+  ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
   link to them and do not repeat them.
 
@@ -158,7 +158,7 @@ equation number.
   - Exercise: derive the KL between two Gaussians.
   - Related: `latent-variable-models` (link; go deeper here on the ELBO derivation).
 
-- [ ] **Ch. 17. Generative adversarial networks** — slug `generative-adversarial-networks`
+- [x] **Ch. 17. Generative adversarial networks** — slug `generative-adversarial-networks` (done: `/blog/generative-adversarial-networks/`)
   *Depends on: Ch. 16.*
   The minimax game, the discriminator's optimal value, Jensen–Shannon divergence, training problems.
   - Proof: for fixed $G$, the optimal discriminator is $p_\text{data}/(p_\text{data}+p_g)$.

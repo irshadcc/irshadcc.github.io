@@ -43,6 +43,7 @@ export type DiagramKind =
 	| "message-graph"
 	| "mixture-clusters"
 	| "latent-decoder"
+	| "adversarial-pair"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -179,6 +180,10 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"graph-neural-networks": { mode: "diagram", kind: "message-graph" },
 	"discrete-latent-variables": { mode: "diagram", kind: "mixture-clusters" },
 	"continuous-latent-variables": { mode: "diagram", kind: "latent-decoder" },
+	"generative-adversarial-networks": {
+		mode: "diagram",
+		kind: "adversarial-pair",
+	},
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {
