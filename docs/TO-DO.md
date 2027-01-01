@@ -55,8 +55,8 @@ equation number.
 
 ## Status
 
-- Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`),
-  ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
+- Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
+  ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -73,7 +73,7 @@ equation number.
 
 - [x] **Ch. 2. Probabilities** — slug `probability-foundations` (done)
 
-- [ ] **Ch. 3. Standard distributions** — slug `standard-distributions`
+- [x] **Ch. 3. Standard distributions** — slug `standard-distributions` (done: `/blog/standard-distributions/`)
   *Depends on: Ch. 2.*
   Bernoulli, categorical, Gaussian, exponential family, conjugate priors.
   - Proof: the Bernoulli distribution is in the exponential family (write $p(x\mid\mu)$ in the form $h(x)\exp(\eta x - A(\eta))$).

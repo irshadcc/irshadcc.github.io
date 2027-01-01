@@ -159,6 +159,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"online-learning-regret-ftrl": { mode: "diagram", kind: "regret-curve" },
 	"principal-component-analysis": { mode: "diagram", kind: "pca-ellipse" },
 	"probability-foundations": { mode: "diagram", kind: "bayes-tree" },
+	"standard-distributions": { mode: "diagram", kind: "pca-ellipse" },
 	"deep-learning-introduction": { mode: "diagram", kind: "taylor-curve" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
