@@ -7,10 +7,8 @@ Goal: one post per chapter, written so a reader with high-school maths can follo
 with every result proved or derived, a worked example with real numbers, and exercises
 with answers.
 
-> **Chapter list status.** The chapter titles below were written from memory and have not
-> been checked against the book. Before you start a task, confirm the chapter's number and
-> title in the book's table of contents. If it differs, fix this file first in its own
-> commit, then write the post.
+> **Chapter list status.** Checked against the book's table of contents on 2 January 2027. The
+> book has 20 chapters and three appendices. Topics marked "not in the book" are extras.
 
 ## How an agent picks up a task
 
@@ -191,7 +189,7 @@ equation number.
   - Exercise: show that predicting the noise is equivalent to predicting the mean of the reverse step.
   - Related: the DDPM/DDIM material already on the blog (link to it).
 
-- [ ] **Ch. 21. Deep reinforcement learning** — slug `deep-reinforcement-learning`
+- [ ] **Extra (not in the book). Deep reinforcement learning** — slug `deep-reinforcement-learning`
   *Depends on: Ch. 6, Ch. 8.*
   Policy gradients, the REINFORCE estimator, value functions, actor–critic.
   - Proof: the REINFORCE identity $\nabla_\theta \mathbb{E}[R] = \mathbb{E}[R \nabla_\theta \log \pi_\theta]$.
@@ -199,4 +197,15 @@ equation number.
   - Exercise: show that subtracting a baseline keeps the gradient estimate unbiased.
   - Related: `mathematical-foundations-of-reinforcement-learning` (link to it).
 
-> If the book has chapters after 21, or appendices, add them as new tasks below in the same format.
+## Appendices
+
+- [ ] **App. A. Linear algebra** — slug `linear-algebra-for-deep-learning`
+  *Depends on: none.*
+  Related: `matrix-decompositions` and `matrix-calculus` (already on the blog; link to them).
+
+- [ ] **App. B. Calculus of variations** — slug `calculus-of-variations`
+  *Depends on: none.*
+
+- [ ] **App. C. Lagrange multipliers** — slug `lagrange-multipliers`
+  *Depends on: none.*
+  Related: `convex-optimization-and-duality` (already on the blog; link to it).
