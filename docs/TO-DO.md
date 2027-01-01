@@ -54,7 +54,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 14 (`sampling-methods`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -117,7 +117,7 @@ equation number.
   - Worked example: a 1-D convolution on a 6-sample signal, step by step.
   - Exercise: compute the output size for input $n$, kernel $k$, padding $p$, stride $s$.
 
-- [ ] **Ch. 11. Structured distributions** — slug `structured-distributions`
+- [x] **Ch. 11. Structured distributions** — slug `structured-distributions` (done: `/blog/structured-distributions/`)
   *Depends on: Ch. 2, Ch. 10.*
   Graphical models, conditional independence, chains and trees, sum–product message passing.
   - Worked example: the joint of a 3-node chain, marginal by message passing vs brute force.
