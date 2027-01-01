@@ -1,0 +1,744 @@
+---
+title: "Build a tensor language with MLIR"
+description: "Write a small compiler from scratch: a parser, an MLIR dialect with shape checking, rewrite rules, and a lowering that ends in machine code. About 1,200 lines that you can build with apt packages, explained one stage at a time."
+date: 2027-01-01
+tags: [Compilers, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import JaxprSteps from "../../utils/compiler/JaxprSteps.astro";
+import LoweringExplorer from "../../utils/mlir/LoweringExplorer.astro";
+import BroadcastMap from "../../utils/mlir/BroadcastMap.astro";
+import {
+	compilerNodes, compilerEdges, layerParse, irgenSteps, rewriteFigure,
+} from "../../utils/mlir/picoFigures";
+
+## Background
+
+In NumPy, `x @ w + b` is three names and two symbols. A processor has no instruction for any of it:
+it loads numbers, multiplies, adds and stores. Something has to turn one into the other. NumPy does
+it by calling a prewritten C function for each operator. A **compiler** does it by generating code
+for the whole expression, which lets it see that two steps can share one loop, or that a
+transpose can be dropped.
+
+Many of today's machine learning compilers, such as Triton, IREE and torch-mlir, are built on **MLIR**, a
+library for defining your own intermediate representations and the steps between them. The best way
+to understand those compilers is to write a small one. In this guide you build **Pico**, a language
+whose only values are tensors:
+
+```python
+# One layer of a neural network, applied to a batch of two inputs.
+fn layer(x: [2, 3], w: [3, 2], b: [2]) -> [2, 2] {
+  return relu(x @ w + b);
+}
+
+fn main() {
+  let x = [[1, 2, 3], [4, 5, 6]];
+  let w = [[1, -1], [0, 2], [-1, 1]];
+  let b = [2.5, -10];
+  print(layer(x, w, b));
+}
+```
+
+```
+[[0.5, 0],
+ [0.5, 2]]
+```
+
+We first look at the language and the shape of the compiler, then build it in six steps: parse the
+text, define a dialect, generate IR, optimize it, lower it to loop nests, and take those to machine
+code. After that come testing, a worked example of adding an operation yourself, and a list of
+errors you are likely to meet.
+
+You need to read C++ (classes, templates, lambdas) and know what a matrix product is. You don't need
+a compilers course. It helps to have read [MLIR, One Lowering at a Time](/blog/mlir/), which explains
+operations, regions, blocks and dialects; the words in bold below are defined again briefly.
+
+## The plan
+
+### The language
+
+Pico is small on purpose. Everything in it is there because it teaches something about the compiler:
+
+| You write | Meaning | What it teaches |
+| --- | --- | --- |
+| `[[1, 2], [3, 4]]` | A tensor literal | Constants |
+| `a + b`, `a - b`, `a * b` | Elementwise, with broadcasting | Shape rules, index maps |
+| `a @ b` | Matrix product | Reductions |
+| `a'` | Transpose | Rewrite rules |
+| `relu(a)` | $\max(a, 0)$ for each element | Fusing loops |
+| `let`, `fn`, `return` | Names and functions | Symbol tables, calls |
+| `print(a)` | Show a tensor | Side effects, calling C++ |
+
+Two decisions keep the compiler short. Every element is a 32-bit float, so there is one element type.
+And every **shape** (the list of a tensor's sizes) is known when the program is compiled, so `[2, 3]`
+in a parameter list is a promise the compiler can check. A scalar is a tensor with no dimensions,
+written `[]` as a shape, and needs no special treatment.
+
+### The compiler
+
+A compiler is easier to write as several small translations than as one big one. Click the boxes to
+see what each stage does:
+
+<BoxDiagram nodes={compilerNodes} edges={compilerEdges} selected="pico" title="From a .pico file to machine code" />
+
+Look at how much of the lower row is not ours. We write the top row and one lowering. From
+`linalg` on, MLIR and LLVM already have the passes, and we only choose their order. This is the
+reason to use MLIR: a new language needs a front end and a good place to hand over.
+
+### Setting up
+
+The code is in
+[`public/examples/pico`](https://github.com/irshadcc/irshadcc.github.io/tree/main/public/examples/pico)
+of this blog's repository. MLIR's C++ interfaces change with every release, so use version 20. On Ubuntu
+24.04 it comes as a package, and there is no need to build LLVM yourself:<Sidenote>Everything in this post
+was compiled and run on Ubuntu 24.04 with MLIR 20.1.2. Other systems with MLIR 20.1 should work, but I
+have not tried them.</Sidenote>
+
+```bash
+sudo apt install g++ cmake ninja-build python3 llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools
+```
+
+```bash
+git clone --depth 1 https://github.com/irshadcc/irshadcc.github.io && cd irshadcc.github.io/public/examples/pico
+```
+
+```bash
+cmake -S . -B build -G Ninja && ninja -C build
+```
+
+```bash
+build/picoc examples/layer.pico
+```
+
+`picoc` runs a program. With `--emit=` it stops early and prints the program at that stage, and this is
+how you will check each step below. The values are `pico`, `opt`, `linalg`, `fused`,
+`buffers`, `loops`, `llvm` and `llvm-ir`.
+
+Here are the source files, in the order we meet them:
+
+| File | Lines | Step |
+| --- | ---: | --- |
+| `Ast.h`, `Parser.cpp` | 351 | 1. Parse |
+| `PicoOps.td`, `PicoDialect.h`, `PicoDialect.cpp` | 270 | 2 and 4. Dialect, rewrites |
+| `IRGen.cpp` | 173 | 3. Generate IR |
+| `LowerToLinalg.cpp` | 184 | 5. Lower |
+| `Passes.h`, `Pipeline.cpp`, `picoc.cpp`, `Runtime.cpp`, `pico-opt.cpp` | 240 | 6. Machine code, tools |
+
+If you would rather type the compiler than read it, work in this order and use the checkpoint at the
+end of each step.
+
+## Step 1: Parse the text
+
+### Tokens
+
+The first job is to turn characters into structure. It starts with the **lexer**, which cuts the text
+into **tokens**: the smallest pieces with a meaning of their own, such as `relu`, `2.5` or `->`.
+Spaces and comments disappear here. Each token remembers its line and column, because every
+error message for the rest of the compiler depends on it:
+
+```cpp
+struct Token {
+  enum Kind { Name, Number, Symbol, End };
+  Kind kind = End;
+  StringRef text; // a slice of the source
+  mlir::Location loc;
+};
+```
+
+### Grammar
+
+The **grammar** says which sequences of tokens are valid. In the notation below, `{ … }` means "zero or
+more times" and `|` means "or". This is the part for expressions:
+
+```
+expr      = term { ( "+" | "-" ) term }
+term      = postfix { ( "*" | "@" ) postfix }
+postfix   = primary { "'" }
+primary   = literal | name | name "(" [ expr { "," expr } ] ")" | "(" expr ")"
+```
+
+Precedence is built into the layers. A sum is made of terms, and a term is made of products, so in
+`x @ w + b` the product is grouped first. There is no table of priorities anywhere.
+
+### Recursive descent
+
+A **recursive descent** parser has one function per grammar rule, and the functions call each other the
+way the rules mention each other. The two binary layers differ only in their operators, so they share
+one function:
+
+```cpp
+ExprPtr parseExpr() { return parseBinary("+-", [this] { return parseTerm(); }); }
+ExprPtr parseTerm() { return parseBinary("*@", [this] { return parsePostfix(); }); }
+
+// operand { op operand }, grouping to the left: a - b - c is (a - b) - c.
+template <typename Fn> ExprPtr parseBinary(StringRef ops, Fn parseOperand) {
+  ExprPtr lhs = parseOperand();
+  while (lhs && tok.kind == Token::Symbol && ops.contains(tok.text)) {
+    ExprPtr node = make(Expr::Binary, tok.loc);
+    node->op = tok.text[0];
+    advance();
+    ExprPtr rhs = parseOperand();
+    if (!rhs)
+      return nullptr;
+    node->args.push_back(std::move(lhs));
+    node->args.push_back(std::move(rhs));
+    lhs = std::move(node);
+  }
+  return lhs;
+}
+```
+
+The `while` loop is the `{ … }` of the grammar. Each time round, everything read so far becomes the
+*left* child of a new node, which is why `a - b - c` means `(a - b) - c`.
+
+The result is an **abstract syntax tree** (AST): one node per operation or variable, with its
+operands as children. Step through the parser as it builds the tree for our layer. The highlighted
+tokens are the ones the newest node covers:
+
+<AlgoSteps figure={layerParse} />
+
+Children are always finished before their parent. Code generation will visit the tree in the
+same order.
+
+**Checkpoint.** Break the syntax and look at the message. `fn main() { let x = [1, 2] print(x); }` gives:
+
+```
+syn.pico:1:28: error: expected ';' but found 'print'
+fn main() { let x = [1, 2] print(x); }
+                           ^
+```
+
+We get the source line and the caret for free. The parser reports errors with `mlir::emitError(loc)`,
+and MLIR's `SourceMgrDiagnosticHandler` prints them. Later stages use the same function.
+
+## Step 2: Define the dialect
+
+The tree knows that `x @ w` is a product, but not whether the product makes sense or how big the result
+is. We now need a representation that the compiler can check and transform.
+
+In MLIR, a program is made of **operations**. Each has a name, operands, results with types, and
+possibly attributes, which are constants known at compile time. A **dialect** is a named set of
+operations. Defining our own lets the program say `pico.matmul` where a lower-level one would have three loops, and
+"swap these two transposes" is an easy sentence about the first and a very hard one about the second.
+
+### Operations in ODS
+
+Operations are described in **ODS** (Operation Definition Specification), a declarative format that
+the `mlir-tblgen` tool turns into C++ classes. Here is the matrix product:
+
+```tablegen
+def MatMulOp : Pico_Op<"matmul",
+    [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let summary = "Matrix product of an m x k and a k x n tensor";
+  let arguments = (ins Pico_Tensor:$lhs, Pico_Tensor:$rhs);
+  let results = (outs Pico_Tensor:$result);
+  let assemblyFormat =
+      "$lhs `,` $rhs attr-dict `:` functional-type(operands, results)";
+  let hasCanonicalizer = 1;
+}
+```
+
+From these lines we get a class with `getLhs()` and `getRhs()`, a parser, a printer, and a verifier that
+rejects anything but two tensors of `f32`. The printed form follows `assemblyFormat`:
+
+```mlir
+%0 = pico.matmul %arg0, %arg1 : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
+```
+
+`Pure` is a **trait**, a promise about the operation. This one says that it has no side effects, so a
+pass may delete it if nobody uses the result, or compute it once if it appears twice. `pico.print` has
+the same kind of definition *without* `Pure`. If we added it by mistake, the compiler would delete
+every `print` in the program, since a print has no result for anyone to use.
+
+Nothing in this dialect describes functions. MLIR's `func` dialect has `func.func`, `func.call` and
+`func.return`, and they work with any types, so we use those.
+
+### Shape rules
+
+`InferTypeOpInterface` is an **interface**: a set of methods an operation agrees to implement. Ours
+computes the type of the result from the operands. For a matrix product:
+
+```cpp
+LogicalResult MatMulOp::inferReturnTypes(MLIRContext *, std::optional<Location> loc,
+                                         ValueRange operands, DictionaryAttr,
+                                         OpaqueProperties, RegionRange,
+                                         SmallVectorImpl<Type> &results) {
+  RankedTensorType lhs = tensorOf(operands[0]), rhs = tensorOf(operands[1]);
+  if (lhs.getRank() != 2 || rhs.getRank() != 2)
+    return emitOptionalError(loc, "matmul needs two matrices, got ", lhs, " and ", rhs);
+  if (lhs.getDimSize(1) != rhs.getDimSize(0))
+    return emitOptionalError(loc, "matmul inner sizes differ: ", lhs, " and ", rhs);
+  results.push_back(RankedTensorType::get({lhs.getDimSize(0), rhs.getDimSize(1)},
+                                          lhs.getElementType()));
+  return success();
+}
+```
+
+The rule is written once and used twice. Code generation calls it to find the type of each new
+operation, and the verifier calls it to check operations that came from a file or another pass.
+
+The elementwise operations follow NumPy's **broadcasting** rule, which lets you add a bias vector to
+every row of a matrix:
+
+1. Line the two shapes up from the right. Missing sizes on the left count as 1.
+2. Two sizes agree if they are equal, or if one of them is 1.
+3. The result takes the larger size in each position.
+
+Take `[3, 1]` and `[2]`. Lined up from the right, 1 meets 2, which gives 2. Then 3 meets a missing size,
+which gives 3. The result is `[3, 2]`. But `[3]` and `[2]` don't agree, and `inferBroadcast` in
+`PicoDialect.cpp` reports an error.
+
+**Checkpoint.** The second tool, `pico-opt`, is MLIR's `mlir-opt` with our dialect added. It reads IR
+directly, so you can test a dialect before there is a front end. Give it a wrong result type:
+
+```
+error: 'pico.add' op inferred type(s) 'tensor<2xf32>' are incompatible with return type(s) of operation 'tensor<3xf32>'
+```
+
+We wrote no code for this message. It comes with the interface.
+
+## Step 3: Generate IR
+
+Now we connect the two. `IRGen.cpp` walks the tree and creates one operation per node. It is a
+recursive function that emits the operands first, then the operation that uses them:
+
+```cpp
+SmallVector<Value> args;
+for (const ExprPtr &arg : expr.args) {
+  args.push_back(emit(*arg));
+  if (!args.back())
+    return nullptr;
+}
+if (expr.kind == Expr::Transpose)
+  return create<TransposeOp>(expr.loc, args);
+```
+
+`emit` returns a `Value`, the handle for an operation's result. Values are in **SSA form** (static
+single assignment): each is defined exactly once. That matches `let`, which never changes a
+variable. So a variable needs no operation at all. It is an entry in `variables`, a **symbol table** from names to
+values, and using it is a lookup.
+
+<JaxprSteps data={irgenSteps} title="Generating IR for layer" />
+
+`create` is a helper of ours, and it shows where shape errors come from:
+
+```cpp
+template <typename OpTy> Value create(Location loc, ValueRange operands) {
+  SmallVector<Type> types;
+  if (failed(OpTy::inferReturnTypes(builder.getContext(), loc, operands, /*attributes=*/{},
+                                    /*properties=*/nullptr, /*regions=*/{}, types)))
+    return nullptr;
+  return builder.create<OpTy>(loc, types, operands);
+}
+```
+
+Why not let `builder.create` infer the type itself? It can, but it assumes the operands are valid and
+aborts the whole compiler if they are not. A mistake in the user's program must produce a message, so
+we ask first.<Sidenote>Keep the two kinds of failure apart. A bug in the *user's* program gets a message and a clean exit. A
+bug in the *compiler* may crash, and should do so as early as possible.</Sidenote>
+
+Functions take two passes over the program. The first declares every function, and the second fills in
+the bodies, so a function can call another one defined further down.
+
+**Checkpoint.** `build/picoc examples/layer.pico --emit=pico` prints the IR in the figure. Multiplying
+a 2 × 2 by a 1 × 3 matrix prints the following:
+
+```
+mm.pico:4:11: error: matmul inner sizes differ: 'tensor<2x2xf32>' and 'tensor<1x3xf32>'
+  print(a @ b);
+          ^
+```
+
+## Step 4: Optimize
+
+Here the dialect starts to pay. At this level a transpose is one operation, so a fact about transposes is a
+few lines of code. MLIR has two forms for such facts, and its **canonicalizer** pass applies both, over and
+over, until nothing changes.
+
+### Folds
+
+A **fold** replaces an operation with something that already exists, or with a constant. It creates no new
+operation. Transposing twice gives back the original:
+
+```cpp
+OpFoldResult TransposeOp::fold(FoldAdaptor) {
+  // (x')' is x.
+  if (auto inner = getInput().getDefiningOp<TransposeOp>())
+    return inner.getInput();
+  return {};
+}
+```
+
+`getDefiningOp` follows a value back to the operation that produced it. If that is not a transpose, the
+fold returns nothing, meaning "no change".
+
+Arithmetic on constants folds too. In `x * (3 - 2)`, the subtraction folds to the constant 1, and then
+`MulOp::fold` sees a multiplication by 1 and returns `x`. Neither rule knows about the other.
+
+Be careful with facts that are true for real numbers but not for floats. It is tempting to fold `x + 0` to
+`x`. In floating point, $-0 + 0 = +0$, so this would change the result when $x = -0$. Pico folds `x * 1`,
+which is exact for every ordinary $x$, and leaves `x + 0` alone.<Sidenote>Real compilers offer a flag such as
+`-ffast-math` for people who accept the small differences. The default should give the same answer as the
+program that was written.</Sidenote>
+
+### Rewrite patterns
+
+A **rewrite pattern** may create new operations. The product of two transposes is the transpose of
+a product, which needs one transpose where there were two. We should prove that before we put it in a compiler. Write
+$A$ for an $m \times k$ matrix and $B$ for a $k \times n$ one, and take one element of $B^\top A^\top$:
+
+$$
+\begin{aligned}
+(B^\top A^\top)_{ij} &= \sum_{p} (B^\top)_{ip}\,(A^\top)_{pj} && \text{definition of the product} \\
+&= \sum_{p} B_{pi}\,A_{jp} && \text{definition of the transpose, twice} \\
+&= \sum_{p} A_{jp}\,B_{pi} && \text{multiplication commutes} \\
+&= (AB)_{ji} && \text{definition of the product} \\
+&= \big((AB)^\top\big)_{ij} && \text{definition of the transpose}
+\end{aligned}
+$$
+
+It holds exactly for floats as well. The only step that reorders anything swaps the two factors of a
+product, and that never changes a floating-point result. The sum over $p$ runs in the same order on
+both sides. As code:
+
+```cpp
+// b' @ a'  ->  (a @ b)'      One transpose instead of two.
+struct MatMulOfTransposes : OpRewritePattern<MatMulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(MatMulOp op, PatternRewriter &rewriter) const override {
+    auto lhs = op.getLhs().getDefiningOp<TransposeOp>();
+    auto rhs = op.getRhs().getDefiningOp<TransposeOp>();
+    if (!lhs || !rhs)
+      return failure();
+    // If something else needs b' or a', they stay, and the rewrite would only add work.
+    if (!lhs->hasOneUse() || !rhs->hasOneUse())
+      return failure();
+    Value product = rewriter.create<MatMulOp>(op.getLoc(), rhs.getInput(), lhs.getInput());
+    rewriter.replaceOpWithNewOp<TransposeOp>(op, product);
+    return success();
+  }
+};
+```
+
+Every pattern has this shape: *match*, leaving with `failure()` if anything is not as expected, then
+*rewrite*. Make all changes through `rewriter`, never directly, because the driver must know what
+changed to decide what to look at next.
+
+Small rules add up. Step through what happens to `(b' @ a')'`:
+
+<AlgoSteps figure={rewriteFigure} />
+
+Three transposes are gone, and no rule mentions three transposes.
+
+**Checkpoint.** Put `return (b' @ a')';` in a function and compare `--emit=pico` with
+`--emit=opt`. The second should contain a single `pico.matmul`.
+
+## Step 5: Lower to loop nests
+
+**Lowering** replaces operations with more detailed ones. We could go straight to `for` loops, but MLIR has a
+better stop on the way. The `linalg` dialect describes a loop nest without writing it out, and MLIR already
+knows how to fuse, tile and vectorize that description.
+
+### An elementwise operation
+
+The central operation is `linalg.generic`. This is the addition in our layer, a 2 × 2 tensor plus a
+vector of two, lightly renamed:
+
+```mlir
+#all = affine_map<(d0, d1) -> (d0, d1)>
+#col = affine_map<(d0, d1) -> (d1)>
+
+%sum = linalg.generic {indexing_maps = [#all, #col, #all],
+                       iterator_types = ["parallel", "parallel"]}
+    ins(%xw, %b : tensor<2x2xf32>, tensor<2xf32>) outs(%empty : tensor<2x2xf32>) {
+  ^bb0(%in: f32, %in_1: f32, %out: f32):
+    %7 = arith.addf %in, %in_1 : f32
+    linalg.yield %7 : f32
+} -> tensor<2x2xf32>
+```
+
+It has three parts:
+
+- **Iterator types** name the loops. There are two, `d0` over rows and `d1` over columns. `parallel` means
+  the iterations don't depend on each other.
+- **Indexing maps**, one per operand, say which element to use in iteration `(d0, d1)`. The output uses
+  `(d0, d1)`. The bias uses `(d1)` alone: it ignores the row.
+- **The body** computes one element from one element of each input.
+
+So broadcasting needs no copying and no special case. It is just a map that ignores a loop. Pick an
+element of the result and see where it reads from:
+
+<BroadcastMap title="Which elements does each result read?" />
+
+The maps follow the shape rule from step 2. A dimension that is missing from the operand is left out of its
+map, and a dimension of size 1 that gets stretched is read at 0:
+
+```cpp
+SmallVector<AffineExpr> exprs;
+for (int64_t i = 0; i < type.getRank(); ++i) {
+  bool stretched = type.getDimSize(i) == 1 && result.getDimSize(missing + i) != 1;
+  exprs.push_back(stretched ? getAffineConstantExpr(0, context)
+                            : getAffineDimExpr(missing + i, context));
+}
+```
+
+All elementwise operations differ only in the body, so one template covers `add`, `sub` and `mul`, and
+`relu` uses the same helper with `arith.maximumf`.
+
+### The matrix product
+
+One element of a product is a sum, $C_{ij} = \sum_p A_{ip} B_{pj}$, and a sum needs a starting value.
+`linalg.matmul` adds to whatever its output already holds, so the pattern fills the output with
+zeros first:
+
+```cpp
+Value empty = emptyLike(rewriter, loc, op.getResult());
+// linalg.matmul adds to its output, so the output has to start at zero.
+Value zero = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0));
+Value zeros = rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
+rewriter.replaceOpWithNewOp<linalg::MatmulOp>(op, adaptor.getOperands(), zeros);
+```
+
+### The conversion
+
+Optimization patterns are optional: if one doesn't match, the program is still fine. A lowering is not. If a
+single `pico` operation is left over, no later pass knows what to do with it. So the lowering uses MLIR's **dialect
+conversion**, which takes the patterns *and* a description of what counts as finished:
+
+```cpp
+// Success means that no pico operation is left.
+ConversionTarget target(getContext());
+target.addIllegalDialect<PicoDialect>();
+target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
+```
+
+If you forget the pattern for `relu`, the pass fails and names the operation:
+
+```
+error: failed to legalize operation 'pico.relu' that was explicitly marked illegal
+```
+
+### Fusion for free
+
+After this step our layer has two `linalg.generic` operations, one for `+ b` and one for
+`relu`. Run separately, each walks over the whole tensor. MLIR's `linalg-fuse-elementwise-ops` pass
+merges them, because the maps show that the second reads each element exactly where the first wrote it:
+
+```mlir
+%3 = linalg.generic {indexing_maps = [#map, #map1, #map], iterator_types = ["parallel", "parallel"]} ins(%2, %arg2 : tensor<2x2xf32>, tensor<2xf32>) outs(%0 : tensor<2x2xf32>) {
+^bb0(%in: f32, %in_0: f32, %out: f32):
+  %4 = arith.addf %in, %in_0 : f32
+  %5 = arith.maximumf %4, %cst : f32
+  linalg.yield %5 : f32
+} -> tensor<2x2xf32>
+```
+
+We wrote nothing for this. The pass has never heard of Pico, and this is what you gain from lowering to a shared
+dialect.
+
+**Checkpoint.** `--emit=linalg` shows two `linalg.generic` operations in `@layer`, and `--emit=fused` shows
+one.
+
+## Step 6: Down to machine code
+
+### The pipeline
+
+From here on every pass is MLIR's own, and our part is the list in `Pipeline.cpp`. Follow `layer` all the way
+down. Operation names are coloured by dialect, and the bar counts them:
+
+<LoweringExplorer stages="pico" stage="pico" title="layer at each stage of picoc" />
+
+Three things to look for:
+
+- **In `buffers`**, tensors have become **memrefs**, which are references to memory. There is a single `memref.alloc`. The
+  product writes into it, and the fused loop then updates it in place, reading and writing `%alloc`. The
+  *one-shot bufferization* pass worked out that nobody needs the product afterwards.
+- **In `loops`**, the two maps have turned into subscripts: `%alloc[%arg3, %arg4]` and
+  `%arg2[%arg4]`.
+- **In `llvm`**, each memref argument has become several plain ones: two pointers, an offset, and a size and
+  a stride for each dimension.
+
+Check one element by hand with the numbers from the introduction. Row 0 of `x` is $(1, 2, 3)$ and column 0
+of `w` is $(1, 0, -1)$, so the product is $1 \cdot 1 + 2 \cdot 0 + 3 \cdot (-1) = -2$. Adding the bias gives
+$-2 + 2.5 = 0.5$, and relu leaves it alone: the first number printed is 0.5.
+
+### Freeing memory
+
+Allocated memory must be freed exactly once, and functions make that harder. In
+`fn same(x: [2]) -> [2] { return x; }`, the result *is* the argument. If both the caller's variable and the
+result were freed, the program would free the same memory twice.
+
+MLIR's buffer deallocation pipeline tracks who owns each buffer and inserts the calls to free. When `same` returns
+a buffer it doesn't own, the pipeline inserts a `bufferization.clone`, so that the caller always gets a
+buffer of its own.
+
+My first version of Pico got this wrong. The pipeline inserted the clone, but no later pass lowered it. The
+layer example worked, and `same` failed with this error:
+
+```
+error: LLVM Translation failed for operation: builtin.unrealized_conversion_cast
+```
+
+It is the message you will see most often while building a pipeline, and it says little about the cause. MLIR
+inserts temporary casts between converted and unconverted code, and removes them once both sides are converted. A cast that
+stays means that *something next to it was never lowered*. To find out what, print the program with `--emit=llvm` and look
+for the operation that is not in the `llvm` dialect. Here it was `bufferization.clone`, and the fix was
+one line, `createBufferizationToMemRefPass()`.
+
+### Running it
+
+`picoc` translates the LLVM dialect to LLVM IR and hands it to LLVM's **JIT** (just-in-time compiler), which
+optimizes it, writes machine code into memory and returns a pointer to `main`.
+
+One thing is still missing. Generated code can't print by itself, so `pico.print` was lowered to a call to
+a C++ function, `pico_print` in `Runtime.cpp`. The JIT has to be told where that function is:
+
+```cpp
+symbols[mangle("_mlir_ciface_pico_print")] = {
+    llvm::orc::ExecutorAddr::fromPtr(&_mlir_ciface_pico_print),
+    llvm::JITSymbolFlags::Exported};
+```
+
+Such a function is called a **runtime**. Larger languages have large ones, with memory management and threads.
+Ours is a single function.
+
+**Checkpoint.** `examples/fit.pico` fits the line $y = 2x + 1$ to three points by gradient descent, with one call
+to `step` per iteration:
+
+```python
+fn step(w: [2, 1], x: [3, 2], y: [3, 1]) -> [2, 1] {
+  let error = x @ w - y;
+  return w - 0.4 * (x' @ error);
+}
+```
+
+After four steps from zero, the slope and the intercept are close to 2 and 1:
+
+```
+[[1.6, 1.2]]
+[[1.92, 0.96]]
+[[1.984, 1.008]]
+[[1.9968, 0.9984]]
+```
+
+You have written a compiler that can train a model, if a very small one.
+
+## Test it
+
+Compilers fail in quiet ways: a wrong rewrite gives a wrong number, not a crash. MLIR projects test with two
+small tools. **lit** runs the command that a test file carries in its first lines, and **FileCheck**
+compares the output with the `CHECK` lines in the same file:
+
+```mlir
+// RUN: pico-opt %s --canonicalize --split-input-file | FileCheck %s
+
+// CHECK-LABEL: @double_transpose
+// CHECK-SAME:    %[[X:.*]]: tensor<2x3xf32>
+// CHECK-NEXT:    return %[[X]]
+func.func @double_transpose(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+  %0 = pico.transpose %x : (tensor<2x3xf32>) -> tensor<3x2xf32>
+  %1 = pico.transpose %0 : (tensor<3x2xf32>) -> tensor<2x3xf32>
+  return %1 : tensor<2x3xf32>
+}
+```
+
+`%[[X:.*]]` matches any value name and remembers it as `X`, and `%[[X]]` must match the same name again. So the test
+doesn't break when MLIR numbers its values differently. `CHECK-NEXT` demands the very next line, which
+proves that no transpose is left in between. Run all tests with `ninja -C build check`.
+
+Write one such test for each fold and pattern, including a case where it must *not* fire. `x * 1` is a good
+example: if the ones have a larger shape than `x`, the result has that larger shape and can't be replaced with `x`.
+
+Tests you write only cover cases you thought of. **Fuzzing** covers others. A script generates random valid
+programs, computes the answer in a second way, and compares. For Pico, the second way is NumPy. My first
+run of 300 programs failed 84 times, all from the missing clone lowering above, while every example I had
+written by hand passed.<Sidenote>After the fix, 400 random programs matched NumPy, and a further run of 300
+also matched on the sign of zero. I also compiled 120 of them ahead of time with AddressSanitizer, which found
+no leaks and no invalid memory accesses. The elements were small integers and halves, so that results could be compared
+exactly.</Sidenote>
+
+## Your turn: add an operation
+
+Reading a compiler teaches you some of it, and changing one teaches you the rest. Let's add `sum(x)`, which adds
+up all elements and returns a scalar. Every new operation takes the same five changes:
+
+1. **Define it** in `PicoOps.td`. Copy `TransposeOp`, rename it, and remove `hasFolder`.
+2. **Give it a shape rule** in `PicoDialect.cpp`. The result has shape `[]` whatever the input is.
+3. **Generate it** in `IRGen.cpp`. Handle the name `sum` next to `relu` in `emitCall`, and reserve it in
+   `declare`.
+4. **Lower it** in `LowerToLinalg.cpp`, and add the pattern to the list.
+5. **Test it** with a new file in `test/`.
+
+The fourth is the interesting one. The output has no dimensions, so its map is
+`(d0, d1) -> ()`: every iteration writes to the same place. The loops therefore depend on each other, and their
+iterator type is `reduction`, not `parallel`. As with the matrix product, the output must
+start at zero:
+
+```cpp
+AffineMap maps[] = {rewriter.getMultiDimIdentityMap(rank),
+                    AffineMap::get(rank, 0, rewriter.getContext())};
+SmallVector<utils::IteratorType> loops(rank, utils::IteratorType::reduction);
+```
+
+The body takes the element and the running total, and yields their sum. With it, `print(sum(x * x) * 0.25);` prints
+the mean square of a 2 × 2 tensor. Try it before looking at my solution in `exercises/sum.patch`. Apply that
+with `patch -p1 < exercises/sum.patch`.
+
+More exercises, roughly from easy to hard. I have not written solutions to these:
+
+- **Scientific notation.** Make the lexer accept `1e-3`.
+- **Fold a transposed constant.** `[[1, 2, 3]]'` should become a constant at compile time.
+- **Division and `exp`.** Use `arith.divf` and `math.exp`. Then write softmax in Pico. What does `sum` still need for that?
+- **Inlining.** Add MLIR's inliner pass, so that the rewrites can see across function calls. Your dialect has to
+  implement `DialectInlinerInterface`.
+- **Product order.** `a @ b @ v` with a vector-shaped `v` is cheaper as `a @ (b @ v)`. Write the
+  pattern. Is it exact for floats? If not, when should it run?
+- **Loops.** Add `repeat 100 { … }` to the language, so that `fit.pico` doesn't need a line per step. Look
+  at `scf.for` and its `iter_args`.
+- **Speed.** Tile the matrix product as in [the MLIR post](/blog/mlir/#scheduling-with-the-transform-dialect)
+  and measure it on 512 × 512 inputs.
+
+## When it goes wrong
+
+These are messages I got from Pico by making the mistake on the right, apart from the last row, which is a habit worth having:
+
+| You see | Look for |
+| --- | --- |
+| `Building op … but it isn't known in this MLIRContext` | The dialect was not registered or loaded |
+| `failed to legalize operation …` | A missing lowering pattern, or one that returned `failure()` |
+| `LLVM Translation failed for operation: builtin.unrealized_conversion_cast` | An operation that no pass lowered; find it with `--emit=llvm` |
+| `inferred type(s) … are incompatible with return type(s)` | IR whose result type breaks the operation's shape rule |
+| The output is wrong | Add `--mlir-print-ir-after-all` and find the first pass whose output is wrong |
+
+`--mlir-print-ir-after-all` is the most useful of MLIR's debugging options. It prints the program after every pass, and
+both `picoc` and `pico-opt` accept it.
+
+## Summary
+
+- **A compiler is a chain of small translations.** Text becomes a tree, the tree becomes operations, and the operations become more
+  detailed until they are instructions. You can print and check the program after every step.
+- **A dialect keeps the meaning of a program visible.** While a transpose is a single operation, checking its
+  shape, folding it away or moving it past a product takes a few lines.
+- **Write each rule once, in the dialect.** The same shape rule serves code generation, the verifier and the error messages.
+- **Lower to something shared as early as you can.** After `linalg`, fusion, memory planning and code generation were
+  a list of existing passes.
+- **Test against a second source of truth.** Hand-written examples passed while more than a quarter of random programs
+  failed.
+
+## References
+
+- The complete source: [`public/examples/pico`](https://github.com/irshadcc/irshadcc.github.io/tree/main/public/examples/pico).
+- MLIR's own [Toy tutorial](https://mlir.llvm.org/docs/Tutorials/Toy/), a longer example that adds generic functions,
+  inlining and a struct type.
+- MLIR documentation: [ODS](https://mlir.llvm.org/docs/DefiningDialects/Operations/),
+  [pattern rewriting](https://mlir.llvm.org/docs/PatternRewriter/),
+  [dialect conversion](https://mlir.llvm.org/docs/DialectConversion/),
+  [linalg](https://mlir.llvm.org/docs/Dialects/Linalg/) and
+  [bufferization](https://mlir.llvm.org/docs/Bufferization/).
+- Chris Lattner et al., [MLIR: A Compiler Infrastructure for the End of Moore's Law](https://arxiv.org/abs/2002.11054), 2020.
+- On this blog: [MLIR, One Lowering at a Time](/blog/mlir/), and [PyTorch's Inductor](/blog/torch-inductor/) for a
+  compiler that fuses loops in a production framework.

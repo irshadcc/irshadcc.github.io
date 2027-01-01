@@ -1,0 +1,113 @@
+--- a/src/IRGen.cpp
++++ b/src/IRGen.cpp
+@@ -42,7 +42,7 @@
+     if (isMain != !fn.result || (isMain && !fn.params.empty()))
+       return emitError(fn.loc) << (isMain ? "main takes no parameters and returns nothing"
+                                           : "this function needs a result shape");
+-    if (fn.name == "relu" || functions.count(fn.name))
++    if (fn.name == "relu" || fn.name == "sum" || functions.count(fn.name))
+       return emitError(fn.loc) << "'" << fn.name << "' is already defined";
+     SmallVector<Type> inputs, results;
+     for (const Param &param : fn.params)
+@@ -146,6 +146,8 @@
+   Value emitCall(const Expr &expr, ArrayRef<Value> args) {
+     if (expr.name == "relu" && args.size() == 1)
+       return builder.create<ReluOp>(expr.loc, args[0]);
++    if (expr.name == "sum" && args.size() == 1)
++      return create<SumOp>(expr.loc, args);
+     func::FuncOp callee = functions.lookup(expr.name);
+     if (!callee || expr.name == "main") {
+       emitError(expr.loc) << "no function '" << expr.name << "' to call here";
+--- a/src/LowerToLinalg.cpp
++++ b/src/LowerToLinalg.cpp
+@@ -117,6 +117,29 @@
+   }
+ };
+ 
++// Every loop is a reduction: the output map has no dimensions, so all elements meet in one place.
++struct SumLowering : OpConversionPattern<SumOp> {
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult matchAndRewrite(SumOp op, OpAdaptor adaptor,
++                                ConversionPatternRewriter &rewriter) const override {
++    Location loc = op.getLoc();
++    int64_t rank = cast<RankedTensorType>(op.getInput().getType()).getRank();
++    Value empty = emptyLike(rewriter, loc, op.getResult());
++    Value zero = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0));
++    Value init = rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
++    AffineMap maps[] = {rewriter.getMultiDimIdentityMap(rank),
++                        AffineMap::get(rank, 0, rewriter.getContext())};
++    SmallVector<utils::IteratorType> loops(rank, utils::IteratorType::reduction);
++    rewriter.replaceOpWithNewOp<linalg::GenericOp>(
++        op, op.getType(), adaptor.getInput(), init, maps, loops,
++        [](OpBuilder &b, Location loc, ValueRange e) { // e[0]: element, e[1]: running total
++          Value total = b.create<arith::AddFOp>(loc, e[1], e[0]);
++          b.create<linalg::YieldOp>(loc, total);
++        });
++    return success();
++  }
++};
++
+ // pico.print -> a call to pico_print in Runtime.cpp. The runtime function takes a buffer of any
+ // rank, so the tensor is viewed as a memref and its shape is erased from the type.
+ struct PrintLowering : OpConversionPattern<PrintOp> {
+@@ -160,7 +183,8 @@
+     RewritePatternSet patterns(&getContext());
+     patterns.add<ConstantLowering, BinaryLowering<AddOp, arith::AddFOp>,
+                  BinaryLowering<SubOp, arith::SubFOp>, BinaryLowering<MulOp, arith::MulFOp>,
+-                 ReluLowering, MatMulLowering, TransposeLowering, PrintLowering>(&getContext());
++                 ReluLowering, MatMulLowering, TransposeLowering, SumLowering, PrintLowering>(
++        &getContext());
+     if (failed(applyPartialConversion(module, target, std::move(patterns))))
+       signalPassFailure();
+   }
+--- a/src/PicoDialect.cpp
++++ b/src/PicoDialect.cpp
+@@ -93,6 +93,15 @@
+   return success();
+ }
+ 
++// Whatever the input's shape, the result is a scalar.
++LogicalResult SumOp::inferReturnTypes(MLIRContext *, std::optional<Location>,
++                                      ValueRange operands, DictionaryAttr,
++                                      OpaqueProperties, RegionRange,
++                                      SmallVectorImpl<Type> &results) {
++  results.push_back(RankedTensorType::get({}, tensorOf(operands[0]).getElementType()));
++  return success();
++}
++
+ //===----------------------------------------------------------------------===//
+ // Folds: simplifications that create no new operation
+ //===----------------------------------------------------------------------===//
+--- a/src/PicoOps.td
++++ b/src/PicoOps.td
+@@ -77,6 +77,15 @@
+   let assemblyFormat = "$input attr-dict `:` type($input)";
+ }
+ 
++def SumOp : Pico_Op<"sum",
++    [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
++  let summary = "Add up all the elements of a tensor";
++  let arguments = (ins Pico_Tensor:$input);
++  let results = (outs Pico_Tensor:$result);
++  let assemblyFormat =
++      "$input attr-dict `:` functional-type(operands, results)";
++}
++
+ // Not Pure: printing is a side effect, so the compiler must never delete it.
+ def PrintOp : Pico_Op<"print"> {
+   let summary = "Print a tensor to standard output";
+--- a/test/sum.pico
++++ b/test/sum.pico
+@@ -0,0 +1,12 @@
++# RUN: picoc %s | FileCheck %s
++
++fn main() {
++  let x = [[1, 2], [3, 4]];
++  # CHECK:      {{^}}10{{$}}
++  print(sum(x));
++  # The mean squared error of a prediction.
++  # CHECK-NEXT: {{^}}7.5{{$}}
++  print(sum(x * x) * 0.25);
++  # CHECK-NEXT: {{^}}5{{$}}
++  print(sum(5));
++}
