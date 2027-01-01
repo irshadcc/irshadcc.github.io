@@ -203,6 +203,22 @@ function resolveTopic(rawTag: string | undefined): {
 	};
 }
 
+export function resolvePostTopic(tags: string[]): {
+	slug: string;
+	label: string;
+	tone: FolderTone;
+	emblem: FolderEmblem;
+} {
+	const primaryTag = tags.find((tag) => tag !== "Draft");
+	const topic = resolveTopic(primaryTag);
+	return {
+		slug: slugify(topic.label) || "uncategorized",
+		label: topic.label,
+		tone: topic.tone,
+		emblem: topic.emblem,
+	};
+}
+
 export function groupDraftPostsIntoFolders(posts: CollectionEntry<"posts">[]): {
 	folders: DraftFolder[];
 	allPosts: DraftPostItem[];

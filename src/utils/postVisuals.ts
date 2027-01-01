@@ -384,17 +384,21 @@ function fmt(n: number): string {
 	return n.toFixed(1);
 }
 
-const meshCache = new Map<SurfaceKind, SurfaceMesh>();
+const meshCache = new Map<string, SurfaceMesh>();
 
 /**
- * Computes a smooth, painter-sorted 13x13 isometric Viridis 3D surface mesh
- * inside viewBox 0 0 96 64 for dark-obsidian visual tiles.
+ * Computes a smooth, painter-sorted isometric Viridis 3D surface mesh
+ * inside viewBox 0 0 96 64 for dark-obsidian tiles and high-res post covers.
  */
-export function buildSurfaceMesh(kind: SurfaceKind): SurfaceMesh {
-	const cached = meshCache.get(kind);
+export function buildSurfaceMesh(
+	kind: SurfaceKind,
+	resolution: "tile" | "cover" = "tile",
+): SurfaceMesh {
+	const cacheKey = `${kind}:${resolution}`;
+	const cached = meshCache.get(cacheKey);
 	if (cached) return cached;
 
-	const N = 13;
+	const N = resolution === "cover" ? 24 : 15;
 	const rawZ: number[][] = [];
 	let zMin = Number.POSITIVE_INFINITY;
 	let zMax = Number.NEGATIVE_INFINITY;
@@ -470,6 +474,6 @@ export function buildSurfaceMesh(kind: SurfaceKind): SurfaceMesh {
 	const mesh: SurfaceMesh = {
 		quads: quadsWithDepth.map((q) => q.quad),
 	};
-	meshCache.set(kind, mesh);
+	meshCache.set(cacheKey, mesh);
 	return mesh;
 }

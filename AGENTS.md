@@ -310,8 +310,10 @@ When no component fits, build one rather than settling for a static image.
 
 Draft posts live on `/drafts`, organized into sleek tabbed topic folios with no literal folder
 icons (`src/components/DraftFolderBrowser.astro`). Opening a folder hides the top `Drafts` header
-and folder title and lists each post with a full-row-height dark-obsidian SVG tile beside its
-title and a 1–2 line short description (no date or reading-time column).
+and folder title and lists each post with a large dark-obsidian SVG tile beside its title and a
+1–2 line short description (no date or reading-time column). The same dark-obsidian SVG is also
+rendered automatically as the full-width cover at the top of each draft post page
+(`src/pages/blog/[slug].astro`).
 
 Whenever you add a new draft post:
 
