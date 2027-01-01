@@ -56,7 +56,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
+  ch. 4 (`single-layer-regression`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -82,7 +82,7 @@ equation number.
 
 ## Part 2: shallow networks
 
-- [ ] **Ch. 4. Single-layer networks: regression** — slug `single-layer-regression`
+- [x] **Ch. 4. Single-layer networks: regression** — slug `single-layer-regression` (done: `/blog/single-layer-regression/`)
   *Depends on: Ch. 3.*
   Linear regression, basis functions, least squares, the geometry of the solution, the Gaussian noise model.
   - Proof: maximum likelihood with Gaussian noise gives least squares.
