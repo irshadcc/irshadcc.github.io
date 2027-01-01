@@ -54,7 +54,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`).
 - Partly covered, write a full chapter post: ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
   link to them and do not repeat them.
@@ -173,7 +173,7 @@ equation number.
   - Exercise: show that the Jacobian of a triangular map has determinant equal to the product of its diagonal.
   - Related: `latent-variable-models` and `probability-foundations` (link to both).
 
-- [ ] **Ch. 19. Autoencoders** — slug `autoencoders`
+- [x] **Ch. 19. Autoencoders** — slug `autoencoders` (done: `/blog/autoencoders/`)
   *Depends on: Ch. 6, Ch. 16.*
   Undercomplete and sparse autoencoders, denoising, the link to PCA.
   - Proof: a linear autoencoder with squared loss learns the principal subspace (state the result and prove the 1-D case).

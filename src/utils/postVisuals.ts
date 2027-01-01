@@ -45,6 +45,7 @@ export type DiagramKind =
 	| "latent-decoder"
 	| "adversarial-pair"
 	| "bent-grid"
+	| "bottleneck"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -186,6 +187,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 		kind: "adversarial-pair",
 	},
 	"normalizing-flows": { mode: "diagram", kind: "bent-grid" },
+	autoencoders: { mode: "diagram", kind: "bottleneck" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {
