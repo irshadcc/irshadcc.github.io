@@ -44,6 +44,7 @@ export type DiagramKind =
 	| "mixture-clusters"
 	| "latent-decoder"
 	| "adversarial-pair"
+	| "bent-grid"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -184,6 +185,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 		mode: "diagram",
 		kind: "adversarial-pair",
 	},
+	"normalizing-flows": { mode: "diagram", kind: "bent-grid" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {

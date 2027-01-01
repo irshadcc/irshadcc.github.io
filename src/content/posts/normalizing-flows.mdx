@@ -1,0 +1,448 @@
+---
+title: "Normalizing Flows: Bending a Bell Curve into Any Shape"
+description: "Stretch and bend a bell curve with a network that can be run backwards, and you can both draw new data and say exactly how probable any point is. This post follows chapter 18 of Bishop and Bishop's Deep Learning: the change of variables, coupling layers, autoregressive flows and continuous flows, with a small trained flow you can take apart layer by layer."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import FlowLab from "../../utils/deeplearning/FlowLab.astro";
+import HeatGrid from "../../utils/deeplearning/HeatGrid.astro";
+import PhotoRow from "../../utils/deeplearning/PhotoRow.astro";
+import RegionPlot from "../../utils/deeplearning/RegionPlot.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import {
+	driftPlot,
+	jacobianPanels,
+	layerEdges,
+	layerNodes,
+	moonPanels,
+	pathPlot,
+} from "../../utils/deeplearning/chapter18Figures";
+import fakes from "../../assets/normalizing-flows/samples.webp";
+import real from "../../assets/normalizing-flows/real.webp";
+
+## Background
+
+Draw a square grid on a sheet of rubber and scatter some sand on it. Now pull the sheet into a strange shape. Where the rubber is stretched, the sand gets thin. Where it is squeezed, the sand piles up. If you know how much each little square has grown or shrunk, you know exactly how much sand lies everywhere. And as long as the sheet does not tear or fold, you can let go, and every grain returns to its old place.
+
+A **normalizing flow** does this with probability. The sand is a bell curve, and the sheet is bent by a neural network that can be run backwards. This matters because other generative models give something up. The network of a [variational autoencoder](/blog/continuous-latent-variables/) has a likelihood that we can only bound, and a [GAN](/blog/generative-adversarial-networks/) has none that we can compute at all. A flow gives the likelihood exactly, and it can still draw samples.
+
+This post follows chapter 18 of Bishop and Bishop's *Deep Learning: Foundations and Concepts*. First we find out how a density changes when **space is bent**. Then come three ways to build networks that can be undone: **coupling layers**, **autoregressive flows** and **continuous flows**. Short introductions are in the posts on [latent-variable models](/blog/latent-variable-models/#normalizing-flows-exact-likelihood) and [probability](/blog/probability-foundations/#transformation-of-densities). Here we prove the formulas, and train some flows.
+
+## How a density changes
+
+### One dimension
+
+Draw $z$ from a density $p_z$ and compute $x = f(z)$. What is the density $p_x$ of the result? We need $f$ to be **invertible**: every $x$ comes from exactly one $z$. Write $z = g(x)$ for the way back. In one dimension, a smooth invertible $f$ either always rises or always falls.
+
+Suppose $f$ rises. Then $f(z) \le x$ says the same as $z \le g(x)$. Write $F_x$ and $F_z$ for the probabilities of staying below a value:
+
+$$
+\begin{aligned}
+F_x(x) &= P\big(f(z) \le x\big) = P\big(z \le g(x)\big) = F_z\big(g(x)\big) && f \text{ rises} \\
+p_x(x) &= \frac{d}{dx}F_z\big(g(x)\big) = p_z\big(g(x)\big)\,g'(x) && \text{density = derivative of } F \text{; chain rule.}
+\end{aligned}
+$$
+
+If $f$ falls, the inequality turns around:
+
+$$
+\begin{aligned}
+F_x(x) &= P\big(z \ge g(x)\big) = 1 - F_z\big(g(x)\big) && f \text{ falls} \\
+p_x(x) &= -p_z\big(g(x)\big)\,g'(x) && \text{chain rule; here } g' \text{ is negative.}
+\end{aligned}
+$$
+
+One formula covers both cases, the **change of variables**:
+
+$$
+p_x(x) = p_z\big(g(x)\big)\,\big|g'(x)\big| = \frac{p_z(z)}{\big|f'(z)\big|}, \qquad z = g(x).
+$$
+
+The second form uses the derivative of an inverse: from $f(g(x)) = x$, the chain rule gives $f'(z)\,g'(x) = 1$. In words: find the point that $x$ came from, take the density there, and divide by how much $f$ stretches the space around it.
+
+### Many dimensions
+
+In $D$ dimensions, $f$ has a whole table of derivatives, the **Jacobian** $\mathbf{J}$ with entries $J_{ij} = \partial x_i/\partial z_j$. Close to a point, $f$ acts like multiplication by $\mathbf{J}$. This turns a tiny cube into a tiny slanted box, and the volume grows by the factor $|\det\mathbf{J}|$. The probability inside does not change, so
+
+$$
+\begin{aligned}
+p_x(\mathbf{x})\,|\det\mathbf{J}|\,\Delta V &= p_z(\mathbf{z})\,\Delta V && \text{same probability in the cube and in the box} \\
+\ln p_x(\mathbf{x}) &= \ln p_z(\mathbf{z}) - \ln|\det\mathbf{J}(\mathbf{z})| && \text{divide by the volume, take the logarithm.}
+\end{aligned}
+$$
+
+This is the same rule that is used for changing variables in an integral. We want to use a neural network as $f$. That sets three conditions:
+
+1. The network must be invertible. So $\mathbf{x}$ and $\mathbf{z}$ need the same number of dimensions.
+2. The way back must be cheap to compute.
+3. The determinant must be cheap as well. For a general $D \times D$ matrix it takes about $D^3$ operations. For a colour picture with $32 \times 32$ pixels, $D = 3{,}072$ and $D^3$ is about 29 billion, for one picture and one step of training.
+
+### Layers add up
+
+One simple layer cannot do much, so we stack many. Let $\mathbf{z}_0 = \mathbf{z}$, and let layer $k$ compute $\mathbf{z}_k = f_k(\mathbf{z}_{k-1})$, up to $\mathbf{z}_K = \mathbf{x}$. If every layer is invertible, so is the stack: undo the last one first. For the determinant,
+
+$$
+\begin{aligned}
+\mathbf{J} &= \mathbf{J}_K\cdots\mathbf{J}_2\,\mathbf{J}_1 && \text{chain rule} \\
+\det\mathbf{J} &= \det\mathbf{J}_K\cdots\det\mathbf{J}_2\,\det\mathbf{J}_1 && \det(\mathbf{A}\mathbf{B}) = \det\mathbf{A}\,\det\mathbf{B} \\
+\ln p_x(\mathbf{x}) &= \ln p_z(\mathbf{z}) - \sum_{k=1}^{K}\ln|\det\mathbf{J}_k| && \text{the logarithm turns products into sums.}
+\end{aligned}
+$$
+
+Each layer keeps its own account, and we add up the accounts. This also explains the name. The probability *flows* through the layers, and the way back turns the data into a *normal* distribution.
+
+The layers must not all be linear. A linear map only shifts, turns and stretches a bell curve, and the result is still a bell curve. To get anything else, we need layers that stretch by different amounts in different places.
+
+Training is ordinary maximum likelihood. Send the data backwards through the layers, and change the weights to make the average of $\ln p_x(\mathbf{x})$ as large as possible. No bound and no second network are needed.
+
+## Coupling flows
+
+### A layer that is easy to undo
+
+The trick of the **coupling layer** (Dinh, Sohl-Dickstein and Bengio, 2016) is to change only half of the numbers at a time, and to let the other half decide how. Split $\mathbf{z}$ into two halves, $\mathbf{z}_A$ and $\mathbf{z}_B$:
+
+$$
+\mathbf{x}_A = \mathbf{z}_A, \qquad \mathbf{x}_B = \exp\big(\mathbf{s}(\mathbf{z}_A)\big) \odot \mathbf{z}_B + \mathbf{b}(\mathbf{z}_A).
+$$
+
+Here $\odot$ multiplies element by element. A neural network reads $\mathbf{z}_A$ and returns the log scales $\mathbf{s}$ and the shifts $\mathbf{b}$. Click the boxes:
+
+<BoxDiagram nodes={layerNodes} edges={layerEdges} selected="net" grid={{ cellW: 128, cellH: 50, gapX: 36, gapY: 40 }} title="One coupling layer" />
+
+Can this be undone? The network can be as complicated as we like, and no one could invert it. But we never have to. Its input $\mathbf{z}_A$ is still there, in $\mathbf{x}_A$. So we run the network *forwards* again, get the same $\mathbf{s}$ and $\mathbf{b}$, and solve for $\mathbf{z}_B$:
+
+$$
+\mathbf{z}_A = \mathbf{x}_A, \qquad \mathbf{z}_B = \exp\big(-\mathbf{s}(\mathbf{x}_A)\big) \odot \big(\mathbf{x}_B - \mathbf{b}(\mathbf{x}_A)\big).
+$$
+
+It is like a letter that is locked with a key, and the key is taped to the envelope.
+
+### The determinant is free
+
+Sort the Jacobian into four blocks. $\mathbf{x}_A$ is a copy of $\mathbf{z}_A$ and does not depend on $\mathbf{z}_B$. Each number in $\mathbf{x}_B$ depends on *its own* partner in $\mathbf{z}_B$, with derivative $\exp(s_j)$, and on all of $\mathbf{z}_A$:
+
+$$
+\mathbf{J} = \begin{pmatrix} \mathbf{I} & \mathbf{0} \\ \partial\mathbf{x}_B/\partial\mathbf{z}_A & \text{diag}(\exp\mathbf{s}) \end{pmatrix}.
+$$
+
+Everything above the diagonal is zero. The determinant of such a **triangular** matrix is the product of its diagonal ([Exercise 1](#exercises)). So
+
+$$
+\ln|\det\mathbf{J}| = \ln\prod_j \exp(s_j) = \sum_j s_j .
+$$
+
+The messy block $\partial\mathbf{x}_B/\partial\mathbf{z}_A$, which contains the derivatives of the network, drops out. All that is left is to add up numbers that we already have.
+
+<HeatGrid panels={jacobianPanels} title="Which outputs depend on which inputs?" caption="Jacobians for six numbers: output i in row i, input j in column j. Strong blue is the diagonal, light blue may be anything, and empty cells are zero. The second and third have only zeros above the diagonal, so their determinant is the product of six numbers. The third kind comes in the next section." />
+
+### Take turns
+
+One layer leaves half of the numbers untouched. So the next layer swaps the roles: it copies the half that was just changed, and changes the other. For pictures, the halves can be the black and the white squares of a chessboard, or two halves of the channels.
+
+Here is such a flow with eight layers in the plane, trained on two half-moons.<Sidenote>Each layer has its own network with one input, 24 tanh units and two outputs, and the log scale is kept between −1.5 and 1.5 with a tanh. Training: 20,000 points, batches of 512, 12,000 steps of Adam with a rate that falls from 0.003 to 0, in PyTorch. The page runs the same weights, rounded to three decimals.</Sidenote> Press "Play", or move the slider one layer at a time:
+
+<FlowLab title="From a bell curve to two half-moons" caption="Left: a square grid and 300 samples of the bell curve. Right: the same grid and samples after some layers. Each layer moves everything in one direction only, up and down or left and right, and it stretches differently in different places. Click on the left plane to move the marked point." />
+
+Follow the marked point. Each layer adds its log scale to the sum. If the sum is negative, the space around the point was squeezed, and the density is higher than at the start. Two lines of the same direction never cross, which is the sign of a map that can be undone.
+
+<RegionPlot panels={moonPanels} title="What the flow has learned" caption="Left: 250 points of test data. Middle: 250 samples of the flow. Right: its density, which we can compute at every point of the plane by running the layers backwards." />
+
+On 5,000 test points, the average of $\ln p$ is $-1.72$. The best single bell curve, tilted as needed, gets $-2.80$. And we can ask about any point. In the upper moon, at $(-0.65, 1.4)$, the density is 0.34. In the empty gap, at $(0, 0)$, it is 0.0005.
+
+Look closely at the density, and you will find a thin bridge. It runs from the lower end of the first moon to the right tip of the second. It has to exist. A flow bends space, but it cannot tear it. The bell curve is one connected piece, so the result is connected too. Two separate islands can only be imitated by making the bridge very thin. Here 0.7% of the samples land far from both moons.<Sidenote>Farther than four standard deviations of the noise from both arcs, among 20,000 samples. For the data itself this almost never happens.</Sidenote>
+
+## Autoregressive flows
+
+A coupling layer splits the numbers into two groups. We can also go to the extreme, and make every number a group of its own. Order the variables, and let each one be stretched and shifted depending on all those *before* it:
+
+$$
+x_i = \exp\big(s_i(x_1, \dots, x_{i-1})\big)\,z_i + b_i(x_1, \dots, x_{i-1}).
+$$
+
+This is the **masked autoregressive flow** (Papamakarios, Pavlakou and Murray, 2017). It is a cousin of the [language models](/blog/transformers-attention/) that predict each word from the ones before. Masks inside a single network make sure that output $i$ sees only the earlier inputs.
+
+Since $x_i$ does not depend on later $z_j$, the Jacobian is triangular again, as in the third pattern above. Its diagonal is $\exp(s_i)$, so $\ln|\det\mathbf{J}| = \sum_i s_i$, as before. But the two directions now cost very different amounts:
+
+- **From data to noise:** $z_i = \exp(-s_i)\,(x_i - b_i)$. All $x$ are known, so one pass of the network gives all $s_i$ and $b_i$ at once. Training is fast.
+- **From noise to data:** to compute $x_3$, we need $x_1$ and $x_2$ first. So the network runs $D$ times, once for each variable. Sampling is slow.
+
+We could also let $s_i$ and $b_i$ look at the earlier *noise* $z_1, \dots, z_{i-1}$ instead. This is the **inverse autoregressive flow** (Kingma and others, 2016), and everything is reversed: sampling takes one pass, and the density of a given data point takes $D$.
+
+| Flow | Density of a data point | Drawing a sample | What a layer can do |
+| --- | --- | --- | --- |
+| Coupling | one pass | one pass | half the numbers stay, the rest depend on them |
+| Masked autoregressive | one pass | $D$ passes | each number depends on all earlier $x$ |
+| Inverse autoregressive | $D$ passes | one pass | each number depends on all earlier $z$ |
+
+A coupling layer is the special case in which the first half has $s = 0$ and $b = 0$, and the second half looks only at the first. It is less flexible, but fast in both directions.
+
+## Continuous flows
+
+### Many tiny layers
+
+A [residual network](/blog/regularization/#residual-connections) adds a small change in each layer, $\mathbf{z}_{k+1} = \mathbf{z}_k + \mathbf{f}(\mathbf{z}_k)$. What if the changes become smaller and smaller, and the layers more and more? Then the layer number turns into a time $t$, and the network gives a *velocity*:
+
+$$
+\frac{d\mathbf{z}(t)}{dt} = \mathbf{f}\big(\mathbf{z}(t), t, \mathbf{w}\big).
+$$
+
+This is a **neural differential equation** (Chen and others, 2018). Think of dust in a stream: the network says how fast the water moves at each place, and each grain drifts along. The input is where a grain starts at $t = 0$, and the output is where it is at $t = T$. A computer follows the grain in small steps. The simplest method, **Euler's**, is the residual network again: $\mathbf{z}(t + h) \approx \mathbf{z}(t) + h\,\mathbf{f}$.
+
+Here is a stream in one dimension, without any network: $dx/dt = x - x^3$. The velocity is zero at $-1$, $0$ and $1$. Elsewhere, the water moves away from 0 and towards $-1$ or $1$.
+
+<DataPlot {...pathPlot} hover={false} title="Grains in a stream" caption="Paths for 14 starting points. They come close to each other, but they never meet." />
+
+The paths never cross, because at each place and time there is only one velocity. Two grains that met would have to stay together for ever, and also have been together always.<Sidenote>This needs a velocity that does not change too suddenly from place to place (Lipschitz continuity). Networks with tanh or ReLU units have this property.</Sidenote> So we can always find the way back: run time backwards. This is the great advantage. The layers above had to be built in a special way. Here, *any* network will do.
+
+### The density along the way
+
+How does the density change for a grain that drifts along? Take one tiny Euler step of length $h$. Its Jacobian is $\mathbf{I} + h\mathbf{A}$, where $A_{ij} = \partial f_i/\partial z_j$. What is its determinant? Let us look at two dimensions:
+
+$$
+\begin{aligned}
+\det(\mathbf{I} + h\mathbf{A}) &= (1 + hA_{11})(1 + hA_{22}) - h^2A_{12}A_{21} && \text{determinant of a } 2 \times 2 \text{ matrix} \\
+&= 1 + h\,(A_{11} + A_{22}) + h^2(A_{11}A_{22} - A_{12}A_{21}) && \text{expand, sort by powers of } h \\
+&= 1 + h\,\text{tr}(\mathbf{A}) + O(h^2) && \text{trace = sum of the diagonal.}
+\end{aligned}
+$$
+
+In $D$ dimensions it is the same. Every product in the determinant, except the one along the diagonal, contains at least two entries off the diagonal, so it has at least the factor $h^2$. Now use the change of variables for this step:
+
+$$
+\begin{aligned}
+\ln p\big(\mathbf{z}(t + h)\big) - \ln p\big(\mathbf{z}(t)\big) &= -\ln\big(1 + h\,\text{tr}(\mathbf{A}) + O(h^2)\big) && \text{change of variables} \\
+&= -h\,\text{tr}(\mathbf{A}) + O(h^2) && \ln(1 + u) = u + O(u^2) \\
+\frac{d\ln p(\mathbf{z}(t))}{dt} &= -\text{tr}\bigg(\frac{\partial\mathbf{f}}{\partial\mathbf{z}}\bigg) && \text{divide by } h \text{, let } h \to 0.
+\end{aligned}
+$$
+
+The $O(h^2)$ terms vanish because, divided by $h$, they are still proportional to $h$. So the determinant has become a trace. In words: where the stream spreads out, the density falls, and where it comes together, the density rises.
+
+In our stream, the trace is just the derivative of the velocity, $1 - 3x^2$. Start with a bell curve. At $x = 0$ the stream spreads out, and the density falls at the rate 1. After half a time unit it has dropped from 0.399 to $0.399 \cdot e^{-0.5} = 0.242$. Beyond $|x| = 1/\sqrt3 = 0.58$ the trace is negative, and the density rises:
+
+<DataPlot {...driftPlot} hover={false} title="A bell curve in the stream" caption="The same bell curve after a while. The mass leaves the middle and piles up near −1 and 1." />
+
+### A trace by rolling dice
+
+Even the trace is not free. It needs $D$ derivatives, and [backpropagation](/blog/backpropagation/) gives one row of the Jacobian per pass, so this takes $D$ passes. A trick of Hutchinson saves almost all of them. Take a random vector $\mathbf{v}$ whose entries are independent, with mean 0 and variance 1. Then
+
+$$
+\text{tr}(\mathbf{A}) = \mathbb{E}\big[\mathbf{v}^{\mathsf T}\mathbf{A}\,\mathbf{v}\big],
+$$
+
+which [Exercise 5](#exercises) proves. The row vector $\mathbf{v}^{\mathsf T}\mathbf{A}$ costs one backward pass, whatever $D$ is. Try it by hand with $\mathbf{A} = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}$ and entries $+1$ or $-1$, by tossing a coin. If both have the same sign, $\mathbf{v}^{\mathsf T}\mathbf{A}\mathbf{v} = 1 + 2 + 3 + 4 = 10$. If not, it is $1 - 2 - 3 + 4 = 0$. The average is 5, which is the trace. A single draw is noisy, but it is right on average, and stochastic gradient descent asks for no more. The FFJORD model (Grathwohl and others, 2018) is built this way.
+
+### Training without storing the steps
+
+To train the network, we need the gradient of an error $E$ that depends on the final point $\mathbf{z}(T)$. We could backpropagate through all the small steps, but then we would have to store them all. There is another way. Let $\mathbf{a}(t) = \partial E/\partial\mathbf{z}(t)$ say how the error would change if we nudged the grain at time $t$. This is called the **adjoint**. For one Euler step,
+
+$$
+\begin{aligned}
+\mathbf{a}(t) &= \big(\mathbf{I} + h\mathbf{A}\big)^{\mathsf T}\,\mathbf{a}(t + h) + O(h^2) && \text{chain rule through the step} \\
+\frac{\mathbf{a}(t + h) - \mathbf{a}(t)}{h} &= -\mathbf{A}^{\mathsf T}\,\mathbf{a}(t + h) + O(h) && \text{subtract } \mathbf{a}(t + h) \text{, divide by } -h \\
+\frac{d\mathbf{a}(t)}{dt} &= -\bigg(\frac{\partial\mathbf{f}}{\partial\mathbf{z}}\bigg)^{\mathsf T}\mathbf{a}(t) && h \to 0.
+\end{aligned}
+$$
+
+This is another differential equation. Start with $\mathbf{a}(T)$ at the end, and follow it backwards in time. The weights act in every step: a step moves the grain by $h\,\mathbf{f}$, so it contributes $h\,(\partial\mathbf{f}/\partial\mathbf{w})^{\mathsf T}\mathbf{a}$ to the gradient. Adding up all steps gives an integral:
+
+$$
+\frac{\partial E}{\partial\mathbf{w}} = \int_0^T \bigg(\frac{\partial\mathbf{f}}{\partial\mathbf{w}}\bigg)^{\mathsf T}\mathbf{a}(t)\,dt .
+$$
+
+This is backpropagation with infinitely many layers. We can also run $\mathbf{z}$ itself backwards at the same time, so nothing needs to be stored. The price is that the computer must take many small steps, both in training and in sampling, and that the way back may drift a little from the way there. The [diffusion models](/blog/diffusion-models/) of chapter 20 can be turned into a flow of this kind as well.
+
+## A flow for pictures
+
+Coupling layers also work for pictures. We trained a flow on small pictures of handwritten digits, with $8 \times 8 = 64$ numbers each.<Sidenote>The digits are scikit-learn's: 1,300 for training, 200 to decide when to stop, 297 for testing. Twelve coupling layers with chessboard, upper/lower and left/right halves. Each network has two hidden layers of 256 ReLU units with 50% dropout. Batches of 128 and 4,000 steps of AdamW, in PyTorch.</Sidenote> The grey values are whole numbers from 0 to 16. A density on such points could grow without limit, by building a needle on each whole number. The usual remedy is **dequantization**: add a random number between 0 and 1 to each value, which fills the gaps. The last layer of our flow is made by hand: it is the one-dimensional formula from above, applied to each pixel, and turns a bell curve into the grey values that were counted for that pixel. The coupling layers before it only have to learn what the pixels have to do with each other.
+
+<PhotoRow items={[{ src: fakes, label: "Samples of the flow" }, { src: real, label: "Real pictures" }]} pixelated title="Digits from a flow" caption="25 draws of z, run forwards through all layers. Many are clear digits. Others have the strokes of a digit, but are none." />
+
+Since we have an exact likelihood, we can also measure. It is usually given in **bits per pixel**: how many bits a perfect compression program based on the model would need ([explained here](/blog/information-theory-for-deep-learning/#bits-per-dimension)). On the test pictures:
+
+| Model | bits per pixel |
+| --- | ---: |
+| all 17 grey values equally likely | 4.09 |
+| one bell curve in 64 dimensions | 2.95 |
+| each pixel on its own, by counting | 2.43 |
+| the flow | 1.98 |
+
+Counting knows how dark each pixel usually is, but nothing about its neighbours. The flow starts from the same counts and adds how the pixels depend on each other. This saves 0.45 bits per pixel, or 29 bits per picture. In other words, it gives real pictures a probability that is on average $2^{29}$, about 500 million, times higher.<Sidenote>More precisely, this is the geometric mean over the 297 test pictures. On the training pictures the flow needs 1.79 bits, so it has learned some of them too well.</Sidenote>
+
+Larger flows do much better. Glow (Kingma and Dhariwal, 2018) made convincing faces with $256 \times 256$ pixels; its layers are explained [here](/blog/latent-variable-models/#glow). The price is size. Since $\mathbf{z}$ must have as many numbers as $\mathbf{x}$, a flow cannot compress the picture on the way, and every layer carries all the pixels.
+
+## Worked example
+
+**A flow in one dimension.** Let $z$ be standard normal and $x = f(z) = 2z + 1$. What is the density at $x = 3$?
+
+1. Go back: $z = (3 - 1)/2 = 1$.
+2. Density there: $p_z(1) = e^{-1/2}/\sqrt{2\pi} = 0.2420$.
+3. Stretch: $f'(z) = 2$, so $p_x(3) = 0.2420/2 = 0.1210$.
+
+To check, we drew a million values of $z$, computed $x$, and counted how many fell within 0.1 of a point. The share, divided by the width 0.2, should be close to the density:
+
+| $x$ | $z$ | formula | samples counted | share / 0.2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 0.1995 | 40,066 | 0.2003 |
+| 3 | 1 | 0.1210 | 24,208 | 0.1210 |
+| 5 | 2 | 0.0270 | 5,393 | 0.0270 |
+
+Without the factor 2, we would have predicted twice as many samples as there are.
+
+**Two coupling layers.** Now two numbers, $\mathbf{z} = (0.5,\ 1)$, and instead of networks two simple rules:
+
+- Layer 1 keeps $z_1$ and uses $s = z_1$ and $b = 1 + z_1$ to change $z_2$.
+- Layer 2 keeps $x_2$ and uses $s = -0.2\,x_2$ and $b = 0.1\,x_2$ to change $z_1$.
+
+$$
+\begin{aligned}
+\text{layer 1:}\quad & s = 0.5,\ b = 1.5, && x_2 = e^{0.5}\cdot 1 + 1.5 = 1.649 + 1.5 = 3.149 \\
+\text{layer 2:}\quad & s = -0.630,\ b = 0.315, && x_1 = e^{-0.630}\cdot 0.5 + 0.315 = 0.266 + 0.315 = 0.581
+\end{aligned}
+$$
+
+So $\mathbf{x} = (0.581,\ 3.149)$. The sum of the log scales is $0.5 - 0.630 = -0.130$, so the volume has changed by the factor $e^{-0.130} = 0.878$. The density follows:
+
+$$
+\ln p_x(\mathbf{x}) = \underbrace{-\ln 2\pi - \tfrac12(0.5^2 + 1^2)}_{\ln p_z(\mathbf{z})\ =\ -2.463} - (-0.130) = -2.333, \qquad p_x(\mathbf{x}) = 0.097 .
+$$
+
+*Check the way back.* Layer 2 first: $x_2 = 3.149$ gives the same $s = -0.630$ and $b = 0.315$, so $z_1 = e^{0.630}(0.581 - 0.315) = 0.5$. Then layer 1: $z_1 = 0.5$ gives $s = 0.5$ and $b = 1.5$, so $z_2 = e^{-0.5}(3.149 - 1.5) = 1$. We are back where we started.
+
+*Check the determinant.* Nudging $z_1$ and $z_2$ by a millionth gives the Jacobian of both layers together, and its determinant:
+
+$$
+\mathbf{J} = \begin{pmatrix} 0.656 & 0.077 \\ 2.649 & 1.649 \end{pmatrix}, \qquad \det\mathbf{J} = 0.656\cdot 1.649 - 0.077\cdot 2.649 = 0.878 .
+$$
+
+It agrees, although the matrix has no zeros any more. Each layer is triangular, but their product is not.
+
+**A continuous flow in steps.** Follow the grain that starts at $z = 0.5$ in the stream $dx/dt = x - x^3$ until $t = 1$. In each Euler step of length $h$, add $h\,(x - x^3)$ to $x$ and subtract $h\,(1 - 3x^2)$ from $\ln p$:
+
+| steps | $x(1)$ | $\ln p$ |
+| ---: | ---: | ---: |
+| 1 | 0.8750 | −1.294 |
+| 4 | 0.8566 | −0.779 |
+| 16 | 0.8466 | −0.652 |
+| 64 | 0.8442 | −0.622 |
+| 256 | 0.8436 | −0.615 |
+| exact | 0.8433 | −0.612 |
+
+The first row by hand: $x = 0.5 + (0.5 - 0.125) = 0.875$, and $\ln p = -1.044 - (1 - 0.75) = -1.294$. With four times as many steps, the error becomes about four times smaller. Real programs use better methods than Euler's, which need far fewer steps.<Sidenote>This equation has an exact solution: x(t) = z eᵗ / √(1 + z²(e²ᵗ − 1)). We checked it with SymPy, and used it for the two figures. All other numbers in this post were computed with NumPy and PyTorch. The code behind the interactive figure agrees with PyTorch, its density adds up to 1, and its log scales match finite differences.</Sidenote>
+
+## Exercises
+
+**Exercise 1.** Show that the determinant of a triangular matrix is the product of its diagonal entries.
+
+<details>
+<summary>Answer</summary>
+
+Let $\mathbf{L}$ be a $D \times D$ matrix with zeros above the diagonal. We go from $D - 1$ to $D$ (induction).
+
+**Step 1 (start).** For $D = 1$, the determinant is the single entry $L_{11}$.
+
+**Step 2 (expand along the first row).** The first row is $(L_{11}, 0, \dots, 0)$, so in the expansion only one term is left:
+
+$$
+\det\mathbf{L} = L_{11}\cdot\det\mathbf{L}',
+$$
+
+where $\mathbf{L}'$ is $\mathbf{L}$ without its first row and first column.
+
+**Step 3 (repeat).** $\mathbf{L}'$ is also triangular, with the diagonal $L_{22}, \dots, L_{DD}$. By the assumption for $D - 1$, its determinant is $L_{22}\cdots L_{DD}$. So $\det\mathbf{L} = L_{11}L_{22}\cdots L_{DD}$.
+
+If the zeros are *below* the diagonal, expand along the first column instead. For a flow, this means that the Jacobian of an autoregressive layer costs $D$ multiplications instead of about $D^3$.
+</details>
+
+**Exercise 2.** Fit the flow $x = e^{s}z + b$, with $z$ standard normal, to data $x_1, \dots, x_N$ by maximum likelihood. What are $b$ and $s$?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (log likelihood).** Going back gives $z_n = e^{-s}(x_n - b)$, and $\ln|f'(z)| = s$. So
+
+$$
+\ln p = \sum_n\Big[-\tfrac12\ln 2\pi - \tfrac12e^{-2s}(x_n - b)^2 - s\Big].
+$$
+
+**Step 2 (derivative for $b$).** $\sum_n e^{-2s}(x_n - b) = 0$, so $b = \frac1N\sum_n x_n$, the mean.
+
+**Step 3 (derivative for $s$).** $\sum_n\big[e^{-2s}(x_n - b)^2 - 1\big] = 0$, so $e^{2s} = \frac1N\sum_n(x_n - b)^2$, the variance.
+
+This is the usual fit of a bell curve. The way back, $z_n = (x_n - b)/e^{s}$, subtracts the mean and divides by the standard deviation. So *normalizing* data in the everyday sense is the simplest normalizing flow.
+</details>
+
+**Exercise 3.** Somebody forgets to swap the halves, so that two coupling layers in a row both copy $\mathbf{z}_A$ and change $\mathbf{z}_B$. Show that the second layer adds nothing new.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (insert).** Let the layers use $\mathbf{s}_1, \mathbf{b}_1$ and $\mathbf{s}_2, \mathbf{b}_2$. All of them are functions of the same $\mathbf{z}_A$, because the first layer does not change it:
+
+$$
+\begin{aligned}
+\mathbf{x}_B &= e^{\mathbf{s}_2} \odot \big(e^{\mathbf{s}_1} \odot \mathbf{z}_B + \mathbf{b}_1\big) + \mathbf{b}_2 && \text{layer 2 after layer 1} \\
+&= e^{\mathbf{s}_1 + \mathbf{s}_2} \odot \mathbf{z}_B + \big(e^{\mathbf{s}_2} \odot \mathbf{b}_1 + \mathbf{b}_2\big) && \text{expand.}
+\end{aligned}
+$$
+
+**Step 2 (compare).** This is a single coupling layer with the log scale $\mathbf{s}_1 + \mathbf{s}_2$ and the shift $e^{\mathbf{s}_2} \odot \mathbf{b}_1 + \mathbf{b}_2$. Both depend only on $\mathbf{z}_A$, so one larger network could do the same.
+
+**Step 3 (what is missing).** $\mathbf{x}_A = \mathbf{z}_A$ still has its original bell curve, however many such layers we use. Only the swap lets each half shape the other.
+</details>
+
+**Exercise 4.** A stream in the plane has the velocity $\mathbf{f} = \mathbf{A}\mathbf{z}$. How does $\ln p$ change along a path up to time $T$ for (a) $\mathbf{A} = \begin{pmatrix} 1 & 0 \\ 0 & 2 \end{pmatrix}$ and (b) $\mathbf{A} = \begin{pmatrix} 0 & -1 \\ 1 & 0 \end{pmatrix}$? Check (a) with the change of variables.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (the rule).** The derivative of $\mathbf{A}\mathbf{z}$ is $\mathbf{A}$, so $\frac{d}{dt}\ln p = -\text{tr}(\mathbf{A})$. This is constant, so $\ln p$ changes by $-T\,\text{tr}(\mathbf{A})$.
+
+**Step 2 (a).** The trace is 3, so $\ln p$ falls by $3T$.
+
+**Step 3 (check).** The two equations $dz_1/dt = z_1$ and $dz_2/dt = 2z_2$ have the solutions $z_1e^{T}$ and $z_2e^{2T}$. The Jacobian is diagonal, with determinant $e^{T}e^{2T} = e^{3T}$. So $-\ln|\det\mathbf{J}| = -3T$, as it should be.
+
+**Step 4 (b).** The trace is 0, so $\ln p$ does not change. The velocity $(-z_2, z_1)$ is always at right angles to $\mathbf{z}$, so the stream turns in circles. A rotation moves the sand, but it makes no place denser.
+</details>
+
+**Exercise 5.** Let $\mathbf{v}$ have independent entries with mean 0 and variance 1. Prove that $\mathbb{E}[\mathbf{v}^{\mathsf T}\mathbf{A}\mathbf{v}] = \text{tr}(\mathbf{A})$.
+
+<details>
+<summary>Answer</summary>
+
+$$
+\begin{aligned}
+\mathbb{E}\big[\mathbf{v}^{\mathsf T}\mathbf{A}\mathbf{v}\big] &= \mathbb{E}\Big[\sum_{i,j}v_iA_{ij}v_j\Big] && \text{write out the products} \\
+&= \sum_{i,j}A_{ij}\,\mathbb{E}[v_iv_j] && \text{linearity of expectation.}
+\end{aligned}
+$$
+
+For $i \ne j$, independence gives $\mathbb{E}[v_iv_j] = \mathbb{E}[v_i]\,\mathbb{E}[v_j] = 0$. For $i = j$, $\mathbb{E}[v_i^2]$ is the variance, because the mean is 0, so it is 1. Only the diagonal is left:
+
+$$
+\mathbb{E}\big[\mathbf{v}^{\mathsf T}\mathbf{A}\mathbf{v}\big] = \sum_i A_{ii} = \text{tr}(\mathbf{A}).
+$$
+</details>
+
+## Summary
+
+- **A flow bends a simple density into a complicated one** with a map that can be undone. The new density is the old one divided by the stretch: $\ln p_x(\mathbf{x}) = \ln p_z(\mathbf{z}) - \ln|\det\mathbf{J}|$.
+- **Coupling layers** change one half of the numbers with a scale and a shift computed from the other half. The network inside is never inverted, and the log-determinant is a sum of the log scales.
+- **Autoregressive flows** let each number depend on all earlier ones. They are more flexible, but one of the two directions needs $D$ passes.
+- **Continuous flows** follow a velocity given by any network. The determinant becomes a trace, which can be estimated with one random vector.
+- **The price** of an exact likelihood: $\mathbf{z}$ must be as large as $\mathbf{x}$, and space can be bent but not torn.
+
+## References
+
+- C. M. Bishop and H. Bishop, *Deep Learning: Foundations and Concepts*, Springer, 2024, chapter 18. The derivations, examples, figures and experiments here are our own.
+- L. Dinh, D. Krueger and Y. Bengio, "NICE: Non-linear Independent Components Estimation", 2014, [arXiv:1410.8516](https://arxiv.org/abs/1410.8516), for the first coupling layers.
+- L. Dinh, J. Sohl-Dickstein and S. Bengio, "Density Estimation Using Real NVP", 2016, [arXiv:1605.08803](https://arxiv.org/abs/1605.08803).
+- D. P. Kingma et al., "Improving Variational Inference with Inverse Autoregressive Flow", 2016, [arXiv:1606.04934](https://arxiv.org/abs/1606.04934).
+- G. Papamakarios, T. Pavlakou and I. Murray, "Masked Autoregressive Flow for Density Estimation", 2017, [arXiv:1705.07057](https://arxiv.org/abs/1705.07057).
+- R. T. Q. Chen, Y. Rubanova, J. Bettencourt and D. Duvenaud, "Neural Ordinary Differential Equations", 2018, [arXiv:1806.07366](https://arxiv.org/abs/1806.07366), for the trace formula and the adjoint.
+- W. Grathwohl et al., "FFJORD: Free-form Continuous Dynamics for Scalable Reversible Generative Models", 2018, [arXiv:1810.01367](https://arxiv.org/abs/1810.01367).
+- D. P. Kingma and P. Dhariwal, "Glow: Generative Flow with Invertible 1×1 Convolutions", 2018, [arXiv:1807.03039](https://arxiv.org/abs/1807.03039).
+- The half-moons and the digits come from scikit-learn; the digits are a copy of the UCI handwritten digits.
