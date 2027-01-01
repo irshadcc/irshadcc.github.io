@@ -35,6 +35,7 @@ export type DiagramKind =
 	| "regret-curve"
 	| "pca-ellipse"
 	| "least-squares-line"
+	| "decision-boundary"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -163,6 +164,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"standard-distributions": { mode: "diagram", kind: "pca-ellipse" },
 	"deep-learning-introduction": { mode: "diagram", kind: "taylor-curve" },
 	"single-layer-regression": { mode: "diagram", kind: "least-squares-line" },
+	"single-layer-classification": { mode: "diagram", kind: "decision-boundary" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {

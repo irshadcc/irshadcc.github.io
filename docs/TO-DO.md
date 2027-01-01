@@ -56,7 +56,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -89,7 +89,7 @@ equation number.
   - Worked example: fit a line to 4 points by hand, then check with a script.
   - Exercise: derive the normal equations from $\partial E / \partial \mathbf{w} = 0$.
 
-- [ ] **Ch. 5. Single-layer networks: classification** — slug `single-layer-classification`
+- [x] **Ch. 5. Single-layer networks: classification** — slug `single-layer-classification` (done: `/blog/single-layer-classification/`)
   *Depends on: Ch. 4.*
   Logistic regression, softmax, cross-entropy loss, decision boundaries.
   - Proof: the gradient of the cross-entropy for softmax is $(\mathbf{y} - \mathbf{t})$.
