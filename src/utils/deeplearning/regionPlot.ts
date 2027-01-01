@@ -23,6 +23,8 @@ export interface RegionPanel {
 	labels?: { x: number; y: number; text: string }[];
 	/** Small crosses, such as the centres of basis functions. */
 	crosses?: [number, number][];
+	/** Grid cells per axis for tracing `lines` (default 90); choose it so that corners fall on nodes. */
+	grid?: number;
 }
 
 const W = 320;
@@ -134,7 +136,7 @@ export function drawRegions(p: RegionPanel, id: string): string {
 		`<text x="9" y="${BOX.y + BOX.h / 2}" class="smp-label" text-anchor="middle" transform="rotate(-90 9 ${BOX.y + BOX.h / 2})">${esc(p.yLabel ?? "x₂")}</text>`,
 	);
 	for (const l of p.lines ?? []) {
-		const d = zeroLine(l.f, p.x, p.y)
+		const d = zeroLine(l.f, p.x, p.y, p.grid)
 			.map(
 				([a, b, c, e]) =>
 					`M${r1(sx(a))} ${r1(sy(b))}L${r1(sx(c))} ${r1(sy(e))}`,

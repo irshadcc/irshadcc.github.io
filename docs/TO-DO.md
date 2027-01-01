@@ -56,7 +56,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -98,7 +98,7 @@ equation number.
 
 ## Part 3: deep networks and training
 
-- [ ] **Ch. 6. Deep neural networks** — slug `deep-neural-networks`
+- [x] **Ch. 6. Deep neural networks** — slug `deep-neural-networks` (done: `/blog/deep-neural-networks/`)
   *Depends on: Ch. 5.*
   Layers, activation functions (sigmoid, tanh, ReLU), universal approximation in plain words, the forward pass.
   - Worked example: a 2-3-1 network on a small input, with every forward-pass number shown.
