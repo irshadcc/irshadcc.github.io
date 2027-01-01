@@ -37,6 +37,7 @@ export type DiagramKind =
 	| "least-squares-line"
 	| "decision-boundary"
 	| "deep-layers"
+	| "conv-filter"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -167,6 +168,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"single-layer-regression": { mode: "diagram", kind: "least-squares-line" },
 	"single-layer-classification": { mode: "diagram", kind: "decision-boundary" },
 	"deep-neural-networks": { mode: "diagram", kind: "deep-layers" },
+	"convolutional-networks": { mode: "diagram", kind: "conv-filter" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {

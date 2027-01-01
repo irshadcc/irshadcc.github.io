@@ -56,7 +56,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 14 (`sampling-methods`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -112,7 +112,7 @@ equation number.
 
 ## Part 4: architectures
 
-- [ ] **Ch. 10. Convolutional networks** — slug `convolutional-networks`
+- [x] **Ch. 10. Convolutional networks** — slug `convolutional-networks` (done: `/blog/convolutional-networks/`)
   *Depends on: Ch. 8.*
   Convolution as weight sharing, padding, stride, pooling, translation equivariance.
   - Proof: a convolution commutes with a shift (translation equivariance).
