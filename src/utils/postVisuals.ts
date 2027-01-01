@@ -39,6 +39,7 @@ export type DiagramKind =
 	| "deep-layers"
 	| "conv-filter"
 	| "bayes-net"
+	| "attention-links"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -171,6 +172,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"deep-neural-networks": { mode: "diagram", kind: "deep-layers" },
 	"convolutional-networks": { mode: "diagram", kind: "conv-filter" },
 	"structured-distributions": { mode: "diagram", kind: "bayes-net" },
+	"transformers-attention": { mode: "diagram", kind: "attention-links" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {

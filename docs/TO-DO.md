@@ -54,7 +54,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 14 (`sampling-methods`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 14 (`sampling-methods`).
 - Partly covered, write a full chapter post: ch. 18 (normalizing flows), ch. 16 and 15
   (latent variables), ch. 17 (GANs), ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
@@ -123,7 +123,7 @@ equation number.
   - Worked example: the joint of a 3-node chain, marginal by message passing vs brute force.
   - Exercise: prove that a chain's joint factorises as $p(a)p(b\mid a)p(c\mid b)$.
 
-- [ ] **Ch. 12. Transformers** — slug `transformers-attention`
+- [x] **Ch. 12. Transformers** — slug `transformers-attention` (done: `/blog/transformers-attention/`)
   *Depends on: Ch. 6, Ch. 11.*
   Attention, queries, keys and values, scaled dot-product attention, multi-head attention, positional encoding, the transformer block.
   - Proof: why dividing by $\sqrt{d_k}$ keeps the logits' variance near 1 (assume unit-variance entries).

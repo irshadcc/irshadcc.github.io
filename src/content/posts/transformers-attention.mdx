@@ -1,0 +1,495 @@
+---
+title: "Transformers: Attention, Positions and Language Models"
+description: "Attention lets every word decide which other words matter to it. This post follows chapter 12 of Bishop and Bishop's Deep Learning: queries, keys and values, why the scores are divided by √d, multiple heads, the transformer block, positional encodings, and how a stack of blocks becomes a language model, with a small one trained on this blog."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import { Image } from "astro:assets";
+import Sidenote from "../../components/Sidenote.astro";
+import patches from "../../assets/transformers-attention/patches.webp";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import DataBars from "../../utils/charts/DataBars.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import AttentionLab from "../../utils/deeplearning/AttentionLab.astro";
+import HeatGrid from "../../utils/deeplearning/HeatGrid.astro";
+import SamplingLab from "../../utils/deeplearning/SamplingLab.astro";
+import {
+	beamFigure,
+	blockFigure,
+	contexts,
+	headPanels,
+	maskPanels,
+	positionPanels,
+	scalingPlot,
+	symbols,
+	textGroups,
+	workedFigure,
+} from "../../utils/deeplearning/chapter12Figures";
+
+## Background
+
+"I sat on the bank and watched the river." "I went to the bank to open an account." The word *bank* is the same in both sentences, but its meaning is not. To get it right you look at other words, and not at all of them: *river* settles the first sentence, *account* the second. The word that matters may be next door or twenty words away.
+
+The networks of the earlier chapters have no good way to do this. A fully connected layer gives every input *position* a fixed weight, whatever word stands there. A [convolution](/blog/convolutional-networks/) only sees its neighbours. **Attention** is a layer whose weights depend on the data: each word looks at all the others and decides, for this sentence, how much each one counts. A **transformer** is a network built from such layers. It was invented for translation in 2017, and today it is behind chatbots, image models and protein predictors.
+
+This post follows chapter 12 of Bishop and Bishop's *Deep Learning: Foundations and Concepts*. It starts with **attention** itself and why its scores are scaled. Then it assembles **multiple heads**, the **transformer block** and **positional encodings**. The next part turns the stack into a **language model** and trains a small one on this blog. The last part shows the same network reading both ways, translating, and looking at pictures. You need matrix products and the softmax from the [post on classification](/blog/single-layer-classification/).
+
+## Attention
+
+### Tokens
+
+A transformer works on a set of vectors, called **tokens**. In text, a token is a word or a piece of a word; how to cut text into pieces is the subject of the [post on tokenisation](/blog/tokenisation/). Each token in the vocabulary has its own learned vector of $D$ numbers, its **embedding**. Looking it up is the first layer of the network.
+
+Put the $N$ tokens of a text into a matrix $\mathbf{X}$ with one **row** per token, so its size is $N \times D$. A transformer layer turns it into a matrix of the same size:
+
+$$
+\widetilde{\mathbf{X}} = \text{TransformerLayer}(\mathbf{X}).
+$$
+
+The vector for *bank* goes in with the meaning "bank, some kind of". After a few layers it should come out as "bank, of a river".
+
+### A weighted average
+
+The simplest way for token $n$ to take in the others is a weighted average of all tokens:
+
+$$
+\mathbf{y}_n = \sum_{m=1}^{N} a_{nm}\,\mathbf{x}_m, \qquad a_{nm} \ge 0, \qquad \sum_{m=1}^{N} a_{nm} = 1.
+$$
+
+The numbers $a_{nm}$ are the **attention weights**: how much token $n$ listens to token $m$. Because they sum to 1, attention is a limited budget. Listening more to one token means listening less to the rest.
+
+Where do the weights come from? Think of a library. You arrive with a question, the **query**. Every book has a label on its spine, the **key**. You compare your question with the labels, and take home the content, the **value**, of the books that fit. A computer's dictionary returns exactly one book, the one whose key is equal to the query. Attention is *soft*: it returns a blend of all books, mostly of those that fit best.
+
+To measure the fit of a query $\mathbf{q}$ and a key $\mathbf{k}$, take their dot product $\mathbf{q}^\top\mathbf{k}$. It is large if both point the same way. The softmax then turns the scores into positive weights that sum to 1:
+
+$$
+a_{nm} = \frac{\exp(\mathbf{q}_n^\top\mathbf{k}_m)}{\sum_{m'=1}^{N}\exp(\mathbf{q}_n^\top\mathbf{k}_{m'})}.
+$$
+
+<AttentionLab title="A soft lookup in two dimensions" caption="Left: turn the query towards a key, and that key's value pulls harder on the output (the ring on the right; thicker lines mean larger weights). Stretch the query: the choice becomes sharper. At length 0 all weights are 1/3. The output never leaves the triangle of the values, because it is an average of them. Scores are divided by √2, as explained below." />
+
+The softmax here has the same formula as in a classifier, but another job. It does not give class probabilities. It divides up the attention.
+
+### Queries, keys and values
+
+If each token used its own embedding as query, key and value, there would be nothing to learn. Also, the fit would be symmetric: *cat* would listen to *black* as strongly as *black* to *cat*, up to normalization. So each token gets three versions of itself, made by three learned matrices:
+
+$$
+\mathbf{Q} = \mathbf{X}\mathbf{W}^{(q)}, \qquad \mathbf{K} = \mathbf{X}\mathbf{W}^{(k)}, \qquad \mathbf{V} = \mathbf{X}\mathbf{W}^{(v)}.
+$$
+
+Row $n$ of $\mathbf{Q}$ says what token $n$ is looking for. Row $n$ of $\mathbf{K}$ says what it has to offer. Row $n$ of $\mathbf{V}$ is what it hands over if chosen. The matrices $\mathbf{W}^{(q)}$ and $\mathbf{W}^{(k)}$ have size $D \times D_k$, because queries and keys must have the same length $D_k$ for a dot product, and $\mathbf{W}^{(v)}$ has size $D \times D_v$.
+
+All scores together are one matrix product: entry $(n, m)$ of $\mathbf{Q}\mathbf{K}^\top$ is $\mathbf{q}_n^\top\mathbf{k}_m$. Apply the softmax to each row, and multiply by $\mathbf{V}$ to form all the weighted averages:
+
+$$
+\mathbf{Y} = \text{Softmax}\big[\mathbf{Q}\mathbf{K}^\top\big]\,\mathbf{V}.
+$$
+
+This is **self-attention**: queries, keys and values all come from the same tokens. Compare it with an ordinary layer. There, the input is multiplied by fixed weights. Here, the input is multiplied by weights that are *themselves computed from the input*. The same trained network therefore connects *bank* to *river* in one sentence and to *account* in another.
+
+### Why divide by √d?
+
+One detail is missing. The longer the keys, the larger the dot products get, and a softmax with large inputs is hard to train. Let us see both parts.
+
+**How large are the scores?** Assume that all entries $q_i$ and $k_i$ are independent, with mean 0 and variance 1. This is roughly true at the start of training. The mean of each product is
+
+$$
+\mathbb{E}[q_i k_i] = \mathbb{E}[q_i]\,\mathbb{E}[k_i] = 0 \qquad \text{independence},
+$$
+
+and its variance is
+
+$$
+\begin{aligned}
+\mathrm{var}[q_i k_i] &= \mathbb{E}[q_i^2 k_i^2] - \big(\mathbb{E}[q_i k_i]\big)^2 && \text{definition of variance} \\
+&= \mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2] - 0 && \text{independence, and the mean is 0} \\
+&= 1 \cdot 1 = 1 && \mathbb{E}[q_i^2] = \mathrm{var}[q_i] + \mathbb{E}[q_i]^2 = 1.
+\end{aligned}
+$$
+
+The score is a sum of $D_k$ such products. They are independent of each other, so their variances add:
+
+$$
+\mathrm{var}\big[\mathbf{q}^\top\mathbf{k}\big] = \sum_{i=1}^{D_k}\mathrm{var}[q_i k_i] = D_k.
+$$
+
+For $D_k = 64$, the typical score is $\pm 8$. Dividing by a constant $c$ divides the variance by $c^2$. So with $c = \sqrt{D_k}$, the variance is $D_k / D_k = 1$, whatever the length of the keys.
+
+**Why are large scores bad?** Let $p_i$ be the softmax of the scores $s_i$. Its derivative is
+
+$$
+\frac{\partial p_i}{\partial s_j} = p_i\,(I_{ij} - p_j),
+$$
+
+where $I_{ij}$ is 1 for $i = j$ and 0 otherwise (the derivation is in [Exercise 3](#exercises)). If one weight is almost 1 and the others almost 0, every one of these entries is almost 0. Then the error signal cannot get through to the queries and keys, and they stop learning. Large scores cause exactly that, because $e^{8}$ is almost 3,000 times $e^0$.
+
+<DataPlot {...scalingPlot} title="Long keys make the softmax pick a single winner" caption="One random query against 16 random keys, averaged over thousands of trials. At d = 64, one key gets 85% of the weight by pure chance. With scaling, the largest weight stays near 25% for every d." />
+
+In the same experiment, we added up the derivatives $\partial p_i / \partial s_i$. At $d = 64$ the sum is 0.22 without scaling and 0.87 with it; at $d = 1024$ it is 0.06 against 0.87. This gives the formula at the heart of the transformer, **scaled dot-product attention**:
+
+$$
+\mathbf{Y} = \text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{Softmax}\!\left[\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{D_k}}\right]\mathbf{V}.
+$$
+
+## The transformer block
+
+### Several heads
+
+One set of weights means one kind of question. But a verb may want to know its subject *and* its object *and* its tense. A single softmax would have to blend these. So we run several attention layers side by side, each with its own three matrices. Each of them is called a **head**:
+
+$$
+\mathbf{H}_h = \text{Attention}\big(\mathbf{X}\mathbf{W}_h^{(q)},\; \mathbf{X}\mathbf{W}_h^{(k)},\; \mathbf{X}\mathbf{W}_h^{(v)}\big), \qquad h = 1, \dots, H.
+$$
+
+Each head returns $N$ rows of length $D_v$. Put them next to each other to get $N$ rows of length $HD_v$, and mix them with one more matrix $\mathbf{W}^{(o)}$ of size $HD_v \times D$:
+
+$$
+\mathbf{Y} = \text{Concat}[\mathbf{H}_1, \dots, \mathbf{H}_H]\,\mathbf{W}^{(o)}.
+$$
+
+Usually $D_k = D_v = D/H$. The original transformer has $D = 512$ and 8 heads of size 64. More heads then do not mean more weights: for the queries, 8 matrices of size $512 \times 64$ hold as many numbers as one of size $512 \times 512$.
+
+What do heads learn? Below are two of the twelve heads of the small model that we [train later in this post](#a-small-one-trained-on-this-blog). It reads single letters, and nobody told it what a word is.
+
+<HeatGrid panels={headPanels} title="Two heads, two habits" caption="Each row is one letter and shows where it looks (␣ is a space, grey is the future). First picture: mostly at the last few letters. Second: this head jumps back to the ends of words. The a of “and”, for instance, puts 94% of its weight on the y of “key”." />
+
+Be careful with such pictures. They show where a head looks, not what it does with what it finds.
+
+### Around the attention
+
+Attention on its own is not enough. Three more parts make it a **transformer block**.
+
+- **A residual connection** adds the input of a layer to its output, $\mathbf{x} + f(\mathbf{x})$. The layer only has to learn what to *change*. And since the derivative of $\mathbf{x}$ with respect to itself is 1, the error signal has a direct way back through even a very deep stack.
+- **Layer normalization** gives the numbers of each token mean 0 and variance 1, and then a learned scale and shift. This keeps the scores in a good range in every layer. It is covered in the [post on gradient descent](/blog/gradient-descent/).
+- **A multilayer perceptron** (MLP), a small two-layer network, is applied to every token separately, always with the same weights.
+
+Why the MLP? For fixed attention weights, $\mathbf{Y}$ is a *linear* function of the values, just an average. All nonlinearity would sit in the softmax. The MLP lets each token work on what it has collected. A block is therefore a rhythm of two beats: **tokens talk to each other, then each one thinks for itself.**
+
+$$
+\begin{aligned}
+\mathbf{Z} &= \mathbf{X} + \text{MultiHead}\big(\text{LayerNorm}(\mathbf{X})\big) \\
+\widetilde{\mathbf{X}} &= \mathbf{Z} + \text{MLP}\big(\text{LayerNorm}(\mathbf{Z})\big)
+\end{aligned}
+$$
+
+<AlgoSteps figure={blockFigure()} />
+
+The original paper normalized *after* the addition (**post-norm**): $\text{LayerNorm}(\mathbf{X} + \text{MultiHead}(\mathbf{X}))$. Most later models normalize first, as above (**pre-norm**). Then nothing interrupts the main road, and training does not need a cautious start with tiny learning rates (Xiong et al., 2020).
+
+Where are the weights? For $D = 512$, the four attention matrices hold $4 \cdot 512^2 = 1{,}048{,}576$ numbers, for any number of heads with $D_k = D/H$. The MLP goes from 512 to 2048 and back. Its two matrices and two offset vectors hold $2 \cdot 512 \cdot 2048 + 2048 + 512 = 2{,}099{,}712$. So two thirds of a transformer is the part that does not attend. The post [How Weights Know Things](/blog/how-weights-know-things/) looks at what is stored there.
+
+### What it costs
+
+Every token is compared with every other. That is $N^2$ scores, each a dot product of length $D$, so the work grows as $N^2D$. The MLP needs about $ND^2$. For short texts the MLP dominates, and for long ones attention does. Doubling the length of the text makes attention four times as expensive.
+
+Older networks for sequences, **recurrent neural networks**, read one token after another and carry a summary along. Their work grows only as $ND^2$. But step 1,000 has to wait for the 999 before it, and everything about the first word must survive 999 updates of a summary of fixed size. Bahdanau and colleagues added attention to such a network in 2014 to get around that bottleneck. The transformer then dropped the recurrence and kept the attention:
+
+| layer | work | steps that must wait | distance from first to last token |
+| --- | --- | ---: | ---: |
+| recurrent | $ND^2$ | $N$ | $N$ |
+| convolution, width $k$ | $kND^2$ | 1 | $\log_k N$ |
+| self-attention | $N^2D$ | 1 | 1 |
+
+The last two columns are why it won.<Sidenote>Orders of growth, after Table 1 of Vaswani et al. (2017). The logarithm for convolutions holds if they are dilated, so that each layer skips further.</Sidenote> All tokens can be processed in parallel, which suits GPUs, and any two tokens are one step apart. Much engineering goes into the $N^2$; see [FlashAttention](/blog/flash-attention/) for one famous answer.
+
+## Positions
+
+### Attention ignores the order
+
+"Dog bites man" and "man bites dog" contain the same words. Can attention tell them apart? Let $\mathbf{P}$ be a **permutation matrix**, so that $\mathbf{P}\mathbf{X}$ has the rows of $\mathbf{X}$ in another order. Then the queries become $\mathbf{P}\mathbf{X}\mathbf{W}^{(q)} = \mathbf{P}\mathbf{Q}$, and in the same way $\mathbf{P}\mathbf{K}$ and $\mathbf{P}\mathbf{V}$. Leave out the constant $\sqrt{D_k}$:
+
+$$
+\begin{aligned}
+\mathbf{Y}' &= \text{Softmax}\big[\mathbf{P}\mathbf{Q}\,(\mathbf{P}\mathbf{K})^\top\big]\,\mathbf{P}\mathbf{V} && \text{insert} \\
+&= \text{Softmax}\big[\mathbf{P}\,\mathbf{Q}\mathbf{K}^\top\,\mathbf{P}^\top\big]\,\mathbf{P}\mathbf{V} && (\mathbf{A}\mathbf{B})^\top = \mathbf{B}^\top\mathbf{A}^\top \\
+&= \mathbf{P}\,\text{Softmax}\big[\mathbf{Q}\mathbf{K}^\top\big]\,\mathbf{P}^\top\mathbf{P}\mathbf{V} && \text{reordering rows and columns does not change a row's softmax values} \\
+&= \mathbf{P}\,\text{Softmax}\big[\mathbf{Q}\mathbf{K}^\top\big]\,\mathbf{V} = \mathbf{P}\mathbf{Y} && \mathbf{P}^\top\mathbf{P} = \mathbf{I}.
+\end{aligned}
+$$
+
+If the input is shuffled, the output is shuffled in the same way, and nothing else happens. The layer is **permutation equivariant**. The word *dog* gets the same vector in both sentences. The MLP and the normalization treat each token alone, so they do not help either. For a set of things without an order this is ideal. For language it is a serious problem.
+
+### Adding a position
+
+The fix is to write the position into the token. Each position $n$ gets a vector $\mathbf{r}_n$, its **positional encoding**, which is added to the embedding:
+
+$$
+\widetilde{\mathbf{x}}_n = \mathbf{x}_n + \mathbf{r}_n.
+$$
+
+Does adding not garble both? Hardly. In a space with hundreds of dimensions, two random directions are almost perpendicular: the average size of the cosine between them is 0.64 in 2 dimensions, 0.10 in 64 and 0.035 in 512. Word and position can use different directions, and a linear layer can read either one.
+
+What should $\mathbf{r}_n$ be? The plain number $n$ grows without limit. A binary number is better: its last digit flips at every step, the one before at every second step, and so on. The original transformer uses a smooth version of this, with waves in place of digits:
+
+$$
+r_{n,2i} = \sin(\omega_i n), \qquad r_{n,2i+1} = \cos(\omega_i n), \qquad \omega_i = 10000^{-2i/D}.
+$$
+
+<HeatGrid panels={positionPanels} title="Forty positions in 32 dimensions" caption="First picture: each row is the code of one position. The first columns change quickly, the last ones hardly at all. Blue is positive, orange negative. Second: the dot product of two codes depends only on how far apart the positions are, so the picture is the same along every diagonal." />
+
+Each frequency is like one hand of a clock: the pair $(\sin, \cos)$ is a point on a circle, and the hands turn at different speeds. This makes *relative* positions easy. To go $k$ steps further, turn each hand by the angle $\omega k$. The addition formulas for sine and cosine say so:
+
+$$
+\begin{pmatrix}\sin\omega(n + k)\\ \cos\omega(n + k)\end{pmatrix}
+= \begin{pmatrix}\sin\omega n\cos\omega k + \cos\omega n\sin\omega k\\ \cos\omega n\cos\omega k - \sin\omega n\sin\omega k\end{pmatrix}
+= \begin{pmatrix}\cos\omega k & \sin\omega k\\ -\sin\omega k & \cos\omega k\end{pmatrix}
+\begin{pmatrix}\sin\omega n\\ \cos\omega n\end{pmatrix}.
+$$
+
+The matrix depends on the distance $k$ only, not on $n$. So one weight matrix can express "look three tokens back" for all places in the text.
+
+### Learned and rotary positions
+
+Instead of waves, one can learn a free vector for each position. That works, but it says nothing about positions that never occurred in training. Many recent language models use **rotary position embedding** (RoPE). It does not add anything. It rotates each pair of numbers in the query and in the key by an angle proportional to the position. Write $\mathbf{R}(\alpha)$ for the rotation by $\alpha$. Then
+
+$$
+\begin{aligned}
+\big(\mathbf{R}(\omega n)\,\mathbf{q}\big)^\top\big(\mathbf{R}(\omega m)\,\mathbf{k}\big) &= \mathbf{q}^\top\mathbf{R}(\omega n)^\top\mathbf{R}(\omega m)\,\mathbf{k} && \text{transpose of a product} \\
+&= \mathbf{q}^\top\mathbf{R}(-\omega n)\,\mathbf{R}(\omega m)\,\mathbf{k} && \text{the transpose turns back} \\
+&= \mathbf{q}^\top\mathbf{R}\big(\omega(m - n)\big)\,\mathbf{k} && \text{angles add up.}
+\end{aligned}
+$$
+
+The score depends on the content and on the distance $m - n$, and nothing else.
+
+## Language models
+
+### From blocks to predictions
+
+The [previous chapter](/blog/structured-distributions/#sequence-models) wrote the probability of a text as a product, with each token predicted from all the earlier ones:
+
+$$
+p(x_1, \dots, x_N) = \prod_{n=1}^{N} p(x_n \mid x_1, \dots, x_{n-1}).
+$$
+
+A table for this is hopeless, because it grows exponentially with the length of the memory. A transformer computes all the factors with one set of weights. The model is called a **decoder**, or a GPT (generative pretrained transformer):
+
+1. Look up the embedding of each token and add its position.
+2. Send the $N$ vectors through a stack of blocks.
+3. Multiply each output vector by a matrix of size $D \times K$, where $K$ is the size of the vocabulary. This gives $K$ scores for each position.
+4. The softmax turns them into $p(x_{n+1} \mid x_1, \dots, x_n)$.
+
+Often step 3 reuses the embedding table of step 1, turned on its side. The score of a token is then the dot product of its embedding with the output vector.
+
+### No peeking
+
+During training the whole text is there, and we want $N$ predictions at once. But token $n$ must not see token $n + 1$, which is the answer to its question. So set all scores with $m > n$ to $-\infty$ before the softmax. Since $e^{-\infty} = 0$, these weights are exactly zero, and the rest still sum to 1. This is **causal** or **masked attention**.
+
+<HeatGrid panels={maskPanels} title="Who may look at whom" caption="A causal mask, drawn with equal scores. Each row shares its attention among itself and the tokens before it; grey is forbidden. The start token &lt;s&gt; gives the first word something to be predicted from." />
+
+Training minimizes the average of $-\ln p(\text{next token})$, the same cross-entropy as in any classifier. Nobody has to label anything, because the text contains its own answers. This is called **self-supervised learning**. One text of 1,000 tokens gives 1,000 exercises in a single pass.
+
+### A small one, trained on this blog
+
+In the previous chapter we trained Markov chains to predict the next letter on this blog, reduced to 26 letters and the space. They got better up to a memory of a few letters, and then ran out of data. Now a transformer gets the same job: 3 blocks with 4 heads, $D = 128$, and a memory of 96 letters. That is 596,992 weights, trained for 18 minutes on one processor core. We measure the average of $-\log_2 p(\text{next letter})$ on posts that were kept aside. Lower is better.<Sidenote>119 posts, 2.9 million training letters, 9,000 steps with 16 pieces of 96 letters each. Every tenth post is for testing. The tables were recounted on the same split, so they differ a little from the last post. Each model was trained once, so small differences would not mean much.</Sidenote>
+
+<DataBars groups={textGroups} max={3.5} format="number" title="Bits per letter on unseen posts" caption="Guessing among 27 symbols would cost 4.75 bits." />
+
+The transformer beats the best table. That table has $27^5 \cdot 26 = 373$ million entries, so the transformer does it with 600 times fewer numbers. Where a table starts from zero for each new history, the transformer shares what it knows between similar ones.
+
+Two more measurements fit the theory above:
+
+- **Positions matter.** Without positional encodings, the same network needs 1.91 bits instead of 1.72. It is not completely lost, because the causal mask gives something away: the third letter sees three tokens and the fourth sees four.
+- **Unknown positions are a trap.** We let the model read 128 letters, although it was trained on 96. For letters 65 to 96 it needs 1.73 bits. For letters 97 to 112 it needs 4.61, about as bad as guessing. The sine waves are defined for every position, but the network has never seen these values.
+
+### Choosing the next word
+
+A trained model gives probabilities. To write, we must pick a token, append it, and run the model again. How should we pick?
+
+**Always the most likely one.** This is **greedy search**. It does not even find the most likely *text*, because a good first step can lead into a poor street:
+
+<AlgoSteps figure={beamFigure()} />
+
+**Beam search** keeps the $B$ best beginnings at each step. It finds more probable texts, and for translation it works well. But for open-ended writing, probable is not the same as good. Likely text is dull and tends to go round in circles (Holtzman et al., 2020). Our little model shows it at once. Greedy search continues "the attention" with:
+
+> the attention is the same the same state and the same state the same state and the same state and the same state and the same state
+
+**Draw at random**, then, from the probabilities of the model. Now the trouble is the long tail. Each unlikely token is rare, but there are many of them, and one bad draw can derail the rest. Three knobs help:
+
+- **Temperature** $T$: divide the scores by $T$ before the softmax. $T \lt 1$ sharpens the distribution, towards greedy search for $T \to 0$. $T > 1$ flattens it.
+- **Top-k**: keep only the $k$ most likely tokens and rescale.
+- **Top-p** or **nucleus sampling**: keep the smallest set of tokens whose probabilities reach $p$. The set is small when the model is sure and large when it is not.
+
+<SamplingLab symbols={symbols} contexts={contexts} title="What comes next?" caption="Real probabilities from our model. Dashed outlines are the model, bars are what we draw from. Try temperature 0.3, then 2. Then set top-p to 0.9 and change the text: after “the value and writes the r” fewer letters survive than after “with respect to the w”." />
+
+The same model and the same random numbers, with different settings:
+
+| setting | the model writes |
+| --- | --- |
+| $T = 0.5$ | the attention is called before and the compiler that gives the compared in the same step can the second be adding |
+| $T = 1$ | the attention image tree a temporal dimension for the data and actor files merge many bf while with the originals |
+| $T = 1$, top-p 0.9 | the attention is call output so for pipeline the standard does the basic outline path removed with maps a separate |
+| $T = 1.5$ | the attention imdpentin when will which jbi is come featured more spents shak v trick dddr frrecges |
+
+It has learned words and the sound of this blog, but no sense. That takes far more data and a far larger network.
+
+Generating also repeats a lot of work: the keys and values of the old tokens are the same at every step. Storing them is the job of the [KV cache](/blog/kv-cache-and-paged-attention/).
+
+### Large language models
+
+A **large language model** is this same decoder with billions of weights, trained on a good part of the public internet. It is first **pretrained** to predict the next token, as above. This yields a model that continues text, not one that answers questions. So it is then **fine-tuned** on examples of good answers, and often on human judgements of which of two answers is better. The [post on alignment](/blog/reinforcement-learning-and-llm-alignment/) explains that step. A large model can also pick up a new task from a few examples written in its input, the **prompt**, with no change to its weights.
+
+## Beyond the next word
+
+### Reading both ways
+
+For some tasks there is no reason to hide the future. To decide whether a review is friendly, one should read all of it. An **encoder** is the same stack without the causal mask. It cannot be trained to predict the next token, since it sees it. Instead, some tokens are hidden and must be restored from both sides: "I went to the [MASK] to open an account". The best-known encoder, BERT, hides 15% of the tokens.<Sidenote>Of the chosen tokens, 80% are replaced by [MASK], 10% by a random token, and 10% are left alone (Devlin et al., 2019). In real use there are no [MASK] tokens, so the model should not rely on seeing them.</Sidenote> The output vectors can then be used for other tasks, with a small classifier on top.
+
+### Translating
+
+Translation needs both parts, and this was the original transformer. An encoder reads the German sentence. A decoder writes the English one, word by word. In each decoder block, a second attention layer connects the two: its queries come from the English text so far, and its keys and values from the encoder's output. This is **cross-attention**. The formula is unchanged, only the sources differ:
+
+| layer | queries from | keys and values from | mask |
+| --- | --- | --- | --- |
+| encoder self-attention | input | input | none |
+| decoder self-attention | output so far | output so far | causal |
+| cross-attention | output so far | input | none |
+
+### Pictures, sound and everything else
+
+Nothing in a transformer is about words. It needs a set of vectors, and almost anything can be cut into vectors. For a picture, single pixels would be too many: $224 \times 224$ of them make 50,176 tokens, with 2.5 billion pairs. The **vision transformer** cuts the picture into square **patches**. With side $P$, a picture of $H \times W$ pixels gives $HW/P^2$ of them. Each patch is written as one long row of numbers, multiplied by a learned matrix, and gets a position.
+
+<figure>
+  <Image src={patches} alt="A picture of a pagoda and a flower, cut into a grid of 7 by 7 square patches" width={420} />
+  <figcaption>A 224 × 224 picture as 49 tokens, each a patch of 32 × 32 pixels with 3 colours, so 3,072 numbers. With the more common 16 × 16 patches there are 196 tokens of 768 numbers.</figcaption>
+</figure>
+
+A convolutional network has it built in that neighbouring pixels belong together and that a cat is a cat wherever it sits. A vision transformer must learn this from data. Trained on a mid-sized set such as ImageNet, it was a few percentage points behind comparable convolutional networks. With 14 to 300 million training images, it caught up and passed them (Dosovitskiy et al., 2021). Less built-in knowledge costs more data, and then limits the model less.
+
+Sound works the same way: cut the spectrogram, a picture of pitch against time, into patches. And since all of these end up as vectors, one model can take tokens from several sources at once, and answer a question about a photo or paint a picture from a sentence.
+
+## Worked example
+
+Three words, *cat*, *black* and *orange*, with two numbers each: how much the word is a noun, and how much it is an adjective. *Orange* can be both. The weight matrices are made up, so that the story is easy to follow:
+
+$$
+\mathbf{X} = \begin{pmatrix}1 & 0\\ 0 & 1\\ 1 & 1\end{pmatrix}, \quad
+\mathbf{W}^{(q)} = \begin{pmatrix}0 & 2\\ 2 & 0\end{pmatrix}, \quad
+\mathbf{W}^{(k)} = \begin{pmatrix}1 & 0\\ 0 & 1\end{pmatrix}, \quad
+\mathbf{W}^{(v)} = \begin{pmatrix}1 & 2\\ 3 & 0\end{pmatrix}.
+$$
+
+<AlgoSteps figure={workedFigure()} />
+
+Check one entry by hand, the weight that *cat* gives to *black*. The query of *cat* is $(1, 0)\,\mathbf{W}^{(q)} = (0, 2)$. Its scores are $(0, 2)\cdot(1, 0) = 0$ for itself, $(0, 2)\cdot(0, 1) = 2$ for *black* and $(0, 2)\cdot(1, 1) = 2$ for *orange*. Divide by $\sqrt 2$ and take exponentials: $1$, $4.113$ and $4.113$. So
+
+$$
+a_{\text{cat},\text{black}} = \frac{4.113}{1 + 4.113 + 4.113} = \frac{4.113}{9.226} = 0.446.
+$$
+
+The noun listens mostly to the two words that can be adjectives, and little to itself (0.108). Its new vector is
+
+$$
+\mathbf{y}_{\text{cat}} = 0.108\begin{pmatrix}1\\2\end{pmatrix} + 0.446\begin{pmatrix}3\\0\end{pmatrix} + 0.446\begin{pmatrix}4\\2\end{pmatrix} = \begin{pmatrix}3.23\\1.11\end{pmatrix}.
+$$
+
+Without the scaling, the weight of *orange* on itself would be 0.787 instead of 0.673. Even with keys of length 2, the effect is visible.<Sidenote>All numbers in this post were computed with NumPy or PyTorch. The step-through figure computes its own, and they agree.</Sidenote>
+
+## Exercises
+
+**Exercise 1.** Show that the output of attention for one query does not change if the keys and the values are reordered *together*. What happens if only the keys are reordered?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (write the output as sums).** With scores $s_m = \mathbf{q}^\top\mathbf{k}_m/\sqrt{D_k}$,
+
+$$
+\mathbf{y} = \frac{\sum_m e^{s_m}\,\mathbf{v}_m}{\sum_m e^{s_m}}.
+$$
+
+**Step 2 (reorder).** Let $\pi$ be a permutation, and use $\mathbf{k}_{\pi(m)}$ and $\mathbf{v}_{\pi(m)}$ at place $m$. The score at place $m$ becomes $s_{\pi(m)}$. So the numerator is $\sum_m e^{s_{\pi(m)}}\mathbf{v}_{\pi(m)}$. It has the same terms as before in another order, and a sum does not depend on the order. The same holds for the denominator. So $\mathbf{y}$ is unchanged.
+
+**Step 3 (only the keys).** Now the numerator is $\sum_m e^{s_{\pi(m)}}\mathbf{v}_m$. The weights are attached to the wrong values, and the result changes in general. It is like swapping the labels of books but not the books.
+</details>
+
+**Exercise 2.** Put a causal mask on the worked example, with the order *cat*, *black*, *orange*. Compute the new output for each word.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (cat).** The first token sees only itself. Its weight is 1, and the output is its own value $(1, 2)$.
+
+**Step 2 (black).** The scaled scores are $1.414$ for *cat* and $0$ for itself. The exponentials are $4.113$ and $1$, with the sum $5.113$. The weights are $0.804$ and $0.196$, so
+
+$$
+\mathbf{y} = 0.804\begin{pmatrix}1\\2\end{pmatrix} + 0.196\begin{pmatrix}3\\0\end{pmatrix} = \begin{pmatrix}1.39\\1.61\end{pmatrix}.
+$$
+
+**Step 3 (orange).** The last token sees everything, so nothing changes: $(3.35, 1.67)$.
+
+Note that the weights of *black* are not the old ones with the last one removed. The remaining ones were scaled up to sum to 1. Setting the weight to zero *after* the softmax would leave them at a sum of 0.554.
+</details>
+
+**Exercise 3.** Derive $\partial p_i/\partial s_j = p_i(I_{ij} - p_j)$ for the softmax $p_i = e^{s_i}/\sum_l e^{s_l}$. Show that all these derivatives go to 0 if one weight goes to 1. What are they for $N$ equal scores?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (take the logarithm).** $\ln p_i = s_i - \ln\sum_l e^{s_l}$.
+
+**Step 2 (differentiate).** By the chain rule, the left side gives $\frac{1}{p_i}\frac{\partial p_i}{\partial s_j}$. On the right, $\partial s_i/\partial s_j = I_{ij}$, and
+
+$$
+\frac{\partial}{\partial s_j}\ln\sum_l e^{s_l} = \frac{e^{s_j}}{\sum_l e^{s_l}} = p_j.
+$$
+
+Multiply by $p_i$, and the claim follows.
+
+**Step 3 (one winner).** Let $p_1 \to 1$, so all other $p_i \to 0$. For $i = j = 1$: $p_1(1 - p_1) \to 0$. In every other case, the expression contains a factor $p_i$ or $p_j$ with an index other than 1, and the other factor is at most 1 in size. So everything goes to 0.
+
+**Step 4 (equal scores).** With $p_i = 1/N$, the entries are $\frac1N\big(1 - \frac1N\big)$ for $i = j$ and $-\frac{1}{N^2}$ otherwise. The signal gets through to all scores.
+</details>
+
+**Exercise 4.** A model has $L$ blocks, $H$ heads with $D_k = D_v = D/H$, and an MLP that widens $D$ to $4D$. Count the weights of all blocks, without offsets and normalization. Evaluate for $L = 12$ and $D = 768$. At which text length $N$ does computing the attention output cost as much as the MLP, if attention takes $2N^2D$ multiplications (scores and averages) and the MLP $8ND^2$?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (attention).** Queries: $H$ matrices of size $D \times D/H$, together $D^2$. The same for keys and values. The output matrix has size $HD_v \times D = D \times D$. The total is $4D^2$, whatever $H$ is.
+
+**Step 2 (MLP).** $D \cdot 4D + 4D \cdot D = 8D^2$.
+
+**Step 3 (sum).** $12LD^2$. For $L = 12$ and $D = 768$: $12 \cdot 12 \cdot 589{,}824 = 84{,}934{,}656$, about 85 million. This is the size of the smallest GPT-2, which adds about 39 million for its embeddings.
+
+**Step 4 (cost).** $2N^2D = 8ND^2$ gives $N = 4D$. Here that is 3,072 tokens. The MLP has a count of $8ND^2$ because each of the $N$ tokens is multiplied by all its $8D^2$ weights.
+</details>
+
+**Exercise 5.** Show that the dot product of two sinusoidal encodings depends only on the distance between the positions: $\mathbf{r}_n^\top\mathbf{r}_m = \sum_{i=0}^{D/2 - 1}\cos\omega_i(n - m)$. What is the length of $\mathbf{r}_n$?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (pair up).** Each frequency contributes one sine and one cosine entry:
+
+$$
+\mathbf{r}_n^\top\mathbf{r}_m = \sum_{i=0}^{D/2-1}\big(\sin\omega_i n\,\sin\omega_i m + \cos\omega_i n\,\cos\omega_i m\big).
+$$
+
+**Step 2 (addition formula).** $\cos(a - b) = \cos a\cos b + \sin a\sin b$ with $a = \omega_i n$ and $b = \omega_i m$ gives the claim.
+
+**Step 3 (length).** Set $m = n$. Each cosine is $\cos 0 = 1$, so $\mathbf{r}_n^\top\mathbf{r}_n = D/2$, and the length is $\sqrt{D/2}$ for every position. All codes lie on one sphere.
+
+**Step 4 (check).** For $D = 64$, the dot product is 32 at distance 0 and 23.93 at distance 4. It is the same for positions 20 and 24 as for 100 and 104.
+</details>
+
+## Summary
+
+- **Attention is a soft lookup.** Each token compares its query with the keys of all tokens, turns the scores into weights with a softmax, and takes the weighted average of the values. The weights depend on the input.
+- **Dividing by $\sqrt{D_k}$ keeps the variance of the scores at 1.** Without it, long keys push the softmax to a single winner, and the gradients vanish.
+- **A block alternates two steps**: tokens exchange information through several heads, then an MLP works on each token alone. Residual connections and normalization make deep stacks trainable.
+- **Attention does not see the order**, so positions must be added to the tokens or rotated into queries and keys.
+- **With a causal mask the stack is a language model**, and how you draw from its probabilities shapes the text. Without the mask it is an encoder, and with patches for tokens it reads pictures.
+
+## References
+
+- C. M. Bishop and H. Bishop, *Deep Learning: Foundations and Concepts*, Springer, 2024, chapter 12. The examples, figures and experiments here are our own.
+- A. Vaswani et al., ["Attention Is All You Need"](https://arxiv.org/abs/1706.03762), NIPS 2017, for the transformer, scaling by $\sqrt{d_k}$ and sinusoidal positions.
+- D. Bahdanau, K. Cho and Y. Bengio, ["Neural Machine Translation by Jointly Learning to Align and Translate"](https://arxiv.org/abs/1409.0473), ICLR 2015, for attention in recurrent networks.
+- R. Xiong et al., ["On Layer Normalization in the Transformer Architecture"](https://arxiv.org/abs/2002.04745), ICML 2020, for pre-norm and post-norm.
+- J. Su et al., ["RoFormer: Enhanced Transformer with Rotary Position Embedding"](https://arxiv.org/abs/2104.09864), 2021.
+- A. Holtzman et al., ["The Curious Case of Neural Text Degeneration"](https://arxiv.org/abs/1904.09751), ICLR 2020, for nucleus sampling.
+- J. Devlin et al., ["BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding"](https://arxiv.org/abs/1810.04805), NAACL 2019.
+- A. Dosovitskiy et al., ["An Image is Worth 16x16 Words"](https://arxiv.org/abs/2010.11929), ICLR 2021, for the vision transformer.
