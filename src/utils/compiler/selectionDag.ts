@@ -54,7 +54,7 @@ const FLAGS = new Set([
 	"fast",
 	"samesign",
 ]);
-// Opcodes that start with a capital letter but are generic SelectionDAG nodes, not NVPTX instructions.
+// Opcodes that start with a capital letter but are generic SelectionDAG nodes, not machine instructions.
 const GENERIC_CAPS = new Set([
 	"EntryToken",
 	"TokenFactor",
@@ -110,14 +110,17 @@ function kindOf(opcode: string): DagKind {
 		opcode === "ConstantFP"
 	)
 		return "leaf";
-	if (opcode.startsWith("NVPTXISD::")) return "target";
+	if (/^[A-Z]\w*ISD::/.test(opcode)) return "target"; // NVPTXISD::, X86ISD::, AArch64ISD::
 	if (GENERIC_CAPS.has(opcode) || /^[a-z]/.test(opcode)) return "generic";
 	return "machine";
 }
 
 /** A short label for an inline leaf operand, or undefined to drop it from the drawing. */
 function leafLabel(op: string): { label: string; fold: boolean } | undefined {
-	let m = /^Register:\S+ (%\S+)$/.exec(op);
+	// X86 memory operands use $noreg for an absent index or segment: nothing to show.
+	if (/^Register:\S+ \$noreg$/.test(op)) return undefined;
+	// Virtual registers print as %0, physical ones as $eax.
+	let m = /^Register:\S+ ([%$]\S+)$/.exec(op);
 	if (m) return { label: m[1], fold: true };
 	m =
 		/^ExternalSymbol:\S+'(.*)'$/.exec(op) ??
@@ -275,8 +278,10 @@ export function layoutDag(
 			changed: changed.has(n.id),
 		};
 	});
+	const pointXs: number[] = [];
 	const edges = dag.edges.map((e, i) => {
 		const pts = g.edge({ v: e.from, w: e.to, name: `e${i}` }).points;
+		for (const p of pts) pointXs.push(p.x);
 		const d = pts
 			.map((p, k) => `${k ? "L" : "M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
 			.join(" ");
@@ -285,5 +290,12 @@ export function layoutDag(
 	const gr = g.graph();
 	const size = (v: number | undefined) =>
 		v !== undefined && Number.isFinite(v) ? Math.ceil(v) : 0;
-	return { nodes, edges, width: size(gr.width), height: size(gr.height) };
+	// Dagre's width covers the nodes only; long edges can bend outside them.
+	const right = Math.max(...pointXs) + 4;
+	return {
+		nodes,
+		edges,
+		width: Math.ceil(Math.max(size(gr.width), right)),
+		height: size(gr.height),
+	};
 }
