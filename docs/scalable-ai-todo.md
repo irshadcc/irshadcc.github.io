@@ -111,7 +111,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   DP, and PP in inference (helps throughput, risks latency).
 - [x] **E7. `flash-attention`** (done: `/blog/flash-attention/`) (L6). Work through the backward pass (recompute instead of save) and
   expand "Newer GPUs" with what FlashAttention-2 and -3 changed.
-- [ ] **E11. `kv-cache-and-paged-attention`** (L18). Add time to first token and inter-token latency,
+- [~] **E11. `kv-cache-and-paged-attention`** (claimed 2027-01-02 10:27 UTC) (L18). Add time to first token and inter-token latency,
   static against continuous batching, and chunked prefill, linking the engine posts for detail.
 - [ ] **E12. `vllm-internals`** (L19). Add asynchronous scheduling with speculative decoding and the
   hybrid memory allocator. CUDA graphs are already in `vllm-sglang-model-integration`: link it.
