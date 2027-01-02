@@ -1,0 +1,269 @@
+---
+// One training step as a timeline: a compute lane above the network lane(s), showing which
+// collectives hide behind compute and where the GPU waits (shaded). `mode="ddp"` all-reduces
+// gradient buckets, with tabs for the bucket size in layers and a latency slider; `mode="fsdp"`
+// gathers and reduce-scatters layer by layer, with tabs for no prefetch, prefetch, prefetch with
+// reshard_after_forward=False, and HSDP. A slider sets the communication time per layer. Hover a
+// span for its name and times. A model of the schedule (commOverlap.ts), not a measurement.
+// Usage in .mdx:
+//   import CommOverlap from "../../utils/distributed/CommOverlap.astro";
+//   <CommOverlap mode="ddp" title="..." />
+//   <CommOverlap mode="fsdp" variant="prefetch" comm={0.9} />
+import { ddpSchedule, drawSchedule, fsdpSchedule } from "./commOverlap";
+
+interface Props {
+	mode?: "ddp" | "fsdp";
+	/** Tab to open: layers per bucket for ddp ("1" | "2" | "4" | "8"), or an FSDP variant. */
+	variant?: string;
+	/** Communication time per layer, in units of one layer's forward pass. */
+	comm?: number;
+	/** Fixed cost of one all-reduce (ddp only). */
+	latency?: number;
+	title?: string;
+}
+
+const TABS = {
+	ddp: [
+		["8", "one all-reduce"],
+		["4", "4 layers per bucket"],
+		["2", "2 layers per bucket"],
+		["1", "1 layer per bucket"],
+	],
+	fsdp: [
+		["none", "no prefetch"],
+		["prefetch", "prefetch"],
+		["keep", "prefetch, keep parameters"],
+		["hsdp", "HSDP"],
+	],
+};
+const { mode = "ddp", latency = 0.25, title } = Astro.props;
+const {
+	variant = mode === "ddp" ? "2" : "prefetch",
+	comm = mode === "ddp" ? 1.5 : 0.9,
+} = Astro.props;
+const first =
+	mode === "ddp"
+		? ddpSchedule(8, Number(variant), comm, latency)
+		: fsdpSchedule(6, comm, {
+				prefetch: variant !== "none",
+				keep: variant === "keep",
+				hsdp: variant === "hsdp",
+			});
+---
+
+<figure class="co" data-mode={mode} data-variant={variant}>
+	{title && <figcaption class="co-title">{title}</figcaption>}
+	<div class="co-tabs" role="group" aria-label={mode === "ddp" ? "Bucket size" : "Schedule"}>
+		{
+			TABS[mode].map(([key, name]) => (
+				<button type="button" data-key={key} aria-pressed={String(key === variant)}>
+					{name}
+				</button>
+			))
+		}
+	</div>
+	<div class="co-canvas" set:html={drawSchedule(first, first.total)} />
+	<div class="co-controls">
+		<label>
+			{mode === "ddp" ? "all-reduce, per layer" : "gather, per layer"}
+			<input type="range" data-k="comm" min="0.1" max="3" step="0.1" value={comm} />
+			<output data-v="comm">{comm.toFixed(1)}</output>
+		</label>
+		{
+			mode === "ddp" && (
+				<label>
+					latency, per all-reduce
+					<input type="range" data-k="latency" min="0" max="1.5" step="0.05" value={latency} />
+					<output data-v="latency">{latency.toFixed(2)}</output>
+				</label>
+			)
+		}
+	</div>
+	<p class="co-read" aria-live="polite"></p>
+	<div class="co-legend">
+		<span><i class="F"></i>forward</span>
+		<span><i class="B"></i>backward</span>
+		<span><i class="U"></i>optimizer</span>
+		{mode === "fsdp" && <span><i class="AG"></i>all-gather</span>}
+		{mode === "fsdp" && <span><i class="RS"></i>reduce-scatter</span>}
+		<span class="co-ar"><i class="AR"></i>all-reduce</span>
+		<span><i class="wait"></i>waiting</span>
+	</div>
+</figure>
+
+<script>
+	import { ddpSchedule, drawSchedule, fsdpSchedule } from "./commOverlap";
+
+	for (const fig of document.querySelectorAll<HTMLElement>(".co")) {
+		const ddp = fig.dataset.mode === "ddp";
+		const canvas = fig.querySelector<HTMLElement>(".co-canvas");
+		const read = fig.querySelector<HTMLElement>(".co-read");
+		const buttons = [...fig.querySelectorAll<HTMLButtonElement>(".co-tabs button")];
+		const knob = (k: string) => Number(fig.querySelector<HTMLInputElement>(`[data-k=${k}]`)?.value ?? 0);
+		if (!canvas || !read) continue;
+
+		const draw = () => {
+			const variant = fig.dataset.variant ?? "";
+			const comm = knob("comm");
+			const latency = knob("latency");
+			const build = (key: string) =>
+				ddp
+					? ddpSchedule(8, Number(key), comm, latency)
+					: fsdpSchedule(6, comm, { prefetch: key !== "none", keep: key === "keep", hsdp: key === "hsdp" });
+			for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.key === variant));
+			for (const out of fig.querySelectorAll<HTMLOutputElement>("output")) {
+				const k = out.dataset.v ?? "";
+				out.textContent = knob(k).toFixed(k === "latency" ? 2 : 1);
+			}
+			// All tabs share one time axis, so their lengths can be compared.
+			const tMax = Math.max(...buttons.map((b) => build(b.dataset.key ?? "").total));
+			const s = build(variant);
+			canvas.innerHTML = drawSchedule(s, tMax);
+			fig.querySelector<HTMLElement>(".co-ar")?.toggleAttribute("hidden", !ddp && variant !== "hsdp");
+			read.textContent = `The step takes ${s.total.toFixed(1)}; the GPU waits for ${s.idle.toFixed(1)} of it (${Math.round((100 * s.idle) / s.total)}%).`;
+		};
+		for (const b of buttons)
+			b.addEventListener("click", () => {
+				fig.dataset.variant = b.dataset.key;
+				draw();
+			});
+		for (const input of fig.querySelectorAll("input")) input.addEventListener("input", draw);
+		draw();
+	}
+</script>
+
+<style>
+	.co {
+		--co-f: #9fc8ef;
+		--co-b: #7fa8dc;
+		--co-u: #c9c9cf;
+		--co-ag: #f5d38c;
+		--co-rs: #a9dba6;
+		--co-ar: #e6a98f;
+		margin: 1.75rem 0;
+		font-family: var(--sans);
+		font-size: 0.78rem;
+	}
+	.co-title {
+		font-size: 0.9rem;
+		font-weight: 600;
+		text-align: center;
+		margin-bottom: 0.5rem;
+	}
+	.co-tabs,
+	.co-controls,
+	.co-legend {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 0.3rem 1rem;
+		color: var(--muted);
+	}
+	.co-tabs {
+		gap: 0.3rem;
+		margin-bottom: 0.6rem;
+	}
+	.co-tabs button {
+		border: 1px solid var(--faint);
+		border-radius: 4px;
+		padding: 0.25rem 0.65rem;
+		color: var(--muted);
+		background: var(--bg);
+		font: 0.78rem var(--sans);
+		cursor: pointer;
+	}
+	.co-tabs button[aria-pressed="true"] {
+		border-color: var(--accent);
+		color: var(--text);
+		font-weight: 600;
+	}
+	.co-canvas {
+		overflow-x: auto;
+	}
+	.co-canvas :global(svg) {
+		display: block;
+		width: 100%;
+		min-width: 560px;
+		height: auto;
+	}
+	.co-canvas :global(.co-lane) {
+		font: 11px var(--sans);
+		fill: var(--muted);
+	}
+	.co-canvas :global(.co-track) {
+		fill: var(--surface);
+	}
+	.co-canvas :global(.co-span rect) {
+		stroke: color-mix(in oklch, #1a1a1a 25%, transparent);
+		stroke-width: 0.6;
+	}
+	.co-canvas :global(.co-span text) {
+		font: 600 9.5px var(--mono);
+		fill: #1a1a1a;
+		text-anchor: middle;
+	}
+	.co-canvas :global(.F rect) { fill: var(--co-f); }
+	.co-canvas :global(.B rect) { fill: var(--co-b); }
+	.co-canvas :global(.U rect) { fill: var(--co-u); }
+	.co-canvas :global(.AG rect) { fill: var(--co-ag); }
+	.co-canvas :global(.RS rect) { fill: var(--co-rs); }
+	.co-canvas :global(.AR rect) { fill: var(--co-ar); }
+	.co-canvas :global(.co-end) {
+		stroke: var(--text);
+		stroke-dasharray: 3 2;
+	}
+	.co-canvas :global(.co-endtext) {
+		font: 10px var(--mono);
+		fill: var(--text);
+		text-anchor: end;
+	}
+	.co-controls {
+		margin-top: 0.4rem;
+	}
+	.co-controls label {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.co-controls input {
+		width: 7.5rem;
+		accent-color: var(--accent);
+	}
+	.co-controls output {
+		min-width: 2rem;
+		font-family: var(--mono);
+		color: var(--text);
+	}
+	.co-read {
+		min-height: 1.3em;
+		margin: 0.5rem 0;
+		text-align: center;
+		font-size: 0.8rem;
+	}
+	.co-legend {
+		font-size: 0.72rem;
+	}
+	.co-legend span {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+	}
+	.co-legend span[hidden] {
+		display: none;
+	}
+	.co-legend i {
+		width: 0.8rem;
+		height: 0.8rem;
+		border-radius: 2px;
+	}
+	.co-legend .F { background: var(--co-f); }
+	.co-legend .B { background: var(--co-b); }
+	.co-legend .U { background: var(--co-u); }
+	.co-legend .AG { background: var(--co-ag); }
+	.co-legend .RS { background: var(--co-rs); }
+	.co-legend .AR { background: var(--co-ar); }
+	.co-legend .wait {
+		background: var(--surface);
+		border: 1px solid var(--faint);
+	}
+</style>
