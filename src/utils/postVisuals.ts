@@ -68,6 +68,7 @@ export type DiagramKind =
 	| "verification"
 	| "f2-matrix"
 	| "block-mask"
+	| "stretched-waves"
 	| "triton-jit"
 	| "min-cut"
 	| "integer-lattice"
@@ -311,6 +312,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"competitive-programming": { mode: "diagram", kind: "tree-algo" },
 	"pretraining-data": { mode: "diagram", kind: "curation-funnel" },
 	"post-training-data-formats": { mode: "diagram", kind: "loss-mask" },
+	"long-context-architectures": { mode: "diagram", kind: "stretched-waves" },
 	"pretraining-loop": { mode: "diagram", kind: "checkpoint-sawtooth" },
 	"muon-optimizer": { mode: "diagram", kind: "ellipse-to-circle" },
 };

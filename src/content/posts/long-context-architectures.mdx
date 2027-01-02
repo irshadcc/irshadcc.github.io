@@ -1,0 +1,622 @@
+---
+title: "Long Context: Sparse Attention, Mamba Hybrids and YaRN"
+description: "Attention's cost grows with the square of the text. This post derives what DeepSeek sparse attention, NSA and Mamba-attention hybrids save at 128k tokens, shows why each saving has a ceiling, and then works out how YaRN stretches rotary positions to lengths the model never saw."
+date: 2027-01-03
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LayerStrip from "../../utils/attention/LayerStrip.astro";
+import ReachExplorer from "../../utils/attention/ReachExplorer.astro";
+import RotaryDials from "../../utils/attention/RotaryDials.astro";
+import { NANO, memoryPlot, savingsPlot } from "../../utils/attention/longContext";
+import { closenessPlot, wavelengthPlot } from "../../utils/attention/yarn";
+import DataBars from "../../utils/charts/DataBars.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+
+## Background
+
+A language model that reads a whole code base needs a context of hundreds of thousands of tokens. In
+[attention](/blog/transformers-attention/), every token compares itself with every token before it.
+Make the text ten times longer and there are a hundred times as many comparisons.
+
+Good kernels such as [FlashAttention](/blog/flash-attention/) make each comparison cheap, but they do
+not change how many there are. To go further, the model itself has to change. And there is a second,
+quieter problem: a model trained on 4,096 tokens has never seen two tokens 100,000 apart, so
+its sense of position breaks down there.
+
+This post covers both. First, three ways to cut the comparisons: **DeepSeek sparse attention** (DSA),
+**native sparse attention** (NSA), and **hybrids** that replace most attention layers with Mamba-2
+layers. For each one I count the work and find the ceiling on what it can save. Then **YaRN**, which
+stretches rotary positions to a longer context.
+
+## What the square costs
+
+Take a query at a position with $n$ tokens in reach, its own included. Full attention compares it with $n$ keys
+and adds up $n$ values. Write $P$ for the FLOPs of one such **pair**, one query against one key and its value.
+Over a text of $L$ tokens:
+
+$$
+\begin{aligned}
+\text{work} &= \sum_{n=1}^{L} P\,n
+  && \text{query } n \text{ reads } n \text{ keys} \\
+&= P\,\frac{L(L+1)}{2}
+  && \text{sum of } 1 + 2 + \dots + L \\
+&\approx \frac{P L^2}{2}
+  && \text{drop } PL/2\text{, a share of } 1/L \text{ of the total}
+\end{aligned}
+$$
+
+The square comes from one fact: the cost of a single query is proportional to $n$. So it is enough to
+study one query. If its cost stopped growing with $n$, the total would grow only linearly with the text.
+
+The same $n$ appears twice more when the model writes text. Each new token reads the keys and
+values of all earlier tokens from memory, and all of them have to be stored. That is the
+[KV cache](/blog/kv-cache-and-paged-attention/), and while generating, reading it is usually the slow
+part. So there are three things to count: **work**, **bytes read** and **bytes stored**. The designs
+below differ in which of them they cut.
+
+## Reading fewer keys
+
+Most of a query's attention weight lies on a few keys. If you knew which, you could skip the rest.
+The difficulty is to find them without doing the work you want to avoid.
+
+The figure shows one layer on 96 made-up tokens that belong to five topics. Every row of the map is a
+query, every column a key. Query 80 is selected. Its topic came up once before, around tokens 18 to 25,
+and full attention puts most of its weight there and on the last few tokens. Switch between the designs
+to see how each one finds those keys.
+
+<ReachExplorer
+	mode="dsa"
+	query={80}
+	title="Which earlier tokens does a query read?"
+	caption="Click the map or move the slider to pick a query. The tokens are synthetic and the sizes scaled down (top 8 keys, blocks of 8, window of 8), but keys are really selected by the rules described below. The share of weight covered is a property of this toy, not of a trained model."
+/>
+
+### DeepSeek sparse attention
+
+DeepSeek-V3.2 adds a small scoring network to each attention layer, the **lightning indexer**. For
+query $t$ and earlier token $s$ it computes
+
+$$
+I_{t,s} = \sum_{j=1}^{H_I} w_{t,j}\,\operatorname{ReLU}\!\big(q^I_{t,j} \cdot k^I_s\big).
+$$
+
+Here $H_I = 64$ is the number of indexer heads, and $q^I_{t,j}$ and $k^I_s$ are short vectors of 128
+numbers. All heads share one key per token. The weights $w_{t,j}$ come from the query, so each
+query decides which heads matter to it. The layer then keeps the $k = 2048$ tokens with the highest scores and runs
+ordinary attention on them alone. The ordinary attention is
+[multi-head latent attention](/blog/grouped-query-and-multi-head-latent-attention/) (MLA), which stores
+576 numbers per token.
+
+**What does a query cost now?** First a full pair. MLA has 128 heads. Each compares its query with a
+512-number latent and a 64-number rotary key, then adds the latent into its output:
+
+$$
+\begin{aligned}
+P &= 128 \cdot \big(\underbrace{2 \cdot 512 + 2 \cdot 64}_{\text{score}} + \underbrace{2 \cdot 512}_{\text{add up}}\big)
+  && \text{2 FLOPs per number, one multiply and one add} \\
+&= 128 \cdot 2176 = 278{,}528 .
+\end{aligned}
+$$
+
+An index score is 64 dot products of length 128: $p = 64 \cdot 2 \cdot 128 = 16{,}384$ FLOPs. That is
+$P/p = 17$ times less.<Sidenote>I checked both counts with PyTorch's FLOP counter on the operations in
+DeepSeek's published code. Left out are the ReLU, the weighted sum over heads, the top-k and the softmax.
+The code also runs the indexer on 8-bit numbers, which a GPU multiplies faster, and that is not counted
+either.</Sidenote> For $n \gt k$:
+
+$$
+\begin{aligned}
+\text{cost}(n) &= \underbrace{p\,n}_{\text{score all}} + \underbrace{P\,k}_{\text{read } k}
+  && \text{the two stages} \\
+\frac{\text{full}(n)}{\text{cost}(n)} &= \frac{P\,n}{p\,n + P\,k}
+  && \text{compare with } \text{full}(n) = P\,n \\
+&= \frac{1}{\,p/P + k/n\,}
+  && \text{divide top and bottom by } P\,n
+\end{aligned}
+$$
+
+The term $k/n$ vanishes for long texts. The term $p/P = 1/17$ does not. So **DSA can save at most a factor of
+17**, and its work is still quadratic, with a coefficient 17 times smaller.
+
+Put in numbers, for one query at 131,072 tokens in one layer:
+
+1. **Full:** $278{,}528 \times 131{,}072 = 36.5$ GFLOP.
+2. **Index scores:** $16{,}384 \times 131{,}072 = 2.15$ GFLOP.
+3. **Selected keys:** $278{,}528 \times 2048 = 0.57$ GFLOP.
+4. **Saving:** $36.5 / (2.15 + 0.57) = 13.4$ times.
+
+Most of what remains is the indexer. And below 2,176 tokens, where $p\,n + P\,k = P\,n$, DSA
+saves nothing.<Sidenote>These pairs are counted in MLA's form for decoding, where the heads work on the compressed
+latent. For a long prompt, dense MLA would expand keys and values first, and a pair then costs 81,920
+FLOPs. Against that baseline the ceiling is $81{,}920 / 16{,}384 = 5$. For short prompts DeepSeek
+computes full attention and masks out the keys that were not selected.</Sidenote>
+
+**Bytes read.** A decode step reads the indexer's keys, 128 bytes per token, and the full entry of
+the selected tokens, $576 \times 2 = 1152$ bytes each in a 2-byte format. At 131,072 tokens that is $16.8 + 2.4 = 19.1$ MB per
+layer instead of 151 MB, 7.9 times less.
+
+**Bytes stored.** Nothing is saved. Any old token may be picked later, so all of them stay, and the
+index keys come on top: 11% more.
+
+### Why all heads read the same keys
+
+DSA makes one selection per query, shared by all 128 heads. Letting every head choose its own keys sounds
+better, but look at what has to be loaded. Suppose $G$ heads share one cache and each picks a fraction
+$f$ of it, independently:
+
+$$
+\begin{aligned}
+\Pr(\text{one head skips a token}) &= 1 - f \\
+\Pr(\text{all } G \text{ heads skip it}) &= (1 - f)^G
+  && \text{independent choices} \\
+\text{share of the cache loaded} &= 1 - (1 - f)^G
+  && \text{at least one head wants it}
+\end{aligned}
+$$
+
+With $f = 2048 / 131{,}072 = 1/64$:
+
+<DataBars
+	groups={[
+		{
+			rows: [
+				{ label: "One shared choice", value: 0.015625, note: "1.6%, DSA" },
+				{ label: "8 heads choose alone", value: 0.1184, tone: 2 },
+				{ label: "128 heads choose alone", value: 0.8668, tone: 2 },
+			],
+		},
+	]}
+	title="Share of the cache that has to be loaded"
+	caption="Assumes independent choices. Real heads partly agree, so they would load less than this."
+/>
+
+The heads would still do little arithmetic, but they would read nearly the whole cache. In decoding,
+where reading is the slow part, the saving would be gone.
+
+### Training a selector
+
+Picking the top $k$ is a hard yes-or-no choice, so no gradient flows back through it to the indexer.
+DeepSeek trains the indexer with a loss of its own. It adds up the real attention weights over all heads,
+normalizes them to a distribution $p_t$ over earlier tokens, and asks the indexer to match it:
+
+$$
+\mathcal{L}^I = \sum_t D_{\mathrm{KL}}\big(p_t \,\|\, \operatorname{softmax}(I_t)\big).
+$$
+
+This is done on top of a finished model, DeepSeek-V3.1-Terminus. A first stage of 1,000 steps keeps
+full attention and trains only the indexer. Then selection is switched on and the whole model adapts for
+15,000 steps, or 944 billion tokens. The report finds no substantial drop in quality compared with the dense model,
+on short or long texts.
+
+### Native sparse attention
+
+NSA, from an earlier DeepSeek paper, is trained sparse from the start. Each query reads through three branches:
+
+- **Compression.** A small network turns each block of $l = 32$ tokens into one summary key and
+  value. A new block starts every $d = 16$ tokens, so blocks overlap. The query reads all summaries.
+- **Selection.** The attention weights on the summaries show which regions matter. The query reads
+  the $m = 16$ best blocks of $l' = 64$ tokens, token by token.
+- **Window.** The query reads the last $w = 512$ tokens.
+
+A learned gate between 0 and 1 weighs each branch, and the three outputs are added. Choose the NSA tab in the
+figure above: a summary for each block, then two whole blocks and the window.
+
+The number of keys a query reads is
+
+$$
+\begin{aligned}
+N(n) &= \underbrace{\Big\lfloor \tfrac{n - l}{d} \Big\rfloor + 1}_{\text{summaries}} + \underbrace{m\,l'}_{\text{blocks}} + \underbrace{w}_{\text{window}}
+  && \text{one term per branch} \\
+&\approx \frac{n}{16} + 16 \cdot 64 + 512 = \frac{n}{16} + 1536
+  && \text{off by at most two summaries}
+\end{aligned}
+$$
+
+At 65,536 tokens this gives $4096 + 1536 = 5632$ keys, 11.6 times fewer than full
+attention.<Sidenote>Table 4 of the paper lists 2,048, 2,560, 3,584 and 5,632 tokens for contexts of 8k,
+16k, 32k and 64k. The rounded formula gives the same four numbers. Averaged over a 32k text, $n/16$ is 1,024, which
+makes 2,560 keys per query, the average the paper states.</Sidenote> As $n$ grows, the saving $n / N(n)$ approaches the
+stride, **16**. Again the quadratic term is smaller, not gone.
+
+NSA selects whole blocks because of the hardware. A GPU reads 64 neighbouring tokens much
+faster than 64 scattered ones, and the paper observes that large attention weights tend to sit next to
+each other. The selection needs no extra loss either: the summaries are trained by the language-modelling loss,
+because they are part of the output.
+
+On A100 GPUs the authors measured a 9.0 times faster forward pass and a 6.0 times faster backward pass at 64k tokens. Like DSA, NSA
+does not shrink what is stored: old blocks may be selected again, and the branches keep separate keys and values.
+
+## Reading no keys at all
+
+### A state instead of a cache
+
+The other way out is to stop looking back. A **state space model** (SSM) keeps a fixed-size summary of
+the past, the **state**, and updates it with every token. In Mamba-2, one head holds a matrix
+$H$ of $N = 128$ rows and 64 columns. For input $x_t$ with 64 numbers:
+
+$$
+H_t = a_t\,H_{t-1} + b_t\,x_t^\top, \qquad y_t = H_t^\top c_t .
+$$
+
+The number $a_t$ between 0 and 1 decides how much of the old state survives. The vector $b_t$ decides
+where the new input is written, and $c_t$ what is read. All three are computed from the current token.
+This is the **selective** part: the model can let filler words pass and keep a name.
+
+This looks nothing like attention, but it is a close relative. Unroll the recurrence, starting from an empty state:
+
+$$
+\begin{aligned}
+H_t &= a_t\big(a_{t-1} H_{t-2} + b_{t-1} x_{t-1}^\top\big) + b_t x_t^\top
+  && \text{insert } H_{t-1} \\
+&= \sum_{s \le t} (a_{s+1} a_{s+2} \cdots a_t)\; b_s\, x_s^\top
+  && \text{repeat down to the first token} \\
+y_t &= \sum_{s \le t} \underbrace{(a_{s+1} \cdots a_t)\,(b_s^\top c_t)}_{\text{weight of token } s}\; x_s
+  && \text{transpose, multiply by } c_t
+\end{aligned}
+$$
+
+This is a weighted sum over earlier tokens. $c_t$ plays the query, $b_s$ the key and $x_s$ the value.
+Two things differ. There is no softmax, and that is why the sum can be folded into a state of fixed size. And
+each weight is multiplied by a decay that depends on all tokens in between.<Sidenote>Dao and Gu call this
+structured state space duality. I checked it on 40 random tokens: the recurrence and the sum agree to
+$2 \times 10^{-15}$.</Sidenote> The Mamba-2 tab in the figure shows that decay. Old tokens fade, and faster
+where the topic changes (I set the decay that way).
+
+The price is exactness. A state has 128 rows, and there can be at most 128 mutually orthogonal keys
+in 128 dimensions. Store more than that and the entries overlap. Attention can still look up one
+phone number from 100,000 tokens ago. A Mamba layer can only if the number is still in the state.
+
+### What a layer costs
+
+Nemotron 3 Nano has 64 such heads, so its state holds $64 \times 64 \times 128 = 524{,}288$ numbers. Per
+token, each of them is multiplied by $a_t$, gets a product $b\,x$ added, and takes part in the
+read-out with one multiply and one add. That is 5 FLOPs each, or 2.62 MFLOP. An attention pair of the same model
+has 4,096 numbers on each side and costs $4 \times 4096 = 16{,}384$ FLOPs. So
+
+$$
+\frac{2{,}621{,}440}{16{,}384} = 160 :
+$$
+
+one Mamba step costs as much as reading 160 keys, at any position.<Sidenote>This compares only the mixing
+of tokens. Both layers also have matrix multiplies per token, and the Mamba layer has more of them, 77
+against 47 MFLOP. With everything included it is cheaper than the attention layer beyond 2,032 tokens.</Sidenote>
+
+### Hybrids
+
+A **hybrid** keeps a few attention layers for exact look-ups and makes the rest Mamba. Nemotron 3 Nano
+has 52 layers:
+
+<LayerStrip
+	pattern={NANO.pattern}
+	kinds={{ M: "Mamba-2", "*": "attention", E: "mixture of experts" }}
+	title="The layers of Nemotron 3 Nano, first to last"
+	caption="Read row by row. Six attention layers are spread over the stack. The mixture-of-experts layers work on each token alone. Pattern from the published configuration."
+/>
+
+29 layers mix tokens, and 6 of them are attention. Imagine the same model with attention in all 29:
+
+$$
+\frac{\text{all attention}}{\text{hybrid}} = \frac{29\,n}{6\,n + 23 \cdot 160}
+\;\longrightarrow\; \frac{29}{6} = 4.8 .
+$$
+
+The ceiling is lower than for the sparse designs, but it is reached early: 4.2 times at 4,096 tokens.
+
+The real gain is memory. An attention layer of this model stores 512 numbers per token: keys and
+values, 2 heads, 128 each. A Mamba layer's state is as large as 1,024 cached tokens, and then stops growing.
+
+<DataPlot
+	{...memoryPlot}
+	title="Memory per sequence, Nemotron 3 Nano"
+	caption="Two bytes per number, both axes logarithmic. The state includes the last four inputs of a short convolution in each Mamba-2 layer. The all-attention model is hypothetical. The published configuration stores the state in four bytes, which doubles the dashed line."
+/>
+
+Work out 131,072 tokens. The six attention layers need $6 \times 512 \times 2 \times 131{,}072 = 805$ MB, and
+the 23 states together 25 MB. Attention everywhere would need 3,892 MB. That is **4.7 times less to
+store**, so the same cache memory holds 4.7 times as many sequences.
+
+NVIDIA measured the effect on an earlier hybrid. Nemotron-H-56B has 10 attention layers among 118. On prompts of 65,536 tokens it
+generated 2.4 times as many tokens per second and GPU as Llama-3.1-70B. The comparison is between different models
+on different software, so read it as an order of magnitude.
+
+## Three ceilings
+
+Here are all three designs, each compared with its own dense version:
+
+<DataPlot
+	{...savingsPlot}
+	title="How many times less work per query"
+	caption="DSA: FLOPs in DeepSeek-V3.2. NSA: keys read, with the paper's settings. Hybrid: FLOPs for mixing tokens in Nemotron 3 Nano. Computed from the formulas in this post, not measured."
+/>
+
+Every curve flattens, because every design still does something for each earlier token: a
+cheap score, a sixteenth of a summary, or a full read in 6 of 29 layers.
+
+<div style="overflow-x:auto">
+
+| At 131,072 tokens | DSA | NSA | Hybrid |
+| --- | ---: | ---: | ---: |
+| Less work per query | 13.4× | 13.5× | 4.8× |
+| Ceiling for long texts | 17× | 16× | 4.8× |
+| Fewer bytes read per new token | 7.9× | 13.5× | 4.5× |
+| Fewer bytes stored | none (+11%) | none | 4.7× |
+| Applied to a finished model? | yes, by further training | trained from scratch | new architecture |
+
+</div>
+
+The hybrid's bytes include reading and writing back the state. The designs also combine: nothing stops a
+hybrid from using sparse attention in its few attention layers.
+
+## Stretching rotary positions
+
+### What breaks beyond the trained length
+
+Cheaper attention does not help if the model is lost at position 100,000. Most models mark positions
+with **rotary position embedding** (RoPE). It splits a query into pairs of numbers
+and turns pair $i$ by the angle $m\,\theta_i$ at position $m$, and does the same with keys. The score then depends only
+on the distance: two tokens $\Delta$ apart contribute $\cos(\Delta\,\theta_i + \varphi_i)$ for pair $i$, where
+$\varphi_i$ depends on the content. ([Here](/blog/transformers-attention/#learned-and-rotary-positions) is the derivation.)
+
+With $d$ rotated numbers and base $b$, usually 10,000, the speeds are
+
+$$
+\theta_i = b^{-2i/d}, \qquad i = 0, \dots, d/2 - 1 .
+$$
+
+Pair 0 turns by one radian per token, and later pairs turn ever more slowly. Two useful numbers follow. The **wavelength** is the
+number of tokens for a full turn. Dividing the trained length $L$ by it gives the **turns** a pair makes in training:
+
+$$
+\lambda_i = \frac{2\pi}{\theta_i}, \qquad r_i = \frac{L}{\lambda_i} = \frac{L\,\theta_i}{2\pi} .
+$$
+
+I use DeepSeek-V3.2's numbers: $d = 64$, $b = 10{,}000$, $L = 4096$, stretched by $s = 40$ to 163,840 tokens.
+
+- **Pair 0** makes 652 turns in training. The model has seen every angle many times, so longer
+  distances bring nothing new.
+- **Pair 31** makes 0.087 turns, 31 degrees. Beyond 4,096 tokens it reaches angles the model has never
+  met. It does not know what they mean.
+
+<RotaryDials
+	title="The fastest and the slowest pair, at 40 times the trained length"
+	caption="Left: unchanged, the slow pair runs into unseen angles. Middle: interpolation fixes that, but the fast pair hardly moves from one token to the next. Right: YaRN leaves the fast pair alone and slows the slow one. Values for DeepSeek-V3.2's settings."
+/>
+
+### Interpolation, and what it loses
+
+**Position interpolation** is the direct fix. Divide every position by $s$, so that the new length fits
+into the old range:
+
+$$
+\begin{aligned}
+\text{largest angle} &= \frac{sL}{s}\,\theta_i = L\,\theta_i
+  && \text{the last position } sL \text{ becomes } L
+\end{aligned}
+$$
+
+No pair leaves its seen range. But dividing positions by $s$ is the same as dividing every speed $\theta_i$ by
+$s$, the fast ones too. Pair 0 told neighbours apart with a step of 57 degrees. Now it has 1.4.
+
+<DataPlot
+	{...closenessPlot}
+	title="How alike do two nearby positions look?"
+	caption="Mean of cos(Δθ) over all 32 pairs. At 1, two positions cannot be told apart. YaRN stays on the unchanged curve, and interpolation is almost flat."
+/>
+
+Under interpolation, tokens 32 apart (0.978) look closer together than direct neighbours did before
+(0.966). Word order becomes hard to see.
+
+### YaRN: each pair gets what it needs
+
+The two failures hit different pairs. Slow pairs must be slowed further, and fast ones must not be touched. **YaRN** (Peng
+et al., 2023) sorts the pairs by the number of turns $r_i$ they made in training:
+
+- more than 32 turns: keep the speed
+- fewer than 1 turn: divide the speed by $s$
+- in between: blend the two
+
+The lower limit makes sense: a pair that made a full turn has shown every angle, and a pair that did not must stay
+within its range. The 32 is a value the authors found by experiment for Llama models.
+
+**Step 1: which pairs are these?** Solve $r_i = r$ for $i$:
+
+$$
+\begin{aligned}
+r &= \frac{L}{2\pi}\,b^{-2i/d}
+  && \text{insert } \theta_i \text{ into } r_i = L\theta_i / 2\pi \\
+b^{2i/d} &= \frac{L}{2\pi r}
+  && \text{multiply by } b^{2i/d}\text{, divide by } r \\
+\frac{2i}{d}\,\ln b &= \ln \frac{L}{2\pi r}
+  && \text{take logarithms} \\
+i(r) &= \frac{d}{2 \ln b}\,\ln \frac{L}{2\pi r}
+  && \text{solve for } i
+\end{aligned}
+$$
+
+With our numbers $d / (2 \ln b) = 64 / 18.42 = 3.474$, so
+
+$$
+\begin{aligned}
+i(32) &= 3.474 \cdot \ln 20.37 = 3.474 \cdot 3.014 = 10.5 \\
+i(1) &= 3.474 \cdot \ln 651.9 = 3.474 \cdot 6.480 = 22.5
+\end{aligned}
+$$
+
+The code rounds outwards, to $i_{\text{lo}} = 10$ and $i_{\text{hi}} = 23$.
+
+**Step 2: blend.** Let $\kappa_i$ be the share of its speed that a pair keeps, falling in a straight line from 1 to 0:
+
+$$
+\kappa_i = 1 - \operatorname{clamp}\!\left(\frac{i - i_{\text{lo}}}{i_{\text{hi}} - i_{\text{lo}}},\, 0,\, 1\right),
+\qquad
+\theta_i' = \kappa_i\,\theta_i + (1 - \kappa_i)\,\frac{\theta_i}{s} .
+$$
+
+**Step 3: how much longer is each wavelength?**
+
+$$
+\begin{aligned}
+\frac{\lambda_i'}{\lambda_i} &= \frac{2\pi / \theta_i'}{2\pi / \theta_i} = \frac{\theta_i}{\theta_i'}
+  && \text{definition of } \lambda \\
+&= \frac{1}{\kappa_i + (1 - \kappa_i)/s}
+  && \text{insert } \theta_i'\text{, cancel } \theta_i
+\end{aligned}
+$$
+
+At $\kappa = 1$ this is 1, at $\kappa = 0$ it is $s$.
+
+**Check pair 16.** It makes 6.5 turns, in the blended zone. $\kappa_{16} = 1 - 6/13 = 0.538$, so the stretch is
+$1 / (0.538 + 0.462/40) = 1/0.550 = 1.82$. Its wavelength goes from 628 to 1,142 tokens. Although it sits near the middle
+of the ramp, it is stretched by 1.8 and not by 20, because the faster of the two blended speeds dominates the sum.
+
+<div style="overflow-x:auto">
+
+| Pair | Wavelength | Turns in training | Kept $\kappa$ | Stretch | New wavelength |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 6.3 | 652 | 1 | 1 | 6.3 |
+| 10 | 112 | 36.7 | 1 | 1 | 112 |
+| 13 | 265 | 15.5 | 0.769 | 1.29 | 342 |
+| 16 | 628 | 6.52 | 0.538 | 1.82 | 1,142 |
+| 19 | 1,490 | 2.75 | 0.308 | 3.08 | 4,585 |
+| 22 | 3,533 | 1.16 | 0.077 | 10 | 35,333 |
+| 23 | 4,712 | 0.87 | 0 | 40 | 188,469 |
+| 31 | 47,117 | 0.087 | 0 | 40 | 1,884,690 |
+
+</div>
+
+<DataPlot
+	{...wavelengthPlot}
+	title="Tokens per full turn, before and after"
+	caption="Interpolation lifts the whole line by a factor of 40. YaRN follows the old line for fast pairs and the lifted one for slow pairs, and crosses over between pairs 10 and 23."
+/>
+
+**The paper and the code differ here.** The formula in the paper (equation 11) makes $\kappa$ linear in the number of
+turns $r$. The authors' code makes it linear in the pair index $i$, which is what I showed. For pair 16 the paper's version gives
+$\kappa = (6.52 - 1)/31 = 0.178$ and a stretch of 5.0 instead of 1.8. Hugging Face Transformers and DeepSeek's code both follow
+the authors' code, so use that version to run existing models.<Sidenote>I computed all 32 speeds and compared them with the
+authors' repository, Transformers and DeepSeek-V3.2's `model.py`, run at the commits listed below. They agree up to
+32-bit rounding, about $10^{-7}$.</Sidenote>
+
+### A sharper softmax
+
+YaRN has a second part. A longer context also has more irrelevant keys, and together they drown the relevant
+one. A toy model shows it. One key scores $D$ higher than $n$ others, which all score the same:
+
+$$
+\begin{aligned}
+p &= \frac{e^{D}}{e^{D} + n} = \frac{1}{1 + n\,e^{-D}}
+  && \text{softmax, divide by } e^{D} \\
+\frac{1}{1 + s\,n\,e^{-D'}} &= \frac{1}{1 + n\,e^{-D}}
+  && \text{want the same } p \text{ with } s \text{ times as many keys} \\
+s\,e^{-D'} &= e^{-D}
+  && \text{compare the two denominators} \\
+D' &= D + \ln s
+  && \text{take logarithms}
+\end{aligned}
+$$
+
+With $D = 10$ and 4,095 other keys, the right one gets 84% of the weight. With 40 times as many it gets 12%. To make up for that, the
+gap has to grow by $\ln 40 = 3.7$.
+
+YaRN's correction also grows with $\ln s$. The authors multiply queries and keys each by
+
+$$
+\mu = 1 + 0.1 \ln s ,
+$$
+
+so scores grow by $\mu^2$. For $s = 40$, $\mu = 1.369$ and $\mu^2 = 1.874$. The 0.1 is not derived. It was fitted to the lowest
+perplexity of LLaMA models. My toy only explains why a logarithm is plausible.
+
+### What it takes in practice
+
+Both changes only alter a table of sines and cosines, so YaRN costs nothing at run time. It does need some training. Peng et al. stretched
+Llama 2 7B from 4k to 64k tokens with 400 steps, and to 128k with 200 more, for 384 A100 hours in total.
+
+The stretch is also a hard limit. On long documents, the model stretched 16 times (to 64k) had a
+perplexity of 2.42 at 65,536 tokens and more than 10 at 131,072. The one stretched 32 times had 2.37 there. Beyond $sL$ the slow pairs
+run into unseen angles again.
+
+The sparse models in this post use YaRN: NSA to go from 8k to 32k, and DeepSeek-V3.2 with the settings above.
+Nemotron 3 Nano has nothing to stretch. It uses no position embedding at all. A Mamba layer reads tokens in
+order, and its decay already tells near from far. It was simply trained further on sequences of up to 512k tokens.
+
+## Choosing
+
+- **You have a good dense model and want cheap long contexts:** DSA. It can be added by further training. Watch the recall: a
+  token the indexer misses is invisible to that query.
+- **You train from scratch and need both detail and overview:** NSA. The summaries keep a blurred view of everything.
+  It brings more settings to tune.
+- **Memory per user is the limit:** a hybrid. It is the only one of the three that stores less. Exact look-ups depend on
+  the few attention layers.
+- **The model is good but its context is short:** YaRN and a little training. It makes long texts possible, not cheap. Combine it with one of the above.
+
+## Exercises
+
+**1. (Compute it.)** DeepSeek halves the indexer to 32 heads and keeps everything else. What is the new ceiling, and the saving
+at 131,072 tokens?
+
+<details>
+<summary>Answer</summary>
+
+An index score now costs $8{,}192$ FLOPs, so the ceiling is $278{,}528 / 8{,}192 = 34$. At 131,072 tokens,
+$k/n = 1/64$, and the saving is $1 / (1/34 + 1/64) = 22.2$ times. Whether 32 heads still find the right
+tokens is a question only an experiment can answer.
+
+</details>
+
+**2. (Explain it.)** A colleague wants to cut the KV cache of a dense model and proposes DSA with $k = 512$. What do you say?
+
+<details>
+<summary>Answer</summary>
+
+DSA reduces what a query reads, not what is stored. Any token may be among the top 512 of some later query, so none can be
+deleted, and the index keys add 11%. A smaller $k$ changes nothing about that. Fewer key-value heads, latent attention or a hybrid would
+shrink the cache.
+
+</details>
+
+**3. (Compute it.)** A model has $d = 128$, $b = 10{,}000$ and was trained on 8,192 tokens. Between which pairs does YaRN blend?
+
+<details>
+<summary>Answer</summary>
+
+$d / (2 \ln b) = 128 / 18.42 = 6.949$ and $L / 2\pi = 1303.8$. So $i(32) = 6.949 \cdot \ln 40.74 = 25.8$ and
+$i(1) = 6.949 \cdot \ln 1303.8 = 49.8$. Rounded outwards, the ramp runs from pair 25 to pair 50. The stretch $s$ plays no role
+here, because the ramp depends only on what the model saw in training.
+
+</details>
+
+## Summary
+
+- **The square comes from one query reading all $n$ earlier keys.** Work, bytes read and bytes stored all grow with $n$, and each
+  design cuts a different subset of them.
+- **DSA scores every key with a 17 times cheaper indexer and reads the best 2,048.** NSA reads summaries, 16 chosen blocks and a window.
+  At 131,072 tokens both do about 13 times less work, but they store no less.
+- **A Mamba-2 layer replaces the cache with a fixed-size state.** It is a form of attention without softmax, and it forgets. Hybrids keep
+  a few attention layers, and they are the only design here that shrinks memory.
+- **No saving is unlimited.** The ceilings are 17, 16 and 4.8, because each design still does a little for every earlier token.
+- **YaRN stretches fully only the rotary pairs that never completed a turn in training.** It leaves the fast ones alone, blends in between, and sharpens
+  the softmax by a factor that grows with $\ln s$.
+
+## References
+
+- DeepSeek-AI, [DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models](https://arxiv.org/abs/2512.02556), 2025. DSA is in
+  Section 2. Code and configuration: [DeepSeek-V3.2-Exp at
+  194c67e](https://huggingface.co/deepseek-ai/DeepSeek-V3.2-Exp/blob/194c67e12b1b0d6df0ef373ddcf215bc84027409/inference/model.py).
+- J. Yuan et al., [Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse
+  Attention](https://arxiv.org/abs/2502.11089), 2025. Settings are in Section 4.1, speed in Section 5.
+- A. Gu and T. Dao, [Mamba: Linear-Time Sequence Modeling with Selective State Spaces](https://arxiv.org/abs/2312.00752), 2023.
+- T. Dao and A. Gu, [Transformers are SSMs](https://arxiv.org/abs/2405.21060), 2024 (Mamba-2). Code: [mamba2.py at
+  e9594ce](https://github.com/state-spaces/mamba/blob/e9594ce1c732d97440f0332fdc43170a2294dbfa/mamba_ssm/modules/mamba2.py).
+- NVIDIA, [Nemotron-H](https://arxiv.org/abs/2504.03624), 2025, and [Nemotron 3 Nano](https://arxiv.org/abs/2512.20848), 2025.
+  Layer pattern and sizes: [config.json at
+  bf77c31](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/bf77c3174f68ad409e1c2aa60daeb46e32d1c606/config.json).
+- J. Su et al., [RoFormer: Enhanced Transformer with Rotary Position Embedding](https://arxiv.org/abs/2104.09864), 2021.
+- S. Chen et al., [Extending Context Window of Large Language Models via Positional Interpolation](https://arxiv.org/abs/2306.15595), 2023.
+- B. Peng et al., [YaRN: Efficient Context Window Extension of Large Language Models](https://arxiv.org/abs/2309.00071), 2023. Code:
+  [jquesnelle/yarn at 995db5b](https://github.com/jquesnelle/yarn/blob/995db5b575e75230b3384d658f8b944c9662f775/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py)
+  and [Transformers at 0a7fae5](https://github.com/huggingface/transformers/blob/0a7fae5c1c7203f07e77e7fbe77b231350fa1211/src/transformers/modeling_rope_utils.py).
+- *Scalable AI*, UC Berkeley, Fall 2026, [Lecture 4: Architectures to Break
+  Bottlenecks](https://scalable-ai.eecs.berkeley.edu/F2026/assets/lecture_slides/lecture4.pdf), which suggested the topics of this post.

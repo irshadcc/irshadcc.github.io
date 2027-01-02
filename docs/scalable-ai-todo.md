@@ -164,7 +164,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 - [ ] **N3. Fused Triton kernels: RMSNorm, SwiGLU and cross-entropy** — slug `fused-triton-kernels` (L3, A1). *CUDA.* Depends on: N2.
   Blocks, warps and occupancy, fusion counted in bytes, forward and backward of each kernel. Write our
   own kernels, and do not publish A1 notebook solutions as such.
-- [~] **N4. Long-context architectures: sparse attention, hybrids and YaRN** (claimed 2027-01-02 16:56 UTC) — slug `long-context-architectures` (L4, L12). *Machine learning.* Depends on: E2.
+- [x] **N4. Long-context architectures: sparse attention, hybrids and YaRN** — slug `long-context-architectures` (done: `/blog/long-context-architectures/`) (L4, L12). *Machine learning.* Depends on: E2.
   Three ways out of the quadratic term: DeepSeek sparse attention, NSA, and Mamba–attention hybrids.
   Then how YaRN stretches rotary positions.
 - [ ] **N12. Lookup memories and hyper-connections** — slug `memory-layers-and-hyper-connections` (L10). *Machine learning.* Depends on: N2.
