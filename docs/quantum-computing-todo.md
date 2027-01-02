@@ -74,7 +74,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 - Figures: reuse `BlochSphere`; new amplitude-vs-probability chart.
 - Sources: Nielsen & Chuang, *Quantum Computation and Quantum Information* (2010), ch. 1–2.
 
-### A2. Measurement and the Born rule `[ ]`
+### A2. Measurement and the Born rule `[~]` (claimed 2027-01-02 17:40 UTC)
 
 - Slug: `measurement-and-the-born-rule`
 - Depends on: A1
