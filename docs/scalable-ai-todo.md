@@ -103,7 +103,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 - [x] **E2. `grouped-query-and-multi-head-latent-attention`** (done: `/blog/grouped-query-and-multi-head-latent-attention/`) (L4). Add KV-cache bytes at a context
   of 128k for MHA, GQA, MQA and MLA side by side, and the reconstruction compute MLA pays for the
   bandwidth it saves.
-- [ ] **E4. `zero-and-fsdp`** (L5). Expand bucketing and overlap with a timeline, add gradient
+- [~] **E4. `zero-and-fsdp`** (claimed 2027-01-02 07:27 UTC) (L5). Expand bucketing and overlap with a timeline, add gradient
   accumulation, a DP / FSDP / HSDP decision table, and what goes wrong in profiles.
 - [ ] **E5. `tensor-parallelism`** (L5). Add splitting SwiGLU's two "up" matrices, all-gather against
   reduce-scatter, TP group size in training against serving, and 2D TP as a sidenote.
