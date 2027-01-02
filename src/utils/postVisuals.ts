@@ -302,6 +302,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	},
 	"wifi-and-lidar-waves": { mode: "diagram", kind: "wave-packet" },
 	"quantum-computing": { mode: "diagram", kind: "quantum-circuit" },
+	"qubits-and-amplitudes": { mode: "diagram", kind: "quantum-circuit" },
 	"quant-trading-interviews": { mode: "surface", kind: "vol-smile" },
 	"cpython-internals": { mode: "diagram", kind: "python-loop" },
 	"competitive-programming": { mode: "diagram", kind: "tree-algo" },

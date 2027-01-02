@@ -64,7 +64,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 
 ## Track A: Foundations
 
-### A1. Qubits and amplitudes `[~]` (claimed 2027-01-02 16:41 UTC)
+### A1. Qubits and amplitudes `[x]` ([post](/blog/qubits-and-amplitudes/))
 
 - Slug: `qubits-and-amplitudes`
 - Depends on: none
