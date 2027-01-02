@@ -1,7 +1,8 @@
 ---
 title: "FlashAttention, from Online Softmax to a CuTe DSL Kernel"
-description: "FlashAttention computes exact attention without ever writing the N×N score matrix to memory. This post derives the online softmax that makes that possible, builds the tiled algorithm in a few lines of PyTorch, and then reads NVIDIA's FlashAttention-2 kernel written in the CuTe DSL to see how each step maps onto tiles, tensor cores and registers."
+description: "FlashAttention computes exact attention without ever writing the N×N score matrix to memory. This post derives the online softmax that makes that possible, builds the tiled forward and backward passes in PyTorch, reads NVIDIA's FlashAttention-2 kernel written in the CuTe DSL to see how each step maps onto tiles, tensor cores and registers, and explains what each version changed."
 date: 2026-10-02
+updated: 2027-01-02
 tags: [CUDA, Draft]
 ---
 
@@ -9,6 +10,9 @@ import Sidenote from "../../components/Sidenote.astro";
 import MarginNote from "../../components/MarginNote.astro";
 import OnlineSoftmax from "../../utils/gpu/OnlineSoftmax.astro";
 import AttentionTiles from "../../utils/gpu/AttentionTiles.astro";
+import FlashBackwardSteps from "../../utils/gpu/FlashBackwardSteps.astro";
+import SoftmaxOverlap from "../../utils/gpu/SoftmaxOverlap.astro";
+import WarpSplit from "../../utils/gpu/WarpSplit.astro";
 
 ## Background
 
@@ -29,8 +33,9 @@ memory-bound, and its memory footprint grows with $N^2$.
 $S$ or $P$ in HBM. It cuts the computation into tiles small enough for on-chip memory and fuses all
 three steps into one kernel. The one hard part is the softmax, whose normalization needs a whole
 row of $S$ at once. This post derives the trick that removes that need, builds the algorithm in
-PyTorch, and then reads the FlashAttention-2 kernel that ships with CUTLASS, written in the
-[CuTe DSL](/blog/cute-dsl/).
+PyTorch, and works through its backward pass. It then reads the FlashAttention-2 kernel that ships
+with CUTLASS, written in the [CuTe DSL](/blog/cute-dsl/), and ends with what FlashAttention-2, -3
+and -4 each changed to keep up with the hardware.
 
 ## Online softmax
 
@@ -133,8 +138,7 @@ matches the row-wise log-sum-exp of the full score matrix to the same precision.
 Two details are worth noticing. With a causal mask, query tile $i$ stops at the diagonal: the key
 tiles after it would be entirely masked, so they are never loaded or computed. And the function
 also returns $\text{LSE} = m + \log \ell$, the log of each row's softmax denominator. That is all
-the backward pass needs to rebuild any tile of $P$ as $e^{S - \text{LSE}}$, so it recomputes $S$
-tile by tile instead of storing it: one extra matrix multiply, instead of $N^2$ memory.
+[the backward pass](#the-backward-pass) needs to rebuild any tile of $P$.
 
 ### Who does what
 
@@ -163,6 +167,161 @@ thread blocks working on the same head run at about the same time. The FlashAtte
 the HBM traffic at $\Theta(N^2 d^2 / M)$ for on-chip memory of size $M$, against
 $\Theta(Nd + N^2)$ for standard attention, and the memory footprint drops from $O(N^2)$ to $O(N)$:
 just the output and the LSE.
+
+## The backward pass
+
+Training also needs gradients. The backward pass receives $dO$, the gradient of the loss with respect
+to the output, and must return $dQ$, $dK$ and $dV$. Here $dX$ is short for $\partial L / \partial X$,
+with the same shape as $X$.
+
+The textbook version reads $P$, which the forward pass saved. That is the $N \times N$ matrix we just
+worked to avoid. At $N = 8192$ with 32 heads, $P$ takes 4 GiB in 16 bits, for one layer and one
+sequence. FlashAttention saves the LSE instead, 1 MiB in FP32, and recomputes $P$ one tile at a time.
+
+### The gradients
+
+Two of the three steps of attention are matrix products. For a product $Y = AB$, the gradients are
+$dA = dY\,B^\top$ and $dB = A^\top dY$ ([derived here](/blog/matrix-calculus/#a-complete-linear-layer-backward-pass)). Applied to
+$O = PV$ and to $S = QK^\top / \sqrt d$:
+
+$$
+dP = dO\,V^\top, \qquad dV = P^\top dO, \qquad dQ = \tfrac{1}{\sqrt d}\, dS\,K, \qquad dK = \tfrac{1}{\sqrt d}\, dS^\top Q
+$$
+
+What is missing is $dS$, the step back through the softmax. Each $P_{ik}$ depends on every score of row
+$i$, with $\partial P_{ik} / \partial S_{ij} = P_{ik}(\delta_{jk} - P_{ij})$, where $\delta_{jk}$ is 1 if
+$j = k$ and 0 otherwise. So
+
+$$
+\begin{aligned}
+dS_{ij} &= \sum_k dP_{ik}\, \frac{\partial P_{ik}}{\partial S_{ij}}
+  && \text{chain rule} \\
+&= \sum_k dP_{ik}\, P_{ik}\,(\delta_{jk} - P_{ij})
+  && \text{softmax derivative} \\
+&= P_{ij}\, dP_{ij} - P_{ij} \sum_k P_{ik}\, dP_{ik}
+  && \text{only } k = j \text{ survives in the first term} \\
+&= P_{ij}\,(dP_{ij} - D_i), \quad D_i = \sum_k P_{ik}\, dP_{ik}
+  && \text{factor out } P_{ij}
+\end{aligned}
+$$
+
+$D_i$ looks like trouble: it is a sum over a whole row of $P$, which no single tile has. In the forward
+pass, that kind of sum forced us to invent online softmax. Here it collapses:
+
+$$
+\begin{aligned}
+D_i &= \sum_k P_{ik} \sum_c dO_{ic}\, V_{kc}
+  && \text{substitute } dP = dO\,V^\top \\
+&= \sum_c dO_{ic} \sum_k P_{ik}\, V_{kc}
+  && \text{swap the two sums} \\
+&= \sum_c dO_{ic}\, O_{ic}
+  && \text{since } O = PV
+\end{aligned}
+$$
+
+$D_i$ is the dot product of two rows we already have, so one cheap pass over $dO$ and $O$ gives every
+$D_i$ before the main loop starts.
+
+### Rebuilding P from one number per row
+
+With $m$ and $\ell$ from the end of the forward pass:
+
+$$
+\begin{aligned}
+P_{ij} &= \frac{e^{S_{ij} - m_i}}{\ell_i}
+  && \text{definition of softmax, with the maximum subtracted} \\
+&= e^{S_{ij} - m_i}\, e^{-\log \ell_i}
+  && \text{write } 1/\ell_i \text{ as an exponential} \\
+&= e^{S_{ij} - \text{LSE}_i}
+  && \text{since } \text{LSE}_i = m_i + \log \ell_i
+\end{aligned}
+$$
+
+There is no running maximum and nothing to rescale. The normalization of the whole row is known from
+the start, so any tile can be computed on its own, in any order:
+
+```python
+def flash_attention_backward(q, k, v, out, lse, dout, block_q=16, block_k=16, causal=False):
+    """Gradients of q, k and v, from the gradient of the output and the saved lse."""
+    n, d = q.shape
+    scale = 1 / math.sqrt(d)
+    dq, dk, dv = torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v)
+    row_dot = (dout * out).sum(dim=1)  # D: one number per query
+    for j in range(0, k.shape[0], block_k):  # one thread block per key tile
+        kj, vj = k[j : j + block_k], v[j : j + block_k]
+        cols = torch.arange(j, j + kj.shape[0])
+        start = j // block_q * block_q if causal else 0
+        for i in range(start, n, block_q):
+            rows = torch.arange(i, min(i + block_q, n))
+            s = q[rows] @ kj.T * scale  # 1. recompute the scores
+            if causal:
+                s = s.masked_fill(cols[None, :] > rows[:, None], -math.inf)
+            p = torch.exp(s - lse[rows, None])  # no running maximum needed
+            dp = dout[rows] @ vj.T  # 2.
+            ds = p * (dp - row_dot[rows, None])
+            dv[cols] += p.T @ dout[rows]  # 3.
+            dk[cols] += ds.T @ q[rows] * scale  # 4.
+            dq[rows] += ds @ kj * scale  # 5. every key tile adds to the same rows
+    return dq, dk, dv
+```
+
+Against PyTorch's autograd in float64, on the same kind of input as before, the largest difference in
+any gradient is $4 \times 10^{-15}$, with and without the causal mask.
+
+Here it is on 4 queries and 4 keys of dimension 2, in 2 × 2 tiles. Step through it and watch where each
+gradient lands: $dS$ fills the matrix, $dK$ and $dV$ collect below their columns, and $dQ$ beside its
+rows.
+
+<FlashBackwardSteps step={1} title="Backward over 4 queries and 4 keys, one tile at a time" />
+
+Check one entry by hand. The forward pass gave $O_0 = (0.909, 0.726)$, and $dO_0 = (1, 0)$, so
+$D_0 = 0.909$. In the first tile, $P_{00} = 0.366$ and $dP_{00} = dO_0 \cdot v_0 = 1$. Therefore
+$dS_{00} = 0.366 \times (1 - 0.909) = 0.033$.
+
+### One thread block per column
+
+The forward pass gave each thread block a row of tiles. The backward pass turns this around: each thread
+block takes a **column**, one key tile against all query tiles. The figure shows why. $dK$ and $dV$ are
+sums down a column, so their owner keeps them in registers and writes them once. Only $dQ$ is a sum
+along a row, and has to be shared. With one thread block per row, both $dK$ and $dV$ would be shared.
+
+The thread blocks add to $dQ$ in HBM with atomic operations. In the
+[FlashAttention-2 kernel](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/csrc/flash_attn/src/flash_bwd_kernel.h#L676)
+this is one line, `atomicAdd(&tdQgdQaccum(i), acc_dq(i))`. Atomic adds arrive in no fixed order, and
+floating-point addition depends on order, so the last bits of $dQ$ can change from run to run. The
+library's `deterministic` option avoids this by giving each thread block its own copy of $dQ$ and adding
+the copies in order afterwards, which costs memory.
+
+### Is recomputing slower?
+
+The backward pass now does five multiplies instead of four, so 25% more matrix arithmetic. The
+alternative is to write $P$ to HBM and read it back. Compare the two for one entry of $P$ on an H100,
+using peak rates: 3.35 TB/s of HBM bandwidth, 989 TFLOP/s of 16-bit matrix arithmetic, and 3.9 trillion
+exponentials per second.<Sidenote>The FlashAttention-3 paper derives the last figure: 16 special-function
+operations per clock on each of 132 SMs, at 1,830 MHz.</Sidenote>
+
+$$
+t_{\text{store}} = \frac{2 \times 2 \text{ bytes}}{3.35 \text{ TB/s}} = 1.19 \text{ ps},
+\qquad
+t_{\text{recompute}} = \frac{2d \text{ FLOPs}}{989 \text{ TFLOP/s}} + \frac{1}{3.9 \times 10^{12}/\text{s}}
+$$
+
+In picoseconds, by head dimension $d$:
+
+| $d$ | Multiply | Exp. | Recompute | Store |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.13 | 0.26 | 0.39 | 1.19 |
+| 128 | 0.26 | 0.26 | 0.52 | 1.19 |
+| 256 | 0.52 | 0.26 | 0.78 | 1.19 |
+
+Recomputing wins at every common head dimension, before counting the memory it frees. This is an estimate
+from peak rates, which real kernels don't reach, but the direction is the one the FlashAttention paper
+measured. It is the same lesson as the forward pass: arithmetic on the tensor cores is cheaper than a
+trip to HBM.
+
+[FlexAttention's backward kernel](/blog/flex-attention-lowering/#the-backward-kernel) uses the same
+formulas but avoids the atomics in a different way: some thread blocks walk columns for $dK$ and $dV$,
+and others walk rows for $dQ$.
 
 ## The kernel in the CuTe DSL
 
@@ -341,21 +500,103 @@ longer needed), and stored to global memory with wide, vectorized copies. This e
 LSE, so it is forward-only; the training kernels in the flash-attention repository write it out
 too.
 
-## Newer GPUs
+## What each version changed
 
-The algorithm hasn't changed since FlashAttention-2, but each GPU generation has moved the
-bottleneck:
+The mathematics has not changed since 2022. What changed is how much of the GPU sits idle while it runs.
 
-- **FlashAttention-3** (Shah et al., 2024) targets Hopper. It loads tiles with the TMA engine and
-  multiplies with asynchronous warpgroup MMAs, and uses **warp specialization**: some warps only
-  load data while others compute. Two warpgroups take turns ("ping-pong"), so one's softmax runs
-  while the other's matrix multiplies do. It also adds FP8.
-- **FlashAttention-4** targets Blackwell, and is written in the CuTe DSL (in `flash_attn/cute` in
-  the flash-attention repository). On Blackwell, the tensor cores are so fast that the
-  exponentials in the softmax become a bottleneck. FA4 computes some of them with a polynomial on
-  the ordinary floating-point units instead of the special-function unit (the `ex2_emu` options),
-  and lets the running maximum lag behind (`rescale_threshold`), skipping the rescale of $A$ unless
-  the maximum has grown enough to risk overflow.
+### FlashAttention-2: keep every SM busy
+
+The first FlashAttention made attention 2–4× faster than the implementations of its time, but it was
+still far from the speed of a plain matrix multiply. FlashAttention-2 found the lost time in three
+places.
+
+**Too few thread blocks.** The first version used one thread block per head. A long sequence usually means
+a small batch, and one sequence with 32 heads gives 32 thread blocks for the 108 SMs of an A100, so 70% of
+the GPU has nothing to do. Splitting the queries as well, into 64 tiles of 128 at $N = 8192$, gives
+$64 \times 32 = 2048$ thread blocks.
+
+**Warps waiting for each other.** Inside a thread block, the first version split the *keys* among four
+warps. Each warp then held a partial sum of every output row, and the partial sums had to be added through
+shared memory. FlashAttention-2 splits the *queries*, so each warp finishes its own rows:
+
+<WarpSplit title="One tile of P, shared by four warps" />
+
+**Arithmetic outside the tensor cores.** An A100 does 312 TFLOP/s of 16-bit matrix arithmetic, but
+19.5 TFLOP/s of ordinary FP32 arithmetic, so an ordinary operation costs 16 times as much. Take one
+elementwise pass over the accumulator, such as the division by $\ell$ that the first version did after
+every tile. It is $B_r d$ operations, next to $4 B_r B_c d$ for the two multiplies. At $B_c = 64$ that is
+$1/256$ of the operations, but $16/256 = 6\%$ of the time of the multiplies, if nothing overlaps. Dividing
+once, after the last tile, removes it.
+
+Together these made FlashAttention-2 about twice as fast. The paper reports up to 73% of the A100's peak
+in the forward pass and 63% in the backward pass.
+
+### FlashAttention-3: overlap the softmax
+
+On an H100, the same kernel reaches only about 35% of peak, while good matrix multiplies reach 80–90%.
+The tensor cores got much faster and the rest did not keep up.
+
+The exponential shows the problem best. Each score needs one exponential, and $2d$ FLOPs in each of the two
+multiplies, so $4d = 512$ FLOPs at $d = 128$. The H100 does 989 TFLOP/s of matrix arithmetic and
+3.9 trillion exponentials per second, a ratio of 256. The exponentials therefore take $256 / 512 = 50\%$ as
+long as the multiplies. Done one after the other, they leave the tensor cores busy at most
+$1 / 1.5 = 67\%$ of the time.
+
+But they run on different hardware units, so they could run at the same time. Hopper makes that possible,
+because its loads (the **TMA** engine) and its matrix multiplies (**WGMMA** instructions) are
+**asynchronous**: a warp starts one and carries on while it runs. FlashAttention-3 (Shah et al., 2024) uses
+this in three ways.
+
+- **Warp specialization.** One group of warps only loads tiles into a small ring of buffers in shared
+  memory. The others only compute. Neither waits for the other while the buffers are neither empty nor
+  full.
+- **Ping-pong scheduling.** Two **warpgroups** (groups of four warps) each work on their own query tile.
+  Barriers make them take turns: one computes its softmax while the other has the tensor cores.
+- **A two-stage pipeline** inside each warpgroup. $PV$ of one key tile is still running while the softmax
+  of the next key tile is computed. The price is a second tile of scores in registers: 64 KiB for a
+  128 × 128 tile, out of the 256 KiB an SM has.
+
+Compare the schedules below. In the top lane, grey is a tensor core with nothing to do. Then try head
+dimension 64 or FP8: the multiplies get shorter, the exponentials do not, and hiding the softmax gets
+harder.
+
+<SoftmaxOverlap schedule="pingpong" d={128} title="One thread block's inner loop on an H100" />
+
+This is a model built from peak rates. It leaves out loads, row maxima, sums and barriers, so the real gains
+are smaller. In the paper's ablation, the full kernel reaches 661 TFLOP/s. Without overlapping the softmax
+and the multiplies it drops to 582, and without warp specialization to 570.
+
+The **backward pass** gets one more role. Besides the warps that load and the warps that compute, one warp
+only adds $dQ$ to HBM, so that the contention described above no longer blocks the others. The paper reports
+1.5–1.75× the speed of FlashAttention-2 in the backward pass, and 1.5–2× in the forward pass, up to 75% of
+the H100's peak.
+
+**FP8** doubles the rate of the tensor cores, at the price of accuracy: a few large outliers set the scale
+for all the other values ([why](/blog/floating-point-and-quantization/)). The paper uses two remedies.
+One scale per tile rather than per tensor limits how far an outlier reaches. And multiplying $Q$ and $K$ by
+the same random orthogonal matrix $M$ spreads each outlier over many entries without changing the scores:
+
+$$
+\begin{aligned}
+(QM)(KM)^\top &= Q\,M M^\top K^\top && \text{transpose of a product} \\
+&= QK^\top && \text{since } M M^\top = I
+\end{aligned}
+$$
+
+On test data with outliers, the two together cut the error from $2.4 \times 10^{-2}$ to
+$9.1 \times 10^{-3}$. Nearly all of it comes from the rotation: without it, the error stays at
+$2.4 \times 10^{-2}$.<Sidenote>Table 3 of the paper. Root mean squared error, where 0.1% of the entries get
+extra noise with standard deviation 10. The library's v2.8.3 kernel doesn't do either step for you. It takes
+[one scale per head](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/hopper/flash_api.cpp#L659), already computed.</Sidenote>
+
+### FlashAttention-4: cheaper exponentials
+
+**FlashAttention-4** targets Blackwell, and is written in the CuTe DSL (in `flash_attn/cute` in
+the flash-attention repository). The tensor cores are faster again, so the exponentials are once more the
+bottleneck. FA4 computes some of them with a polynomial on
+the ordinary floating-point units instead of the special-function unit (the `ex2_emu` options). It also
+lets the running maximum lag behind (`rescale_threshold`), skipping the rescale of $A$ unless
+the maximum has grown enough to risk overflow.
 
 The online softmax, the tiling and the LSE are the same in all of them.
 
@@ -367,12 +608,26 @@ The online softmax, the tiling and the LSE are the same in all of them.
 - **FlashAttention** applies it to tiles: each thread block owns a tile of queries and loops over
   tiles of keys and values, so the $N \times N$ scores exist only one small tile at a time, in
   registers. A causal mask lets it skip nearly half the tiles.
-- It returns the **log-sum-exp** of each row, so the backward pass can recompute $P$ tile by tile
-  instead of storing it.
+- It returns the **log-sum-exp** of each row, so **the backward pass** can recompute any tile of $P$ as
+  $e^{S - \text{LSE}}$ instead of storing it. Thread blocks own columns there, and share only $dQ$.
 - In the CuTe DSL kernel, the two matrix multiplies are tiled MMAs on tensor cores, loads overlap
   compute through `cp.async`, row reductions are quad shuffles, and the probabilities move from the
   first multiply to the second through a layout change alone.
+- Each version removes idle time. **FlashAttention-2** gives every SM work and every warp its own rows, and
+  **FlashAttention-3** runs the softmax while the tensor cores are busy with something else.
 
 FlashAttention is also what serving engines use for both prefill and decode. Reading the keys and
 values from a paged cache, through a block table, is the subject of
 [the KV cache post](/blog/kv-cache-and-paged-attention/).
+
+## References
+
+- Dao, Fu, Ermon, Rudra, Ré. [FlashAttention: Fast and Memory-Efficient Exact Attention with
+  IO-Awareness](https://arxiv.org/abs/2205.14135), 2022.
+- Dao. [FlashAttention-2: Faster Attention with Better Parallelism and Work
+  Partitioning](https://arxiv.org/abs/2307.08691), 2023. Section 3.1.2 and Algorithm 2 give the backward
+  pass.
+- Shah, Bikshandi, Zhang, Thakkar, Ramani, Dao. [FlashAttention-3: Fast and Accurate Attention with
+  Asynchrony and Low-precision](https://arxiv.org/abs/2407.08608), 2024. Table 2 has the ablation and
+  Appendix B.1 the backward pass.
+- [flash-attention v2.8.3](https://github.com/Dao-AILab/flash-attention/tree/v2.8.3), the kernels quoted for the backward pass.
