@@ -105,7 +105,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   bandwidth it saves.
 - [x] **E4. `zero-and-fsdp`** (done: `/blog/zero-and-fsdp/`) (L5). Expand bucketing and overlap with a timeline, add gradient
   accumulation, a DP / FSDP / HSDP decision table, and what goes wrong in profiles.
-- [~] **E5. `tensor-parallelism`** (claimed 2027-01-02 08:27 UTC) (L5). Add splitting SwiGLU's two "up" matrices, all-gather against
+- [x] **E5. `tensor-parallelism`** (done: `/blog/tensor-parallelism/`) (L5). Add splitting SwiGLU's two "up" matrices, all-gather against
   reduce-scatter, TP group size in training against serving, and 2D TP as a sidenote.
 - [ ] **E6. `pipeline-parallelism`** (L5). Add uneven stages and their bubble, composing PP with TP and
   DP, and PP in inference (helps throughput, risks latency).

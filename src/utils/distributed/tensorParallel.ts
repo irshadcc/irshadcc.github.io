@@ -1,7 +1,7 @@
 // SVG builders for the tensor-parallelism figures, used by TpMatmul.astro and TpBlock.astro.
 //
 // drawMatmul draws one split matrix multiply (column-parallel, row-parallel, or the MLP that
-// chains the two), with every piece coloured by the rank that holds it. drawBlock draws which
+// chains the two, plain or gated), with every piece coloured by the rank that holds it. drawBlock draws which
 // slice of each activation every rank holds as a transformer block runs, with plain tensor
 // parallelism or with sequence parallelism, and where the collectives sit between them.
 
@@ -22,7 +22,7 @@ const esc = (s: string) =>
 
 // ---- One split matrix multiply.
 
-export type MatmulMode = "column" | "row" | "mlp";
+export type MatmulMode = "column" | "row" | "mlp" | "swiglu";
 
 interface Box {
 	x: number;
@@ -116,7 +116,65 @@ function arrow(x1: number, x2: number, y: number, label: string, id: string) {
 	return `<g class="comm"><line x1="${x1}" y1="${y}" x2="${x2 - 2}" y2="${y}" marker-end="url(#${id})"/><text x="${(x1 + x2) / 2}" y="${y - 7}">${esc(label)}</text></g>`;
 }
 
+/**
+ * The gated MLP: two matrices of the first layer stacked above each other, both split by columns
+ * at the same places, multiplied element by element and fed to a row-split matrix.
+ */
+function drawGated(n: number, id: string): string {
+	const S = 56; // rows of X: tokens
+	const Hd = 56; // hidden size
+	const F = 96; // output features of each of the two first matrices
+	const TOP = 10;
+	const ROW = Hd + 44; // from the gate row to the up row
+	const mid = TOP + (ROW + S) / 2; // the centre line of X, Z and the output
+	const out: string[] = [];
+	let x = 8;
+	const centred = (w: number, h: number) => ({ x, y: mid - h / 2, w, h });
+	const rows = [
+		{ y: TOP, w: "W_gate", a: "SiLU(XW_gate)" },
+		{ y: TOP + ROW, w: "W_up", a: "XW_up" },
+	];
+	out.push(matrix(centred(Hd, S), n, "none", "X", "every rank"));
+	x += Hd + 9;
+	out.push(op(x, mid + 5, "×"));
+	x += 12;
+	for (const r of rows)
+		out.push(matrix({ x, y: r.y, w: F, h: Hd }, n, "cols", r.w));
+	x += F + 12;
+	for (const r of rows) out.push(op(x, r.y + S / 2 + 5, "→"));
+	x += 14;
+	for (const r of rows)
+		out.push(matrix({ x, y: r.y, w: F, h: S }, n, "cols", r.a));
+	out.push(op(x + F / 2, mid + 7, "⊙"));
+	x += F + 12;
+	out.push(op(x, mid + 5, "="));
+	x += 12;
+	out.push(matrix(centred(F, S), n, "cols", "Z", "split by columns"));
+	x += F + 9;
+	out.push(op(x, mid + 5, "×"));
+	x += 10;
+	out.push(matrix(centred(Hd, F), n, "rows", "W_down", "split by rows"));
+	x += Hd + 20;
+	out.push(op(x, mid + 5, "="));
+	x += 20;
+	const deck = deckOffset(n) * (n - 1);
+	out.push(partials(centred(Hd + deck, S + deck), n, "partial sums"));
+	x += Hd + deck + 6;
+	out.push(arrow(x, x + 74, mid, "all-reduce", `${id}-arrow`));
+	x += 80;
+	out.push(summed(centred(Hd, S), n, "Y"));
+	const W = x + Hd + 8;
+	const H = TOP + ROW + Hd + 24;
+	return [
+		`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="min-width:${Math.round(W * 0.7)}px" role="img" aria-label="SwiGLU MLP over ${n} ranks: the gate and up matrices are both split by columns at the same places, the down matrix by rows">`,
+		`<defs><marker id="${id}-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path class="arrowhead" d="M0,0.5 L8,4 L0,7.5 z"/></marker></defs>`,
+		...out,
+		"</svg>",
+	].join("");
+}
+
 export function drawMatmul(mode: MatmulMode, n: number, id: string): string {
+	if (mode === "swiglu") return drawGated(n, id);
 	const S = 64; // rows of X: tokens
 	const Hd = 64; // hidden size
 	const F = mode === "mlp" ? 112 : 64; // output features of the first matrix
