@@ -121,7 +121,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 
 ## 3. Pre-training, evaluation and clusters
 
-- [ ] **N10. Data for pre-training** — slug `pretraining-data` (L9). *Machine learning.* Depends on: N1.
+- [~] **N10. Data for pre-training** — slug `pretraining-data` (L9). *Machine learning.* Depends on: N1. (claimed 2027-01-02 12:27 UTC)
   Filtering, exact and fuzzy deduplication, repeated data, synthetic data and model collapse,
   mixtures, and a balanced curation pipeline.
   - Derive: MinHash collision probability equals Jaccard similarity, then the LSH threshold curve.
