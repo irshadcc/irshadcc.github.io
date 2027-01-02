@@ -58,6 +58,7 @@ export type DiagramKind =
 	| "cart-pole"
 	| "bayes-tree"
 	| "rank-collapse"
+	| "eval-error-bar"
 	| "l1-l2-ball"
 	| "preference-pair"
 	| "mcmc-walk"
@@ -207,6 +208,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"lagrange-multipliers": { mode: "diagram", kind: "touching-contour" },
 	"deep-reinforcement-learning": { mode: "diagram", kind: "cart-pole" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
+	"evaluating-language-models": { mode: "diagram", kind: "eval-error-bar" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {
 		mode: "diagram",
