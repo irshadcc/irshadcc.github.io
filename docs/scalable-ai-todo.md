@@ -113,7 +113,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   expand "Newer GPUs" with what FlashAttention-2 and -3 changed.
 - [x] **E11. `kv-cache-and-paged-attention`** (done: `/blog/kv-cache-and-paged-attention/`) (L18). Add time to first token and inter-token latency,
   static against continuous batching, and chunked prefill, linking the engine posts for detail.
-- [~] **E12. `vllm-internals`** (claimed 2027-01-02 11:27 UTC) (L19). Add asynchronous scheduling with speculative decoding and the
+- [x] **E12. `vllm-internals`** (done: `/blog/vllm-internals/`) (L19). Add asynchronous scheduling with speculative decoding and the
   hybrid memory allocator. CUDA graphs are already in `vllm-sglang-model-integration`: link it.
 
 `collective-communication` and `distributed-topology` already cover their part of L5, and
