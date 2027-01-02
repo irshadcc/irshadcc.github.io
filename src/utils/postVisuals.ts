@@ -129,7 +129,10 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"taylor-series": { mode: "diagram", kind: "taylor-curve" },
 	"number-theory": { mode: "diagram", kind: "modular-clock" },
 	"matrix-calculus": { mode: "diagram", kind: "jacobian-grid" },
-	"linear-algebra-for-deep-learning": { mode: "diagram", kind: "eigen-stretch" },
+	"linear-algebra-for-deep-learning": {
+		mode: "diagram",
+		kind: "eigen-stretch",
+	},
 	"matrix-decompositions": { mode: "diagram", kind: "svd-factors" },
 	"tensor-decompositions": { mode: "diagram", kind: "tensor-cube" },
 	"importance-sampling": { mode: "diagram", kind: "two-curves" },
