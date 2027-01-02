@@ -135,10 +135,10 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   to read an optimizer benchmark.
   - Derive: Newton–Schulz acts on each singular value separately and drives it to 1.
   - Worked example: orthogonalise a 2×2 matrix step by step.
-- [ ] **N15. Post-training data: chat templates, tool calls and loss masks** — slug `post-training-data-formats` (L13). *Machine learning.* Depends on: none.
+- [x] **N15. Post-training data: chat templates, tool calls and loss masks** — slug `post-training-data-formats` (done: `/blog/post-training-data-formats/`) (L13). *Machine learning.* Depends on: none.
   From a structured record to tokens, which tokens get gradient, how parsing tool calls fails, and the
   SFT, preference and RL stages.
-- [ ] **N16. Evaluating language models** — slug `evaluating-language-models` (L8, L13). *Machine learning.* Depends on: none.
+- [x] **N16. Evaluating language models** — slug `evaluating-language-models` (done: `/blog/evaluating-language-models/`) (L8, L13). *Machine learning.* Depends on: none.
   Base-model and post-training benchmarks, error bars, pass@1 against majority vote against pass@k,
   judge bias, contamination.
   - Derive: the standard error of an accuracy, and the unbiased pass@k estimator (link `statistical-estimation`).

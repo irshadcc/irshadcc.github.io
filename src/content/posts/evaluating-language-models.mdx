@@ -1,0 +1,304 @@
+---
+title: "Evaluating Language Models: Error Bars, Question Formats and Judges"
+description: "A benchmark score is one draw from a finite set of questions, so it has error bars, and the way a question is asked, how many samples are drawn and who grades the answers can move it as much as a change in the model. This post works through the standard error of an accuracy, a paired comparison of two models, the unbiased pass@k estimator, majority voting against pass@k, biases of LLM judges and a contamination check, each on small numbers that you can recompute."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import DataBars from "../../utils/charts/DataBars.astro";
+
+## Background
+
+A model card says "MMLU 72.4". The number is the share of multiple-choice questions a model got right on
+one set of about 14,000 questions. A different set of questions of the same difficulty would give a
+somewhat different number, and so would the same questions asked in a different format, with a different
+number of samples, or graded by a different judge. A student's exam mark works the same way: it is one
+sample from what the student knows.
+
+This matters because most decisions rest on small gaps. A lab reports a one-point gain after a change to
+the data. A base model is chosen over another because it scores two points higher. A reinforcement
+learning run is called a success because a benchmark went up by three points. Each of these claims needs
+to know how much the score would move under a different draw of questions, and whether the gap is larger
+than that movement.
+
+This post covers five parts of the measurement, in order. First, the **standard error** of one score, and
+of the difference between two models scored on the same questions. Second, the **question format**:
+multiple choice against cloze, as the OLMES evaluation standard defines them. Third, the **samples per
+question** and the estimators behind pass@1, pass@k and majority voting. Fourth, **LLM judges** and their
+known biases. Fifth, **contamination**, when a benchmark is already in the training data. The derivation of
+the unbiased pass@k estimator is in [Statistical estimation](/blog/statistical-estimation/), and the
+two-sample test and clustered standard errors are in [A/B testing](/blog/ab-testing/); this post uses them
+and does not repeat them.
+
+## One score is one draw
+
+### The standard error of an accuracy
+
+Take an eval of $n$ questions, drawn at random from a larger population of questions. Let $s_i = 1$ if the
+model answers question $i$ correctly and $s_i = 0$ otherwise, so the score is $\hat\mu = \frac{1}{n}\sum_i s_i$.
+The standard error (SE) is the typical size of $\hat\mu - \mu$ over repeated draws of the eval, where $\mu$
+is the accuracy over the whole population.
+
+$$
+\begin{aligned}
+\mathbb{E}[\hat\mu] &= \tfrac{1}{n}\textstyle\sum_i \mathbb{E}[s_i] = \mu
+  && \text{linearity of expectation; each } s_i \text{ has mean } \mu \\
+\operatorname{Var}(\hat\mu) &= \tfrac{1}{n^2}\textstyle\sum_i \operatorname{Var}(s_i) = \tfrac{\mu(1-\mu)}{n}
+  && \text{questions are independent; } s_i \text{ is Bernoulli, so } \operatorname{Var}(s_i) = \mu(1-\mu) \\
+\mathrm{SE}(\hat\mu) &= \sqrt{\hat\mu(1-\hat\mu)/n}
+  && \text{replace the unknown } \mu \text{ by } \hat\mu
+\end{aligned}
+$$
+
+By the central limit theorem, $\hat\mu$ is close to normal once $n$ is a few hundred, so $\hat\mu \pm 1.96\,\mathrm{SE}$
+is a 95% interval. The independence step is what matters most: it fails when questions come in groups, which
+is covered below.
+
+**Worked example.** An eval of $n = 500$ questions with a score of $\hat\mu = 0.70$:
+
+$$
+\mathrm{SE} = \sqrt{\frac{0.70 \times 0.30}{500}} = \sqrt{0.00042} = 0.0205,
+\qquad 1.96 \times 0.0205 = 0.040.
+$$
+
+So the score is $70.0 \pm 4.0$ points, and a change of two points on this eval is inside the noise. I checked
+the interval by simulation: with the true accuracy at 0.70 and $n = 500$, 4,000 simulated evals gave an
+interval that covered 0.70 in 94.5% of cases, close to the nominal 95%.<Sidenote>The simulation draws
+4,000 evals of 500 Bernoulli(0.70) questions and counts how often $\hat\mu \pm 1.96\,\mathrm{SE}$
+contains 0.70. The small shortfall from 95% is normal for this simple interval. Scripts were kept outside
+the repository.</Sidenote>
+
+The standard error shrinks with the square root of $n$, so a small eval is much noisier than a large one.
+The figure shows the SE for an accuracy near 0.70 as the number of questions grows.
+
+<DataPlot
+  x={{ min: 100, max: 15000, log: true, ticks: [100, 1000, 10000], label: "questions in the eval (n)" }}
+  y={{ min: 0, max: 0.1, ticks: [0, 0.05, 0.1], format: "percent", label: "accuracy error" }}
+  series={[
+    { name: "standard error", points: [[100, 0.0458], [300, 0.0265], [1000, 0.0145], [3000, 0.0084], [10000, 0.0046]], dots: true },
+    { name: "95% half-width", points: [[100, 0.0898], [300, 0.0519], [1000, 0.0284], [3000, 0.0164], [10000, 0.0090]], dots: true, tone: 2 },
+  ]}
+  title="Error bars of an accuracy of 0.70 against the size of the eval"
+  caption="Standard error sqrt(0.70 × 0.30 / n) and its 95% half-width 1.96 × SE, computed from the formula above."
+/>
+
+<Sidenote>The formula assumes the questions are drawn independently. When they come in groups, such as
+several questions about one passage (DROP) or one question translated into many languages (MGSM), the
+naive SE is too small. Miller's paper computes clustered standard errors for those cases and reports that
+on two popular evals the clustered SE was over three times the naive one. Miller, "Adding Error Bars to
+Evals", arXiv:2411.00640, 2024.</Sidenote>
+
+### Comparing two models on the same questions
+
+Comparing two models usually means scoring both on the same questions. The questions are shared, so the
+two scores are correlated, and the right test uses the per-question differences. Take 500 questions and
+the following counts: model A is right on 70% of them and B on 66%. Of the 500, 62% are answered right by
+both, 8% by A only, 4% by B only and 26% by neither.
+
+For each question let $d_i = s_i^A - s_i^B$. It is $+1$ when only A is right, $-1$ when only B is right, and
+$0$ otherwise. The difference in accuracy is $\bar d = \frac{1}{n}\sum_i d_i$:
+
+$$
+\begin{aligned}
+\mathbb{E}[d] &= P(d = 1) - P(d = -1) = 0.08 - 0.04 = 0.040
+  && \text{the accuracy difference, } 70\% - 66\% \\
+\mathbb{E}[d^2] &= P(d \neq 0) = 0.08 + 0.04 = 0.120
+  && \text{since } d^2 = 1 \text{ exactly when } d \neq 0 \\
+\operatorname{Var}(d) &= \mathbb{E}[d^2] - \mathbb{E}[d]^2 = 0.120 - 0.0016 = 0.1184
+  && \text{definition of variance} \\
+\mathrm{SE}_{\text{paired}} &= \sqrt{0.1184 / 500} = 0.0154
+  && \text{the same CLT step as before, applied to } d_i
+\end{aligned}
+$$
+
+A model scored alone has SE $\sqrt{\hat\mu(1-\hat\mu)/n}$, so the two scores treated as independent give
+$\sqrt{0.21/500 + 0.2244/500} = 0.0295$. The paired SE is about half of that. The table puts the two
+answers side by side.
+
+| Comparison of A (70%) with B (66%), 500 questions | Standard error | 95% half-width | Interval for the 4-point gap |
+| --- | ---: | ---: | ---: |
+| Treated as independent | 2.95 points | 5.8 points | −1.8 to 9.8 points |
+| Paired, on the same questions | 1.54 points | 3.0 points | 1.0 to 7.0 points |
+
+The same four-point gap is not distinguishable from zero under the independent calculation and is
+distinguishable under the paired one. The 88% of questions that both models answer the same way (62% both right, 26% both
+wrong) contribute zero to $d$, so the variance of $d$ depends only on the 12% where the models disagree. A Monte Carlo check with
+20,000 simulated pairs of evals gave a standard deviation of the difference of 1.53 points, matching the
+formula's 1.54.
+
+## How the question is asked
+
+A multiple-choice question can be scored in two ways. The OLMES standard calls them **MCF**, which shows
+the options labelled A, B, C, D and scores the label the model predicts, and **CF**, the completion or cloze
+formulation, which scores each answer text by the probability the model gives to it as a continuation
+of the question.<Sidenote>Y. Gu et al., "OLMES: A Standard for Language Model Evaluations", arXiv:2406.08446, 2024. Its
+Section 3.4 discusses the two formulations, and its appendix discusses the options-order effect on MCF.</Sidenote> The two measure different things. MCF needs the model to have learned the
+multiple-choice format, which is not how a pretrained language model is trained. CF is closer to the
+training objective, but it does not use the options together.
+
+OLMES reports two measurements from the paper's 15 base models. On ARC-Challenge, the eight weakest models
+score at random with MCF but above random with CF. For the stronger models MCF is the better signal. On the
+MMLU validation set, OLMo-7B-0424's MCF score starts to show signal only after about 400 billion training
+tokens, while its CF score is informative earlier. So CF is the better signal for an early checkpoint and
+MCF for a late one.
+
+Two further details change the number. MCF depends on the order of the options: a weak model may prefer
+the label B, which moves its score without changing what it knows. CF does not depend on the order, because
+each answer is scored on its own. OLMES's recipe is to evaluate with both formats and use the better result,
+and to state which format a number comes from. A score reported as "MMLU" without a format says less than
+it looks like it does.
+
+## Samples per question: pass@k and majority vote
+
+For code and maths, a question can be answered several times. Suppose each question is answered $k$ times
+and the answer is accepted if any of the $k$ attempts is right. The probability of that is **pass@k**. With
+$k = 1$ it is the ordinary accuracy, pass@1. Larger $k$ gives the model more chances, so pass@k rises with $k$.
+
+To estimate pass@k honestly, Chen et al. draw $n \ge k$ samples per question, count the $c$ that pass, and
+use the unbiased estimator
+
+$$
+\widehat{\text{pass@}k} = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}.
+$$
+
+The numerator counts the ways to draw $k$ of the $n$ samples that all fail; dividing by all the ways to draw
+$k$ gives the probability that a random $k$-subset fails, and one minus that is pass@k. The derivation and the
+reason this is unbiased, where the plug-in $1 - (1 - c/n)^k$ is not, are in
+[Statistical estimation](/blog/statistical-estimation/).
+
+**Worked example.** A question with $n = 10$ samples of which $c = 3$ pass. The table compares the unbiased
+estimator with the plug-in.
+
+| $k$ | $\binom{7}{k}/\binom{10}{k}$ | Unbiased pass@k | Plug-in $1-(1-0.3)^k$ |
+| ---: | ---: | ---: | ---: |
+| 1 | 7 / 10 = 0.700 | 0.300 | 0.300 |
+| 2 | 21 / 45 = 0.467 | 0.533 | 0.510 |
+| 5 | 21 / 252 = 0.083 | 0.917 | 0.832 |
+
+Check one entry: $\binom{7}{2} = 21$ and $\binom{10}{2} = 45$, so the unbiased value is $1 - 21/45 = 0.533$.
+The plug-in underestimates at $k = 5$ by 8.5 points on this question. Averaged over many questions with
+true $p = 0.3$ and $n = 10$, a Monte Carlo run gives a mean plug-in of 0.761 at $k = 5$ against the true
+0.832, and a mean unbiased estimate of 0.831.
+
+**Majority voting** is the other way to use several samples. Draw $k$ answers, extract each final answer,
+and report the most frequent one, which is what self-consistency does for chain-of-thought
+prompting.<Sidenote>X. Wang et al., "Self-Consistency Improves Chain of Thought Reasoning in Language
+Models", arXiv:2203.11171, 2022.</Sidenote> It needs no verifier. Its limit is that it can only ever return an
+answer the model gives often, so a correct answer that is rare among the samples is never chosen.
+
+Brown et al. make this limit measurable. They call **coverage** the fraction of questions where any of the
+samples is correct, which is the ceiling for any selection method with a perfect verifier. On MATH with
+Llama-3-8B-Instruct, coverage rises from 82.9% with 100 samples to 98.44% with 10,000. Majority voting and
+reward-model selection rise only from 40.50% to 41.41% over the same range.<Sidenote>B. Brown et al.,
+"Large Language Monkeys: Scaling Inference Compute with Repeated Sampling", arXiv:2407.21787, 2024. The
+coverage and the selection numbers are from its Section 2 and its MATH experiments.</Sidenote>
+
+<DataBars
+  title="MATH with Llama-3-8B-Instruct: the answers are in the samples, but selection does not find them"
+  groups={[
+    { name: "100 samples per problem", rows: [
+      { label: "coverage: some sample is right", value: 0.829 },
+      { label: "majority vote", value: 0.405, tone: 2 },
+    ] },
+    { name: "10,000 samples per problem", rows: [
+      { label: "coverage: some sample is right", value: 0.9844 },
+      { label: "majority vote", value: 0.4141, tone: 2 },
+    ] },
+  ]}
+  caption="Exact values from Brown et al. (2024), Section 2: coverage 82.9% and 98.44%, majority vote 40.50% and 41.41%. The gap between the bars is the problem a selector must solve."
+/>
+
+The two measurements answer different questions. pass@k uses unit tests or a known answer as an oracle, so it
+says what the model can produce. Majority voting and reward models say what a selector can pick. When the
+coverage is far above the selected score, the model is not the bottleneck; the selection is. Reporting pass@1
+and calling it a capability score hides this gap.
+
+## LLM judges
+
+Many open-ended answers have no unit test. A common method is to give a judge model two answers and ask
+which is better. MT-Bench studied how far such a judge can be trusted and found three biases that matter
+for any judge.<Sidenote>L. Zheng et al., "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena",
+arXiv:2306.05685, 2023. The tables below are from its Tables 2 and 3.</Sidenote>
+
+- **Position bias**: the judge prefers one slot, usually the first. Swapping the two answers should not change
+  the verdict, but it often does.
+- **Verbosity bias**: the judge prefers a longer answer even when the extra text adds nothing. Its
+  "repetitive list" test rephrases an answer's list and inserts it in front of the original, so the longer
+  answer contains no new information.
+- **Self-enhancement bias**: a judge may prefer answers from its own model family.
+
+On near-identical answers, the position bias is large:
+
+| Judge | Same verdict after swapping | Favours the first position |
+| --- | ---: | ---: |
+| Claude-v1 | 23.8% | 75.0% |
+| GPT-3.5 | 46.2% | 50.0% |
+| GPT-4 | 65.0% | 30.0% |
+
+The verbosity test gives a failure rate (the judge prefers the padded answer) of 91.3% for Claude-v1, 91.3%
+for GPT-3.5 and 8.7% for GPT-4, on 23 answers. GPT-4 is much more robust, but none of the judges is
+immune. The standard fix is to judge both orders and declare a win only when the same answer wins both, and a
+tie otherwise. With that rule, GPT-4's agreement with human experts on MT-Bench reached 85% when ties were
+excluded, which the paper reports as higher than the agreement among the humans themselves. A score from a
+single-order judge is a biased number, and the bias is not small.
+
+## Contamination
+
+A benchmark measures what the model can do only if its questions are not in the training data. If they are,
+the model may recall the answer rather than solve the problem. Wu et al. check this with a
+**partial-prompt** test: give the model the first part of a benchmark problem, ask it to write the rest, and
+compare the result with the original. Exact copying of the tail is the sign of memorization.<Sidenote>M. Wu
+et al., "Reasoning or Memorization? Unreliable Results of Reinforcement Learning Due to Data Contamination",
+arXiv:2507.10532, 2025. Completions are scored with ROUGE-L and the paper also reports exact-match rates, and
+its answer accuracy is computed from the partial prompt.</Sidenote>
+
+On MATH-500, prompted with the first 60% of each problem, Qwen2.5-Math-7B regenerates the remaining 40% with a
+54.60% exact-match rate and answers 53.6% of the incomplete problems correctly. Llama3.1-8B scores 3.8% and 2.4%
+on the same two measures. On LiveMathBench, a benchmark released in 2025, Qwen's completion rate falls to 0.0%, the same as
+Llama's.
+
+The paper's conclusion is about reinforcement learning. Gains on MATH-500 from rewards that are random or
+spurious appear on Qwen2.5 but not on Llama, and the paper attributes them to retrieval of memorized
+benchmark answers during RL, not to learning. Its clean test, built from fresh arithmetic problems, shows
+that only accurate rewards give steady improvement. The general lesson is that a contaminated benchmark can
+turn a training method's effect into a claim about the model's reasoning, and a contamination check is a
+cheap step before the claim is made.
+
+## Practical checklist
+
+- **Report the error bar** next to each score: the number of questions and $\mathrm{SE} = \sqrt{\hat\mu(1-\hat\mu)/n}$
+  for an accuracy. A difference between two models smaller than about two standard errors of the difference is not
+  a result on its own.
+- **Compare models on the same questions with a paired test**, which uses the per-question differences. Check for
+  grouped questions, where the standard error must be clustered.
+- **Name the format**: MCF or CF, the number of few-shot examples and the answer normalisation. Use both formats
+  when the model is weak.
+- **Pick the metric for the claim**: pass@1 for the first answer, pass@k with a verifier for capability, and a
+  separate selector (majority vote or a reward model) for what a system will return.
+- **Judge both orders** of every pair and count only the consistent wins. Never rely on one judge's verdict
+  without a human check on a sample.
+- **Check contamination** with a partial-prompt test or a fresh benchmark before comparing training methods on a
+  public benchmark.
+
+## Summary
+
+- A score is one draw from a finite set of questions. With $n$ questions, the standard error of an accuracy is
+  $\sqrt{\hat\mu(1-\hat\mu)/n}$: 2.05 points at $n = 500$ and $\hat\mu = 0.70$.
+- Two models scored on the same questions should be compared on the per-question differences, which here halves
+  the error bar of a four-point gap.
+- The unbiased pass@k estimator uses $1 - \binom{n-c}{k}/\binom{n}{k}$; the plug-in underestimates it. Majority voting
+  cannot exceed the coverage of the samples, and on MATH the gap between the two is large.
+- Judges have position, verbosity and self-enhancement biases. Judge both orders before counting a win.
+- Contamination can make a benchmark measure memory. A partial-prompt test is a cheap check.
+
+## References
+
+- M. Chen et al., "Evaluating Large Language Models Trained on Code", arXiv:2107.03374, 2021 (pass@k, Section 2.1 and Appendix A).
+- E. Miller, "Adding Error Bars to Evals", arXiv:2411.00640, 2024.
+- OLMES: A Standard for Language Model Evaluations, arXiv:2406.08446, 2024.
+- L. Zheng et al., "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena", arXiv:2306.05685, 2023.
+- X. Wang et al., "Self-Consistency Improves Chain of Thought Reasoning in Language Models", arXiv:2203.11171, 2022.
+- B. Brown et al., "Large Language Monkeys: Scaling Inference Compute with Repeated Sampling", arXiv:2407.21787, 2024.
+- M. Wu et al., "Reasoning or Memorization? Unreliable Results of Reinforcement Learning Due to Data Contamination", arXiv:2507.10532, 2025.

@@ -1,0 +1,193 @@
+---
+title: "Post-Training Data: Chat Templates, Tool Calls and Loss Masks"
+description: "A post-training record becomes tokens through a chat template, and only some of those tokens receive gradient. This post follows one tool-calling record from messages to tokens to loss, shows how a tool-call parser fails on cut-off or malformed output, and says which tokens each stage trains on: SFT, the reward model, DPO and RL."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LossMaskStrip from "../../utils/training/LossMaskStrip.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import { recordTokens } from "../../utils/training/chatRecordFigures";
+import { stageEdges, stageNodes } from "../../utils/training/postTrainingStages";
+
+## Background
+
+A post-training dataset is a list of conversations. A user asks, the assistant answers, and sometimes the assistant calls a tool and reads the result. The training code does not see that structure. It sees a sequence of token IDs and a mask that says which of them count in the loss. Every step between the record and those numbers is a choice, and each choice changes what the model learns.
+
+Three things go wrong often. The template can put the wrong text around a turn, so the model learns a format it will not see when it is served. The mask can include the user's words, so the model learns to write questions, or it can exclude the end-of-turn token, so nothing teaches it to stop. And a tool call can be written in a form that the parser at serving time cannot read, so the call is lost.
+
+The post covers four things in order. It follows one record from a list of messages to tokens, using a chat template from vLLM, and shows which tokens receive gradient. It then looks at how the parser that reads tool calls fails. Last, it places the training stages (SFT, the reward model, DPO and RL) by the records each one reads. The serving side of the chat path is in [tokenisation](/blog/tokenisation/) and [vLLM internals](/blog/vllm-internals/). The RL algorithms are in [reinforcement learning and LLM alignment](/blog/reinforcement-learning-and-llm-alignment/) and [RL for LLMs in verl and miles](/blog/rl-for-llms-verl-and-miles/).
+
+## From a record to tokens
+
+### The template is a program
+
+A **chat template** is a Jinja2 program, shipped with the tokenizer, that turns a list of messages into one string. Each message has a role and content, and an assistant message can also carry `tool_calls`. Training and serving both run the same template, so the model sees in training the format it gets at serving time.<Sidenote>The template is [`examples/tool_chat_template_hermes.jinja`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/examples/tool_chat_template_hermes.jinja) in vLLM at commit `b0e21b3`. I rendered it with jinja2 on the record below. Its `tojson` filter is replaced by `json.dumps`, an approximation that gives plain JSON for this record. The tool-specification system block at the start is left out of the figure.</Sidenote>
+
+The example record has four turns. A user asks whether it is raining in Oslo. The assistant calls a tool, `get_weather`, with the argument `city`. A `tool` turn carries the result, and the assistant answers. The template writes it as:
+
+```text
+<|im_start|>user
+Is it raining in Oslo?<|im_end|>
+<|im_start|>assistant
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Oslo"}}
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+{"rain": true}
+</tool_response>
+<|im_end|><|im_start|>assistant
+Yes, it is raining in Oslo.<|im_end|>
+```
+
+The template knows nothing about training. It writes the same text whether the record is used for SFT, for serving or for a test. Which tokens count in the loss is decided later, by a mask.
+
+### One record as tokens
+
+The figure below is the record after tokenisation. Each chip is one token. The tokenizer here is a toy: special tags such as `<|im_start|>` and `<tool_call>` are single tokens, and words, spaces and punctuation are pieces of their own. Its IDs are not a real vocabulary, and a byte-pair tokenizer would split the text differently, but the mask logic is the same. Switch to **Trained only** to see the tokens that receive loss.
+
+<LossMaskStrip tokens={recordTokens} title="One tool-calling record, with loss on assistant turns" />
+
+The record has 72 tokens, and 37 of them are trained. The user turn (11 tokens) and the tool turn (16 tokens) are masked. The two assistant turns are trained, except their headers: `<|im_start|>assistant` and the newline after it. The newline after each `<|im_end|>` is also masked, because it is outside the assistant turn.
+
+## Which tokens get gradient
+
+### The masked loss
+
+Let the record have tokens $y_1, \dots, y_T$ and let $m_t \in \{0, 1\}$ say whether token $t$ counts in the loss. Without a mask, the next-token loss over the record is
+
+$$
+\ell(\theta) = -\sum_{t=1}^{T} \log p_\theta(y_t \mid y_{<t}).
+$$
+
+The masked version, and its gradient, follow in three steps.
+
+$$
+\begin{aligned}
+\ell_m(\theta) &= -\sum_{t=1}^{T} m_t \,\log p_\theta(y_t \mid y_{<t})
+  && \text{multiply each term by } m_t \in \{0, 1\} \\
+\nabla_\theta \ell_m(\theta) &= -\sum_{t:\,m_t = 1} \nabla_\theta \log p_\theta(y_t \mid y_{<t})
+  && \text{a term with } m_t = 0 \text{ is the constant } 0 \text{, so its gradient is } 0 \\
+L(\theta) &= \frac{\ell_m(\theta)}{\sum_{t} m_t}
+  && \text{divide by the number of trained tokens (a token mean)}
+\end{aligned}
+$$
+
+The model's probabilities do not depend on the mask. Only the sum changes. So one record trained with two masks gives two different gradients, even though the text and the model are the same.
+
+For our record, the sum runs over $\sum_t m_t = 37$ tokens, and the denominator is 37. The 35 masked tokens appear in no term. Checking one entry by hand: the final `<|im_end|>` is trained and the newline after it is not. Per turn, the tool-call turn has 32 tokens and 28 are trained (the header's three tokens and the trailing newline are masked), and the answer turn has 9 trained tokens of 13 (its header and the trailing newline are masked).<Sidenote>Counts from a script that rebuilt the mask from the rendered string, not by hand. The same rule is used by transformers' `apply_chat_template(..., return_assistant_tokens_mask=True)`: it takes each assistant span from a `{% generation %}` block, converts its start and end characters to token positions with `char_to_token`, and marks every token from the start to the end inclusive (`tokenization_utils_base.py`, commit `c587bc8`).</Sidenote>
+
+Why is the closing token trained? Nothing in the loss teaches a model to stop unless its end-of-turn token is trained. If the mask removed `<|im_end|>`, the model would learn the words of each answer and never when to end it. Llama 3 makes the same point from the other side: in DPO it removes the header and termination tokens from the loss, because including them can cause "tail repetition or abruptly generating termination tokens". For SFT it keeps the termination tokens, since it masks only the prompt.<Sidenote>Llama 3 §4.1.3 trains "on target tokens (while masking loss on prompt tokens)". §4.1.4 lists the DPO changes: "Masking out formatting tokens in DPO loss" removes the header and termination tokens from both responses, and an NLL term with coefficient 0.2 is added to the chosen response.</Sidenote>
+
+Llama 2 takes the same approach on a different data layout. It concatenates prompts and answers into one sequence, separated by a special token, and "zero-out[s] the loss on tokens from the user prompt" (§3.1). The masks differ only in their boundaries; the loss is the same kind.
+
+### Token mean or sum
+
+The mask also fixes how the loss is averaged, and the choice changes what each token is worth. Take two samples in one batch with 3 and 1 trained tokens. Suppose the per-token losses are $[1.2, 0.6, 0.3]$ and $[3.0]$. Two ways to average give different numbers:
+
+| Aggregation | Loss | Weight on one trained token |
+| --- | ---: | --- |
+| Token mean over the batch: $(2.1 + 3.0) / 4$ | 1.275 | $1/4$ for each of the 4 tokens |
+| Per-sample mean, then mean over samples: $(2.1/3 + 3.0/1) / 2$ | 1.850 | $1/6$ for each token of sample 1, $1/2$ for sample 2 |
+
+In the second row, a token's weight depends on how long its sample is. The same holds when gradient accumulation or data-parallel workers each compute their own mean and then average. Tülu 3 found that Transformers averaged over padding and over accumulation steps in a way that changed results across setups, and it switched to a **sum loss** with every trained token weighted 1. That removes the denominator, so the learning rate has to be re-tuned (they found 5e-6 worked best with a sum loss) (§4.3.2).<Sidenote>The sum loss is $\sum_t m_t \ell_t$, whose gradient is $\sum_t m_t \nabla \ell_t$. Each token has weight 1 however many tokens the batch holds, so a batch of long responses gets more total gradient than a batch of short ones. The learning rate absorbs the scale, which is why the sweep had to be redone.</Sidenote>
+
+## Tool calls
+
+### The format and the parser
+
+In the Hermes-style format above, the model writes a JSON object with a `name` and an `arguments` key, wrapped in `<tool_call>` tags. The tool's answer comes back in its own `tool` turn inside `<tool_response>` tags, and that turn is masked because the model did not write it. Llama 3 uses a different protocol: header tokens say where each message goes, such as `ipython` for tool output, and its tool calls run in a Python interpreter that must be enabled in the system prompt (§4.1.1 and §4.3.5). The layout of a record therefore depends on the model family. The template decides it, and the training data must follow the template that serving uses.
+
+At serving time the model's output is a string, and the server must turn it back into a tool call. The parser in vLLM's [`hermes_tool_parser.py`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/tool_parsers/hermes_tool_parser.py) does this in `extract_tool_calls`:
+
+1. If the string contains no `<tool_call>`, return it as plain content.
+2. Find every block with the pattern `<tool_call>(.*?)</tool_call>|<tool_call>(.*)`, in DOTALL mode. The second branch catches a block with no closing tag, which is what a cut-off generation leaves.
+3. Parse each block's text with `json.loads`, and build one call per block with `name` and with `arguments` re-encoded by `json.dumps`.
+4. Return the text before the first tag as the content.
+5. If any step raises an exception, return no calls, and the whole output as content.
+
+### How parsing fails
+
+I replicated this logic in Python (its `re` module for this pattern, the same `json` parsing) and ran six outputs through it. The parser's code was read, not run: vLLM itself needs a GPU stack, so the replica is a check of the code's paths, not of vLLM's behaviour.
+
+| Model output | Calls returned | What the client gets | Why |
+| --- | ---: | --- | --- |
+| Two complete calls | 2 | two calls, no content | each block matches the first branch |
+| Cut off before `</tool_call>` | 0 | the whole text as content | the second branch takes the partial JSON, and `json.loads` raises `JSONDecodeError` |
+| One call complete, the second with bad JSON | 0 | the whole text as content | the exception is caught for the whole list, so the valid call is lost too |
+| `arguments` given as a JSON string | 1 | `arguments` set to the string `"{\"city\": \"Oslo\"}"` | the parser re-encodes whatever it finds and checks no type |
+| `args` instead of `arguments` | 0 | the whole text as content | `KeyError` in step 3, caught in step 5 |
+| Text before the call | 1 | the text before the tag as content | content is everything before the first `<tool_call>` |
+
+Three failures matter for training. The first is truncation. A generation that hits the token limit inside a call returns no call at all, and the client gets raw `<tool_call>` text, which looks like an answer. The second is all-or-nothing behaviour: one bad block discards the others. The third is the lack of type checks. A model that writes `arguments` as a string sends the client a string inside a string.
+
+The practical check follows from this. Before training, run the serving parser on the SFT targets, and check that every target parses to the calls it was meant to make. A target the parser rejects teaches the model a format that fails in production.
+
+## The training stages
+
+The stages differ in which records they read and which tokens they train. The diagram shows them. Click a box for its loss and its data.
+
+<BoxDiagram
+	title="Post-training stages and what each one trains on (click a box)"
+	nodes={stageNodes}
+	edges={stageEdges}
+	selected="sft"
+	hint="Click a stage to read what it trains on."
+/>
+
+### SFT
+
+SFT is the masked cross-entropy above, with the targets coming from several sources. Llama 3 trains on rejection-sampled data, in which the reward model picks the best of several sampled answers to a human prompt, together with other sources that include synthetic data, and it masks the prompt tokens in every case (§4.1.3). The mask is the only part of the loss that separates instruction from answer, so a mistake there has no other symptom than a model that repeats the user's words.
+
+### The reward model
+
+A reward model reads pairs. For a prompt $x$, a chosen response $y_w$ and a rejected response $y_l$, the Bradley–Terry model gives the probability that $y_w$ is preferred as $\sigma(r(x, y_w) - r(x, y_l))$, where $\sigma$ is the logistic function. Maximising the likelihood of the observed preferences gives the loss
+
+$$
+L_R = -\mathbb{E}_{(x, y_w, y_l)} \log \sigma\big(r(x, y_w) - r(x, y_l)\big),
+$$
+
+which is eq. (2) of the DPO paper.<Sidenote>DPO, §3: "$p^*(y_1 \succ y_2 \mid x) = \sigma(r^*(x, y_1) - r^*(x, y_2))$" and the loss $L_R(r_\phi, D) = -\mathbb{E} \log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))$. Llama 3 uses the same objective with the margin term removed (§4.1.2).</Sidenote> The reward model produces one scalar per response, so no token is predicted and no mask applies. What matters is that each pair is a single record with two responses.
+
+### DPO
+
+DPO reads the same pairs, but its loss uses the log-probabilities of both responses under the policy and under a frozen reference model. The DPO loss is
+
+$$
+L_{\text{DPO}} = -\mathbb{E}\,\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right),
+$$
+
+which is eq. (7) of the DPO paper. The mask enters through the sequence log-probability. A response's log-probability is a sum over its tokens, and the masked version sums only the trained ones:
+
+$$
+\begin{aligned}
+\log \pi_\theta(y \mid x) &= \sum_{t=1}^{T_y} \log \pi_\theta(y_t \mid x, y_{<t}) && \text{chain rule of probability} \\
+\log \pi_\theta^{M}(y \mid x) &= \sum_{t:\, m_t = 1} \log \pi_\theta(y_t \mid x, y_{<t}) && \text{the masked sum: only trained tokens enter, as in the SFT loss}
+\end{aligned}
+$$
+
+If the header and termination tokens are left in, they add the same kind of term to both responses. Llama 3's report says this "may lead to undesired model behaviors" and removes them (§4.1.4). Its DPO also adds an NLL term on the chosen response, with weight 0.2, to keep the formatting.
+
+### RL
+
+In RL the record is a prompt with no target. The policy samples a response, a reward scores it, and the gradient reaches only the tokens that were sampled. The mask is then about which tokens were generated, not which were written by someone. InstructGPT's third step is PPO, run against the reward model's scalar score (arXiv:2203.02155, step 3). The algorithms and their loss are covered in the RL posts linked above.
+
+## Summary
+
+- A chat template turns messages into one string, and the same template must serve training and serving. The template decides the header, the special tags and the tool-call format.
+- The masked loss is the sum over trained tokens divided by their count. The mask, not the model, decides which tokens are trained. Masking the closing token means nothing teaches the model to stop.
+- Averaging matters too: a token mean, a per-sample mean and a sum give different weights to the same tokens. Tülu 3 chose the sum and retuned the learning rate.
+- A tool-call parser fails on truncation, on one bad call and on wrong types, and its fallback returns raw tags as text. Run the serving parser over the training targets before you train.
+- SFT trains on the answer tokens of records. The reward model trains on pairs through one scalar. DPO sums the log-probabilities of both responses over their trained tokens. RL trains only on tokens it sampled.
+
+## References
+
+- Touvron et al., [Llama 2: Open Foundation and Fine-Tuned Chat Models](https://arxiv.org/abs/2307.09288), 2023, §3.1.
+- Llama Team, AI @ Meta, [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783), 2024, §4.1.1–4.1.4 and §4.3.5.
+- Lambert et al., [Tülu 3: Pushing Frontiers in Open Language Model Post-Training](https://arxiv.org/abs/2411.15124), 2024, §4.3.2.
+- Ouyang et al., [Training language models to follow instructions with human feedback](https://arxiv.org/abs/2203.02155), 2022, steps 1–3.
+- Rafailov et al., [Direct Preference Optimization: Your Language Model is Secretly a Reward Model](https://arxiv.org/abs/2305.18290), 2023, §3, eqs. (2) and (7).
+- vLLM, [`examples/tool_chat_template_hermes.jinja`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/examples/tool_chat_template_hermes.jinja) and [`hermes_tool_parser.py`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/tool_parsers/hermes_tool_parser.py) at commit `b0e21b3`.
+- Hugging Face Transformers, [`tokenization_utils_base.py`](https://github.com/huggingface/transformers/blob/c587bc884db2c2e31fc2b8102314656b17aa07b1/src/transformers/tokenization_utils_base.py) at commit `c587bc8`, `apply_chat_template` and `return_assistant_tokens_mask`.

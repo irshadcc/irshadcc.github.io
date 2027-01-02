@@ -39,6 +39,7 @@ export type DiagramKind =
 	| "pca-ellipse"
 	| "least-squares-line"
 	| "curation-funnel"
+	| "loss-mask"
 	| "checkpoint-sawtooth"
 	| "ellipse-to-circle"
 	| "decision-boundary"
@@ -57,6 +58,7 @@ export type DiagramKind =
 	| "cart-pole"
 	| "bayes-tree"
 	| "rank-collapse"
+	| "eval-error-bar"
 	| "l1-l2-ball"
 	| "preference-pair"
 	| "mcmc-walk"
@@ -206,6 +208,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"lagrange-multipliers": { mode: "diagram", kind: "touching-contour" },
 	"deep-reinforcement-learning": { mode: "diagram", kind: "cart-pole" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
+	"evaluating-language-models": { mode: "diagram", kind: "eval-error-bar" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {
 		mode: "diagram",
@@ -307,6 +310,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"cpython-internals": { mode: "diagram", kind: "python-loop" },
 	"competitive-programming": { mode: "diagram", kind: "tree-algo" },
 	"pretraining-data": { mode: "diagram", kind: "curation-funnel" },
+	"post-training-data-formats": { mode: "diagram", kind: "loss-mask" },
 	"pretraining-loop": { mode: "diagram", kind: "checkpoint-sawtooth" },
 	"muon-optimizer": { mode: "diagram", kind: "ellipse-to-circle" },
 };
