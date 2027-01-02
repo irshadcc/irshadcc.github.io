@@ -54,7 +54,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`), ch. 20 (`diffusion-models`), app. A (`linear-algebra-for-deep-learning`), app. B (`calculus-of-variations`), app. C (`lagrange-multipliers`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`), ch. 20 (`diffusion-models`), app. A (`linear-algebra-for-deep-learning`), app. B (`calculus-of-variations`), app. C (`lagrange-multipliers`), extra (`deep-reinforcement-learning`).
 - The older posts `latent-variable-models` and `information-theory-for-deep-learning` cover parts
   of chapters 15 to 20; link to them and do not repeat them.
 
@@ -187,7 +187,7 @@ equation number.
   - Exercise: show that predicting the noise is equivalent to predicting the mean of the reverse step.
   - Related: the DDPM/DDIM material already on the blog (link to it).
 
-- [ ] **Extra (not in the book). Deep reinforcement learning** — slug `deep-reinforcement-learning`
+- [x] **Extra (not in the book). Deep reinforcement learning** — slug `deep-reinforcement-learning` (done: `/blog/deep-reinforcement-learning/`)
   *Depends on: Ch. 6, Ch. 8.*
   Policy gradients, the REINFORCE estimator, value functions, actor–critic.
   - Proof: the REINFORCE identity $\nabla_\theta \mathbb{E}[R] = \mathbb{E}[R \nabla_\theta \log \pi_\theta]$.

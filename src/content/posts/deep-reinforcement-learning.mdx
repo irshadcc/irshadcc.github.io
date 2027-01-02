@@ -1,0 +1,541 @@
+---
+title: "Deep Reinforcement Learning: Learning from Grades Instead of Answers"
+description: "Nobody tells the network what the right action was, only how well things went. This post derives the policy gradient line by line, shows why it is so noisy, and tames the noise with baselines and a critic, measured on a small network that learns to balance a pole."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import CartPoleLab from "../../utils/rl/CartPoleLab.astro";
+import PolicyGradientLab from "../../utils/rl/PolicyGradientLab.astro";
+import {
+	acEdges,
+	acNodes,
+	gradedPlot,
+	lambdaPlot,
+	learningPlot,
+} from "../../utils/rl/deepRlFigures";
+
+## Background
+
+Nobody learns to ride a bicycle from a list of correct movements. You try something, and either you roll on or you fall. The fall tells you that something was wrong. It does not tell you *what*, and not what you should have done instead. Yet after enough tries, you can ride.
+
+**Reinforcement learning** (RL) is learning from this kind of feedback: a grade, and no answer key. In **deep** reinforcement learning, a neural network chooses the actions. This matters wherever a result is easy to judge but the right steps are hard to write down: walking robots, games, or a language model that solves a maths problem. The difficulty is that [backpropagation](/blog/backpropagation/) needs an error to send back, and a grade is not an error.
+
+This post is an extra. It continues our series on Bishop and Bishop's *Deep Learning*, but the book has no chapter on the topic. We take one path and go slowly. First comes the **policy gradient**, which turns grades into gradients, and its simplest form, **REINFORCE**. Then we look at its great weakness, noise. Two remedies lead to **value functions** and to **actor–critic** methods. Everything is measured on one small task.
+
+Three other posts cover what we leave out. [Mathematical Foundations of Reinforcement Learning](/blog/mathematical-foundations-of-reinforcement-learning/) treats Bellman equations, dynamic programming and Q-learning. [Landmark Papers](/blog/landmark-papers-in-reinforcement-learning/) tells the history. [From RL to RLHF](/blog/reinforcement-learning-and-llm-alignment/) shows how language models are trained.
+
+## A network that acts
+
+### Balance a pole
+
+A cart stands on a short track, with a pole hinged on top. Every 0.02 seconds, the cart must be pushed to the left or to the right. If the pole tips by more than 12 degrees, or if the cart leaves the track, it is over. This **cart-pole** task is a classic, used by Barto, Sutton and Anderson in 1983.<Sidenote>The physics and its constants are those of CartPole in the open-source library Gymnasium. Our networks have one hidden layer of 32 tanh units.</Sidenote>
+
+Five words describe every task of this kind:
+
+- The **state** $s_t$ is what the network sees at step $t$. Here it is four numbers: position and speed of the cart, angle and turning speed of the pole.
+- The **action** $a_t$ is what it does: push left or push right.
+- The **policy** $\pi_\theta(a \mid s)$ is the network, with weights $\theta$. It returns a probability for every action, like a [classifier](/blog/single-layer-classification/). Then one action is drawn at random with these probabilities.
+- The **reward** $r_t$ is a number that the world pays after each action. Here it is 1 for every step, as long as the episode lasts.
+- An **episode** is one try from start to end, and the **return** $R = r_0 + r_1 + \dots$ is its sum of rewards. Here it is the number of steps. We stop at 200.
+
+Why draw the action at random, and not take the best one? Because the network must try things to find out what works. The probabilities also change smoothly when the weights change, and we will need this.
+
+Play an episode below, and compare the stages of training. Knock the pole, too:
+
+<CartPoleLab title="Learning to balance" caption="Top: the arrow is the push that the network chose, and the dashed lines mark where the episode ends. Bottom: a second network, the critic, forecasts how many steps are still to come. We get to it later. One update uses two episodes." />
+
+Before training, a pole stays up for 22 steps on average. After 10 updates it is 53 steps, after 20 updates 168, and after 200 updates all 5,000 test episodes reached the limit of 200. Nobody ever told the network which push was correct.
+
+### What we want
+
+The goal is a high *average* return. Each episode is different, because the start and the actions are random. So we maximize
+
+$$
+J(\theta) = \mathbb{E}\big[R\big],
+$$
+
+where the average is over all episodes that the policy $\pi_\theta$ can produce. We would like to climb this function with [gradient descent](/blog/gradient-descent/), or rather ascent: $\theta \leftarrow \theta + \eta\,\nabla_\theta J$.
+
+But how do we get $\nabla_\theta J$? The chain rule breaks in two places. The reward comes from the world, and we have no formula for the world. And even if we had one, the path leads through a random *choice* between left and right, and a choice has no derivative.
+
+## The policy gradient
+
+### One decision
+
+Look at a single decision first. There is one action $a$, then the return $R(a)$, and that is all. The average return is a sum over the actions:
+
+$$
+J(\theta) = \sum_a \pi_\theta(a)\,R(a).
+$$
+
+Here is the idea. The weights do not change what an action *pays*. They only change how *often* it is chosen. And $\pi_\theta(a)$ is the output of our own network, so we can differentiate it.
+
+**Proof of the REINFORCE identity.**
+
+$$
+\begin{aligned}
+\nabla_\theta J &= \sum_a R(a)\,\nabla_\theta\,\pi_\theta(a) && R(a) \text{ does not depend on } \theta \\
+&= \sum_a R(a)\,\pi_\theta(a)\,\frac{\nabla_\theta\,\pi_\theta(a)}{\pi_\theta(a)} && \text{multiply and divide by } \pi_\theta(a) > 0 \\
+&= \sum_a \pi_\theta(a)\,R(a)\,\nabla_\theta\ln\pi_\theta(a) && \text{chain rule: } \nabla\ln f = \nabla f / f \\
+&= \mathbb{E}\big[R(a)\,\nabla_\theta\ln\pi_\theta(a)\big] && \text{definition of the average.} \quad\blacksquare
+\end{aligned}
+$$
+
+The second line looks like a trick without a purpose, but it does something important. It brings the factor $\pi_\theta(a)$ back. So the sum is an *average* again, and we can estimate an average by trying things out. We do not need to know $R(a)$ for all actions. We choose one, look at what it pays, and compute
+
+$$
+\mathbf{g} = R(a)\,\nabla_\theta\ln\pi_\theta(a).
+$$
+
+On average, $\mathbf{g}$ is the true gradient. Such an estimate is called **unbiased**.<Sidenote>For actions that are continuous numbers, replace the sum by an integral. The steps are the same. Exercise 4 has an example.</Sidenote>
+
+The vector $\nabla_\theta\ln\pi_\theta(a)$ is called the **score** of the action. It is the direction in weight space that makes this action more likely. So the rule reads: *make what you just did more likely, in proportion to how well it went*. This is the **REINFORCE** rule of Williams (1992).
+
+We have seen this estimator before. For a VAE we [decided against it](/blog/continuous-latent-variables/#why-not-the-simpler-way), because it is noisy and the reparameterization trick was available. Here the trick does not work, since we cannot differentiate the world. So we must live with the noise, and fight it.
+
+### Many decisions
+
+A real episode has many steps, and each action changes what comes next. Call the whole episode $\tau = (s_0, a_0, s_1, a_1, \dots)$. The proof above still holds if we read "action" as "episode". We only need the score of an episode. Its probability is a product:
+
+$$
+p_\theta(\tau) = p(s_0)\prod_t \pi_\theta(a_t \mid s_t)\;p(s_{t+1} \mid s_t, a_t).
+$$
+
+The policy chooses, then the world answers, and so on. Take the logarithm and differentiate:
+
+$$
+\begin{aligned}
+\ln p_\theta(\tau) &= \ln p(s_0) + \sum_t \ln\pi_\theta(a_t \mid s_t) + \sum_t \ln p(s_{t+1} \mid s_t, a_t) && \text{log of a product} \\
+\nabla_\theta\ln p_\theta(\tau) &= \sum_t \nabla_\theta\ln\pi_\theta(a_t \mid s_t) && \text{the world has no } \theta.
+\end{aligned}
+$$
+
+All terms that describe the world have dropped out. So for a whole episode,
+
+$$
+\nabla_\theta J = \mathbb{E}\Big[R(\tau)\sum_t \nabla_\theta\ln\pi_\theta(a_t \mid s_t)\Big].
+$$
+
+We never need to know how the cart moves. We only need to be able to try.
+
+### It looks like a classifier
+
+How do we compute this in practice? Suppose that we kept the states and actions of some episodes. Consider the loss
+
+$$
+L = -\sum_t w_t\,\ln\pi_\theta(a_t \mid s_t),
+$$
+
+where the weights $w_t$ are plain numbers, here $w_t = R$. Its gradient is minus the estimate $\mathbf{g}$. Without the $w_t$, this is exactly the cross-entropy loss of a classifier whose label is the action taken. For such a loss, the gradient at the network's output is $\mathbf{y} - \mathbf{t}$, as we [proved for the softmax](/blog/single-layer-classification/#softmax-regression). Now it is $w_t\,(\boldsymbol\pi - \mathbf{e}_{a_t})$, where $\mathbf{e}_{a_t}$ is 1 at the action taken and 0 elsewhere. Backpropagation does the rest:
+
+```python
+logp = policy(states).log_softmax(-1)          # one row per step, all episodes
+logp = logp[range(len(actions)), actions]      # only the actions that were taken
+loss = -(logp * weights).sum() / num_episodes  # weights: plain numbers
+loss.backward()
+```
+
+There are two differences from a classifier, and they matter.
+
+- **The labels are not right answers.** They are what the network itself did. The weight says how much to trust them.
+- **The data change with the network.** After an update, the policy acts differently, so the old episodes come from the wrong distribution. Plain REINFORCE uses them once and throws them away. This is called **on-policy** learning ([Exercise 5](#exercises)).
+
+The value of this loss also means nothing. It can rise while the policy gets better. Watch the return instead.
+
+## The trouble with grades
+
+### Everything gets applause
+
+Return to a single decision, with two slot machines. Machine A always pays 3, and machine B always pays 2. So A is better. The policy has one weight $\theta$, and chooses A with probability $p = \sigma(\theta)$, the [sigmoid function](/blog/single-layer-classification/#logistic-regression). The scores are $1 - p$ for A and $-p$ for B.
+
+Say you play B and get 2. That is a positive number. So REINFORCE makes B *more* likely, although B is the worse machine. On average this is repaired, because A gets even more applause. But on average is a long time.
+
+The upper plot shows the two possible estimates from one play. The lower plot shows 40 learners, each with its own luck. Tick "add 10" first, and then move the baseline $b$, which we explain below:
+
+<PolicyGradientLab title="Same average, different noise" caption="Upper plot: the estimate after choosing A or B. The height is the chance of the choice, the black line is the average, and the grey band is one standard deviation to each side. Lower plot: learning with a rate of 0.5. Blue learners end at A, orange learners at B." />
+
+With payouts of 13 and 12, more than half of the learners end at the worse machine.<Sidenote>Starting from P(A) = 0.25, of 4,000 learners, 56% had settled on B after 100 plays. With payouts of 3 and 2 it was 15%. With the average payout as baseline, all of them found A in both cases.</Sidenote> Yet the two machines differ by 1 just as before. Whichever machine is played first gets a loud applause, is then played more often, and gets applause again.
+
+### Subtract what you expected
+
+The remedy is simple. Do not ask "how much did I get?" but "how much *more* than expected?" Subtract a number $b$, the **baseline**, from the return:
+
+$$
+\mathbf{g} = (R - b)\,\nabla_\theta\ln\pi_\theta(a).
+$$
+
+Move the slider again. The two dots move, but the black line does not. The baseline changes the noise, and not the average. The reason is a small fact that we need several times:
+
+$$
+\begin{aligned}
+\mathbb{E}\big[\nabla_\theta\ln\pi_\theta(a)\big] &= \sum_a \pi_\theta(a)\,\frac{\nabla_\theta\,\pi_\theta(a)}{\pi_\theta(a)} = \nabla_\theta\sum_a \pi_\theta(a) && \text{chain rule, then swap} \\
+&= \nabla_\theta\,1 = \mathbf{0} && \text{probabilities add up to 1.}
+\end{aligned}
+$$
+
+**The average score is zero.** Actions compete: what makes one more likely makes the others less likely. So any constant times the score adds nothing on average. [Exercise 1](#exercises) turns this into a full proof, and lets $b$ depend on the state.
+
+Which $b$ is best? A natural choice is the average return. Then a play that is better than average is encouraged, and one that is worse is discouraged. For our two machines we can find the best one exactly, and it is a surprise ([Exercise 2](#exercises)).
+
+### Do not praise the past
+
+In a long episode, there is a second source of noise. At step 40, the pole starts to fall. Should the push at step 41 get credit for the 40 good steps before it? It had no influence on them.
+
+The formula says $R(\tau)$ times the score of every step, including rewards from *before* the step. Let us show that these can go. Take a reward $r_k$ and a later action $a_t$, with $k < t$. Call everything up to the state $s_t$ the **history** $h$. Given $h$, the reward $r_k$ is fixed, and only $a_t$ is still random:
+
+$$
+\begin{aligned}
+\mathbb{E}\big[r_k\,\nabla_\theta\ln\pi_\theta(a_t \mid s_t)\big] &= \mathbb{E}_h\Big[r_k\;\mathbb{E}\big[\nabla_\theta\ln\pi_\theta(a_t \mid s_t) \,\big|\, h\big]\Big] && \text{average over } a_t \text{ first} \\
+&= \mathbb{E}_h\big[r_k\cdot\mathbf{0}\big] = \mathbf{0} && \text{the average score is zero.}
+\end{aligned}
+$$
+
+So each step needs only the rewards from that step on. Their sum is called the **reward-to-go**, $G_t = r_t + r_{t+1} + \dots$, and the gradient is
+
+$$
+\nabla_\theta J = \mathbb{E}\Big[\sum_t G_t\,\nabla_\theta\ln\pi_\theta(a_t \mid s_t)\Big].
+$$
+
+We have removed pure noise, and nothing else.
+
+## Actor and critic
+
+### A network that forecasts
+
+Now combine the two remedies. The baseline may depend on the state, and it should. In cart-pole, 30 more steps are a poor result for an upright pole, but a great one for a pole that is already falling.
+
+The ideal expectation is the average reward-to-go from this state on, if we follow our policy. This is the **value function**:
+
+$$
+V(s) = \mathbb{E}\big[G_t \mid s_t = s\big].
+$$
+
+We do not know it, but we can learn it. We have pairs of a state and what came after it, and we want the average. That is [regression](/blog/single-layer-regression/): among all functions, the conditional average has the smallest squared error.<Sidenote>The proof is the one that we used for [denoising autoencoders](/blog/autoencoders/#what-does-the-best-network-compute). Write G − f as (G − V) + (V − f); the cross term averages to zero.</Sidenote> So we train a second network $V_\phi(s)$ with weights $\phi$ to make $(G_t - V_\phi(s_t))^2$ small. This network is the **critic**, and the policy is the **actor**. Together they form an **actor–critic** method. Click the boxes:
+
+<BoxDiagram nodes={acNodes} edges={acEdges} selected="adv" grid={{ cellW: 130, cellH: 52, gapX: 40, gapY: 52 }} title="An actor–critic" />
+
+The weight of a step is now $w_t = G_t - V_\phi(s_t)$: how much better it went than the critic thought. Here is one real episode, in which the pole fell after 46 steps. The policy and its critic had seen 10 updates:
+
+<DataPlot {...gradedPlot} title="One episode, three ways to grade it" caption="With the whole return, every push gets the same praise, 46. With the reward-to-go, late pushes get less, but still praise. With the critic, most pushes up to step 25 are praised. The later ones are blamed: the critic still expected about 30 more steps, and then the pole fell." />
+
+Only the last line separates praise from blame.
+
+You can watch the critic in the first figure of this post. After 10 updates it is crude. It expects about 30 more steps in most situations, and only 20 in the very last step, averaged over many episodes. But it already knows that a tipping pole is bad: knock the pole, and the forecast drops at once.
+
+After 200 updates, the forecast falls steadily from about 190, as it should, since we stop every episode at 200. How is that possible? The critic does not see a clock. But this policy lets the cart drift slowly to the right, by about half a metre. So the critic has learned to read the time from the *position* of the cart.<Sidenote>For an upright pole that does not move, the critic says 190 with the cart in the middle, and 66 with the cart half a metre to the right. Nothing in the physics justifies such a large difference.</Sidenote>
+
+### How much noise is gone?
+
+We measured it. We froze the policy and the critic after 10 updates, played 40,000 episodes, and computed the gradient estimate of each. Averaged over so many episodes, an unbiased estimate is practically the true gradient $\nabla_\theta J$. The noise is how far a single episode is off, on average, as a squared distance. We divide it by $|\nabla_\theta J|^2$, so that 1 means "as large as the gradient itself":
+
+| weight of step $t$ | noise of one episode |
+| --- | ---: |
+| whole return $R$ | 28.9 |
+| reward-to-go $G_t$ | 5.9 |
+| reward-to-go minus critic, $G_t - V_\phi(s_t)$ | 2.9 |
+
+Averaging $N$ episodes divides the noise by $N$. So with the whole return, we need ten times as many episodes as with reward-to-go and critic, for the same accuracy. And the gap grows as the policy gets better. After 20 updates, in another run where episodes lasted 179 steps on average, the three numbers were 266, 58 and 17.
+
+### Do not wait for the end
+
+The critic can do more. $G_t$ contains the luck of *all* later steps. But if the critic is good, it can forecast them after a single step. Compare its forecasts before and after:
+
+$$
+\delta_t = \underbrace{r_t + V_\phi(s_{t+1})}_{\text{forecast after the step}} - \underbrace{V_\phi(s_t)}_{\text{forecast before}}.
+$$
+
+This is the **temporal-difference error**, or the critic's surprise. After the end of the episode, we set $V_\phi = 0$.
+
+Is $\delta_t$ a fair weight? Let $Q(s, a)$ be the average reward-to-go if we take action $a$ in state $s$, and follow the policy afterwards. If the critic were perfect, $V_\phi = V$, then
+
+$$
+\begin{aligned}
+\mathbb{E}\big[\delta_t \mid s_t, a_t\big] &= \mathbb{E}\big[r_t + V(s_{t+1}) \mid s_t, a_t\big] - V(s_t) && V(s_t) \text{ is fixed by } s_t \\
+&= Q(s_t, a_t) - V(s_t) && \text{first reward plus value of what follows.}
+\end{aligned}
+$$
+
+This difference is called the **advantage** of the action. The reward-to-go minus $V$ has the same average, by the definition of $Q$. So both give the true gradient, and $\delta_t$ contains the luck of one step only.
+
+But the critic is not perfect, and here is the catch. With $G_t - V_\phi(s_t)$, a wrong critic does no harm to the average. It is only a baseline, and any baseline is allowed. With $\delta_t$, the forecast $V_\phi(s_{t+1})$ depends on the action, through the next state. So its errors do not cancel. The gradient is then **biased**: wrong even after averaging over infinitely many episodes.
+
+### A dial between noise and bias
+
+We can also wait $k$ steps, and then ask the critic. Add up the surprises:
+
+$$
+\begin{aligned}
+\delta_t + \delta_{t+1} &= r_t + V_\phi(s_{t+1}) - V_\phi(s_t) + r_{t+1} + V_\phi(s_{t+2}) - V_\phi(s_{t+1}) && \text{definition} \\
+&= r_t + r_{t+1} + V_\phi(s_{t+2}) - V_\phi(s_t) && V_\phi(s_{t+1}) \text{ cancels.}
+\end{aligned}
+$$
+
+Each further surprise adds one real reward and moves the forecast one step later. After $k$ of them we have
+
+$$
+A_t^{(k)} = \delta_t + \dots + \delta_{t+k-1} = r_t + \dots + r_{t+k-1} + V_\phi(s_{t+k}) - V_\phi(s_t).
+$$
+
+For $k$ up to the end of the episode, the last forecast is zero, and we are back at $G_t - V_\phi(s_t)$. A large $k$ means much noise and no bias. A small $k$ means little noise and much bias.
+
+Schulman and others (2015) do not choose one $k$. They mix all of them, with weights that shrink by a factor $\lambda$ between 0 and 1. This is **generalized advantage estimation** (GAE). The factor $(1 - \lambda)$ makes the weights add up to 1. Note that $\delta_t$ is part of every $A_t^{(k)}$, but $\delta_{t+1}$ only of those with $k \ge 2$, and so on:
+
+$$
+\begin{aligned}
+A_t &= (1 - \lambda)\big(A_t^{(1)} + \lambda A_t^{(2)} + \lambda^2 A_t^{(3)} + \dots\big) && \text{definition} \\
+&= (1 - \lambda)\big(\delta_t\,(1 + \lambda + \lambda^2 + \dots) + \delta_{t+1}\,(\lambda + \lambda^2 + \dots) + \dots\big) && \text{collect each } \delta \\
+&= (1 - \lambda)\Big(\delta_t\,\frac{1}{1 - \lambda} + \delta_{t+1}\,\frac{\lambda}{1 - \lambda} + \dots\Big) && \text{geometric series} \\
+&= \delta_t + \lambda\,\delta_{t+1} + \lambda^2\,\delta_{t+2} + \dots && \text{the factor cancels.}
+\end{aligned}
+$$
+
+After the end, all surprises are zero. The result is easy to compute backwards: $A_t = \delta_t + \lambda A_{t+1}$. For $\lambda = 0$ it is the single surprise $\delta_t$. For $\lambda = 1$ it is $G_t - V_\phi(s_t)$.
+
+We measured noise and bias with the same frozen networks. An update from two episodes has half the noise of one, and the full bias. The sum of the two is the average squared error of the gradient:
+
+<DataPlot {...lambdaPlot} title="A little bias buys a lot of calm" caption="Squared errors as a share of the squared length of the true gradient. Of the values tried, λ = 0.95 has the smallest sum. At λ = 0 almost everything depends on a critic that has seen only 20 episodes." />
+
+With 20 episodes per update the noise would be ten times smaller, and a larger $\lambda$ would be best. Bias does not shrink with more data, but noise does.
+
+## The whole algorithm
+
+Put together, one update of an actor–critic looks like this:
+
+1. **Play** a few episodes with the current policy, and write down states, actions and rewards.
+2. **Forecast** $V_\phi(s_t)$ for every state.
+3. **Grade** each step, backwards: $A_t = \delta_t + \lambda A_{t+1}$.
+4. **Improve the actor**: one gradient step on $-\sum_t A_t\ln\pi_\theta(a_t \mid s_t)$, with the $A_t$ as fixed numbers.
+5. **Improve the critic**: a few gradient steps on $\sum_t (A_t + V_\phi^{\text{old}}(s_t) - V_\phi(s_t))^2$.
+6. Throw the episodes away, and start again.
+
+In step 5, $V_\phi^{\text{old}}$ is the forecast from step 2. For $\lambda = 1$, the target $A_t + V_\phi^{\text{old}}(s_t)$ is just the reward-to-go.
+
+### Does it learn faster?
+
+We trained 40 networks from scratch with each of the four weights. Everything else was the same, and each update used only two episodes:<Sidenote>Adam with a learning rate of 0.01 for both networks, and ten critic steps per update. The median counts when the average over ten updates first exceeds 190 steps. With a learning rate of 0.003, the order of the four is the same, and all are slower: the medians are 106, 80 and 72 for the last three rows, and half of the whole-return runs never got there.</Sidenote>
+
+<DataPlot {...learningPlot} title="Steps balanced during training" caption="Average of 40 runs per method, smoothed over five updates. 200 is the maximum." />
+
+| weight of step $t$ | updates until 190 steps (median) | runs that never got there |
+| --- | ---: | ---: |
+| whole return $R$ | 109 | 8 of 40 |
+| reward-to-go $G_t$ | 46 | 0 |
+| $G_t - V_\phi(s_t)$ | 36 | 0 |
+| GAE with $\lambda = 0.95$ | 32 | 0 |
+
+Less noise means faster and more reliable learning. But note the sizes. The step from the whole return to the reward-to-go is large. Between the last two rows, the difference is small, and on such an easy task we should not read much into it.
+
+Look also at the grey curve near the end. It stays below the others, and 16 of its 40 runs averaged less than 150 steps over the last 20 updates. Noise does not only slow learning down. It can also make a good policy worse again.
+
+### What is missing for harder tasks
+
+Cart-pole is a toy. Larger tasks use the same gradient, with a few additions.
+
+- **Discounting.** If episodes are long or endless, later rewards are multiplied by $\gamma, \gamma^2, \dots$ with a $\gamma$ slightly below 1. This limits how much distant luck counts. It reduces noise, but also introduces a bias, even with a perfect critic (Schulman and others, 2015).<Sidenote>In our frozen policy, γ = 0.99 halved the noise of the reward-to-go, from 5.9 to 2.9. The squared bias, in the same units, was 0.08. It came almost only from a gradient that was too short; the direction was right.</Sidenote>
+- **Keep trying.** A policy can become too sure too early, and then never see anything better. A common remedy is to add the [entropy](/blog/information-theory-for-deep-learning/) of the policy to the objective, as a small bonus for staying undecided (Mnih and others, 2016).
+- **Many worlds at once.** Steps from one episode resemble each other. Mnih and others (2016) let many actors play in parallel, which makes the data of each update more varied. In their networks, actor and critic share all layers except the last.
+- **Small steps.** One bad update can ruin the policy, and a ruined policy collects bad data. TRPO and PPO limit how far the policy may move in one update. Both are explained in [Landmark Papers](/blog/landmark-papers-in-reinforcement-learning/#schulman-et-al-2017-ppo).
+- **Many seeds.** Results vary a lot from run to run, even with identical settings. Henderson and others (2018) show this for well-known methods. One learning curve proves little, and this is why we trained 40.
+
+Not every deep RL method follows the policy gradient. **Deep Q-learning** learns $Q(s, a)$ and takes the action with the largest value. It can reuse old data, but it must compare all actions. It has [its own section](/blog/mathematical-foundations-of-reinforcement-learning/#deep-q-learning) in the foundations post.
+
+And the same gradient trains today's language models. There, the state is the text so far, the action is the next token, and the grade often comes only at the end. [RL for LLMs, step by step](/blog/rl-for-llms-verl-and-miles/) takes it from here.
+
+## Worked example
+
+**Two machines.** As above, A pays 3 and B pays 2. We start with $\theta = -\ln 3 = -1.099$. So
+
+$$
+p = \sigma(\theta) = \frac{1}{1 + e^{\ln 3}} = \frac14, \qquad J = \tfrac14\cdot 3 + \tfrac34\cdot 2 = 2.25 .
+$$
+
+**The scores.** With $\sigma' = \sigma(1 - \sigma)$,
+
+$$
+\begin{aligned}
+\frac{d}{d\theta}\ln p &= \frac{p\,(1 - p)}{p} = 1 - p = 0.75 && \text{score of A} \\
+\frac{d}{d\theta}\ln(1 - p) &= -\frac{p\,(1 - p)}{1 - p} = -p = -0.25 && \text{score of B.}
+\end{aligned}
+$$
+
+Their average is $\frac14\cdot 0.75 - \frac34\cdot 0.25 = 0$, as it must be.
+
+**The true gradient.** Here we can differentiate $J = 3p + 2(1 - p) = 2 + p$ directly: $J' = p\,(1 - p) = 0.1875$. Remember this number.
+
+**One REINFORCE update.** We play, and luck gives us A, which pays 3. The estimate is $3\cdot 0.75 = 2.25$. With the learning rate 0.5,
+
+$$
+\theta_{\text{new}} = -1.099 + 0.5\cdot 2.25 = 0.026, \qquad p_{\text{new}} = \sigma(0.026) = 0.507 .
+$$
+
+A single play has doubled the chance of A. That is a wild jump: the estimate was twelve times too large. Had we drawn B, the estimate would have been $2\cdot(-0.25) = -0.5$. That has the wrong sign, and $p$ would have fallen to 0.206.
+
+**Is it unbiased?** Average the two cases with their probabilities:
+
+$$
+\tfrac14\cdot 2.25 + \tfrac34\cdot(-0.5) = 0.5625 - 0.375 = 0.1875 .
+$$
+
+This is the true gradient. Right on average, and bad every single time.
+
+**The same with baselines.** Subtract $b$ from the payout first. We compare no baseline, the average payout $2.25$, and the value $2.75$ from Exercise 2:
+
+| $b$ | estimate after A | estimate after B | average | spread |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 2.25 | −0.5 | 0.1875 | 1.191 |
+| 2.25 | 0.5625 | 0.0625 | 0.1875 | 0.217 |
+| 2.75 | 0.1875 | 0.1875 | 0.1875 | 0 |
+
+Check one entry: for $b = 2.25$ and machine B, the estimate is $(2 - 2.25)\cdot(-0.25) = 0.0625$. B paid less than expected, so the push is *away* from B, and the sign is now right in both cases.
+
+With $b = 2.75$ there is no noise at all. Whatever we draw, we learn exactly the true gradient. Set $P(A) = 0.25$ in the figure above and press the three buttons to see the same numbers.<Sidenote>The numbers in this example come from the code behind the figure, and the gradient agrees with a finite difference. The cart-pole runs were made with PyTorch. The browser's physics and networks agree with it to rounding error.</Sidenote>
+
+## Exercises
+
+**Exercise 1.** Let $b(s)$ be any function of the state. Show that subtracting it from the reward-to-go keeps the gradient estimate unbiased. Where does the proof fail if $b$ may also depend on the action?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (what was added).** The estimate changes by $-\sum_t b(s_t)\,\nabla_\theta\ln\pi_\theta(a_t \mid s_t)$. The average of a sum is the sum of the averages. So it is enough to show that one term has the average $\mathbf{0}$.
+
+**Step 2 (fix the state).** Average over the action first, and over the state afterwards:
+
+$$
+\begin{aligned}
+\mathbb{E}\big[b(s_t)\,\nabla_\theta\ln\pi_\theta(a_t \mid s_t)\big] &= \mathbb{E}_{s_t}\Big[b(s_t)\sum_a \pi_\theta(a \mid s_t)\,\nabla_\theta\ln\pi_\theta(a \mid s_t)\Big] && b(s_t) \text{ is a constant here} \\
+&= \mathbb{E}_{s_t}\Big[b(s_t)\sum_a \nabla_\theta\,\pi_\theta(a \mid s_t)\Big] && \pi\,\nabla\ln\pi = \nabla\pi \\
+&= \mathbb{E}_{s_t}\big[b(s_t)\,\nabla_\theta\,1\big] = \mathbf{0} && \text{probabilities add up to 1.}
+\end{aligned}
+$$
+
+**Step 3 (an action in the baseline).** With $b(s, a)$, we could not pull $b$ out of the sum over the actions. The sum $\sum_a b(s, a)\,\nabla_\theta\,\pi_\theta(a \mid s)$ is not zero in general. In the extreme case $b = R$, all estimates would be zero, and nothing would be learned.
+</details>
+
+**Exercise 2.** Two machines pay fixed amounts $R_A$ and $R_B$, and A is chosen with probability $p = \sigma(\theta)$. Find the baseline with the smallest variance. Compare it with the average payout.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (the two estimates).** $g_A = (R_A - b)(1 - p)$ and $g_B = -(R_B - b)\,p$.
+
+**Step 2 (the variance of two values).** A quantity that is $g_A$ with probability $p$ and $g_B$ otherwise has the mean $m = p\,g_A + (1 - p)\,g_B$. So $g_A - m = (1 - p)(g_A - g_B)$ and $g_B - m = -p\,(g_A - g_B)$, and
+
+$$
+\begin{aligned}
+\text{var} &= p\,(1 - p)^2(g_A - g_B)^2 + (1 - p)\,p^2\,(g_A - g_B)^2 && \text{average squared distance} \\
+&= p\,(1 - p)\,(g_A - g_B)^2 && (1 - p) + p = 1.
+\end{aligned}
+$$
+
+**Step 3 (insert).**
+
+$$
+\begin{aligned}
+g_A - g_B &= (R_A - b)(1 - p) + (R_B - b)\,p && \text{step 1} \\
+&= (1 - p)\,R_A + p\,R_B - b && \text{collect } b.
+\end{aligned}
+$$
+
+**Step 4 (the best baseline).** The variance is zero for $b = (1 - p)\,R_A + p\,R_B$.
+
+**Step 5 (compare).** The average payout is $p\,R_A + (1 - p)\,R_B$. The best baseline has the two probabilities *swapped*. In the worked example it is $0.75\cdot 3 + 0.25\cdot 2 = 2.75$, and the average payout is 2.25. They agree only for $p = \frac12$ or equal payouts. The reason: a rare action has a large score, so its payout counts more for the noise. In practice, the average is still used. It is easy to learn, and it removes most of the noise (here the spread falls from 1.191 to 0.217).
+</details>
+
+**Exercise 3.** An episode has three steps with rewards 1, 1, 1. The critic's forecasts are $V(s_0) = 2$, $V(s_1) = 2.5$ and $V(s_2) = 1$. Compute the three surprises, and the advantages for $\lambda = 0$, $0.5$ and $1$. Check the last case against the reward-to-go.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (surprises).** After the end, the forecast is 0:
+
+$$
+\begin{aligned}
+\delta_0 &= 1 + 2.5 - 2 = 1.5 \\
+\delta_1 &= 1 + 1 - 2.5 = -0.5 \\
+\delta_2 &= 1 + 0 - 1 = 0 .
+\end{aligned}
+$$
+
+**Step 2 (go backwards)** with $A_t = \delta_t + \lambda A_{t+1}$:
+
+| $\lambda$ | $A_2$ | $A_1$ | $A_0$ |
+| ---: | ---: | ---: | ---: |
+| 0 | 0 | −0.5 | 1.5 |
+| 0.5 | 0 | −0.5 | 1.5 − 0.25 = 1.25 |
+| 1 | 0 | −0.5 | 1.5 − 0.5 = 1 |
+
+**Step 3 (check).** The rewards-to-go are 3, 2, 1. Minus the forecasts: $3 - 2 = 1$, $2 - 2.5 = -0.5$ and $1 - 1 = 0$. These are the numbers for $\lambda = 1$.
+
+**Step 4 (meaning).** With $\lambda = 0$, the first action is praised with 1.5, because the critic was excited about $s_1$. But that excitement was premature, as $\delta_1$ shows. A larger $\lambda$ takes part of the praise back.
+</details>
+
+**Exercise 4.** An action can also be a number. Let $a$ be drawn from a Gaussian with mean $\theta$ and variance 1, and let $R(a) = -(a - 2)^2$. Find the score and the true gradient at $\theta = 0$. What does REINFORCE say after the sample $a = 0.5$? What does the reparameterization trick say?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (score).** $\ln\pi_\theta(a) = -\frac12(a - \theta)^2 + \text{const}$, so the score is $a - \theta$.
+
+**Step 2 (true gradient).** Write $a = \theta + \epsilon$ with $\mathbb{E}[\epsilon] = 0$ and $\mathbb{E}[\epsilon^2] = 1$:
+
+$$
+\begin{aligned}
+J &= -\mathbb{E}\big[(\theta - 2 + \epsilon)^2\big] && \text{insert } a \\
+&= -(\theta - 2)^2 - 1 && \text{expand; the cross term averages to 0} \\
+J' &= -2\,(\theta - 2) = 4 && \text{at } \theta = 0.
+\end{aligned}
+$$
+
+**Step 3 (REINFORCE).** $R(0.5) = -2.25$ and the score is $0.5$. The estimate is $-1.125$, with the wrong sign. All rewards are negative here, so every action is discouraged, even one that goes in the right direction.
+
+**Step 4 (reparameterization).** $\frac{d}{d\theta}R(\theta + \epsilon) = -2\,(a - 2) = 3$.
+
+**Step 5 (compare).** Both are right on average. The variance is 87 for REINFORCE, and 4 for reparameterization. With the baseline $b = J = -5$, REINFORCE comes down to 42.<Sidenote>Computed exactly with SymPy from the moments of the Gaussian.</Sidenote> But step 4 needs the derivative of $R$, so it needs a formula for the world. REINFORCE only needs the number $-2.25$.
+</details>
+
+**Exercise 5.** A friend wants to save time, and trains on yesterday's episodes again. They came from an older policy $\pi_{\text{old}}$. What goes wrong in the proof for one decision? Which factor repairs it, and when does the repair fail?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (what goes wrong).** The proof ends with a sum over $\pi_\theta(a)\,R(a)\,\nabla_\theta\ln\pi_\theta(a)$. Averaging over samples gives this only if the samples were drawn with the probabilities $\pi_\theta(a)$. The old episodes were drawn with $\pi_{\text{old}}(a)$.
+
+**Step 2 (the repair).** Multiply and divide by the old probabilities:
+
+$$
+\begin{aligned}
+\nabla_\theta J &= \sum_a \pi_\theta(a)\,R(a)\,\nabla_\theta\ln\pi_\theta(a) && \text{REINFORCE identity} \\
+&= \sum_a \pi_{\text{old}}(a)\;\frac{\pi_\theta(a)}{\pi_{\text{old}}(a)}\;R(a)\,\nabla_\theta\ln\pi_\theta(a) && \text{multiply and divide} \\
+&= \mathbb{E}_{\text{old}}\Big[\frac{\pi_\theta(a)}{\pi_{\text{old}}(a)}\,R(a)\,\nabla_\theta\ln\pi_\theta(a)\Big] && \text{average over the old policy.}
+\end{aligned}
+$$
+
+This is [importance sampling](/blog/importance-sampling/). Each old action gets the weight $\pi_\theta(a)/\pi_{\text{old}}(a)$.
+
+**Step 3 (when it fails).** If the old policy never chose an action, its probability is 0, and no weight can bring it back. If it chose it rarely, the weight is huge, and so is the noise. In an episode with many steps, the factors multiply, which makes it worse. So the two policies must stay close. PPO is built on this idea: it reuses data for a few updates, and removes the reward for moving the ratio far away from 1.
+</details>
+
+## Summary
+
+- **The policy gradient** turns grades into gradients: $\nabla_\theta J = \mathbb{E}[R\,\nabla_\theta\ln\pi_\theta]$. The world is never differentiated. We only need to try things and count the reward.
+- **REINFORCE** uses one sample of this average. It is a classifier trained on its own actions, weighted by how well they went. It is right on average, and very noisy.
+- **Baselines and reward-to-go** remove noise without changing the average, because the average score is zero. In cart-pole, they cut the noise by a factor of ten.
+- **A critic** learns what to expect from each state. The actor is then graded by the advantage: better or worse than expected?
+- **Trusting the critic's forecasts** removes more noise, but brings in the critic's errors as bias. GAE sets the mixture with one number, $\lambda$.
+
+## References
+
+- R. J. Williams, "Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning", *Machine Learning* 8, 1992.
+- R. S. Sutton, D. McAllester, S. Singh and Y. Mansour, "Policy Gradient Methods for Reinforcement Learning with Function Approximation", NeurIPS 12, 2000.
+- R. S. Sutton and A. G. Barto, *Reinforcement Learning: An Introduction*, 2nd edition, MIT Press, 2018, chapter 13.
+- A. G. Barto, R. S. Sutton and C. W. Anderson, "Neuronlike Adaptive Elements That Can Solve Difficult Learning Control Problems", *IEEE Transactions on Systems, Man, and Cybernetics*, 1983. The constants are those of [Gymnasium's CartPole](https://github.com/Farama-Foundation/Gymnasium/blob/289e35fe0893bcf05a4a98d60467ca8c6ac09a7c/gymnasium/envs/classic_control/cartpole.py).
+- J. Schulman, P. Moritz, S. Levine, M. Jordan and P. Abbeel, "High-Dimensional Continuous Control Using Generalized Advantage Estimation", 2015, [arXiv:1506.02438](https://arxiv.org/abs/1506.02438).
+- V. Mnih et al., "Asynchronous Methods for Deep Reinforcement Learning", 2016, [arXiv:1602.01783](https://arxiv.org/abs/1602.01783).
+- J. Schulman, F. Wolski, P. Dhariwal, A. Radford and O. Klimov, "Proximal Policy Optimization Algorithms", 2017, [arXiv:1707.06347](https://arxiv.org/abs/1707.06347).
+- P. Henderson et al., "Deep Reinforcement Learning that Matters", AAAI 2018, [arXiv:1709.06560](https://arxiv.org/abs/1709.06560).
+- C. M. Bishop and H. Bishop, *Deep Learning: Foundations and Concepts*, Springer, 2024. This post uses its notation for networks, but the topic is not in the book. All derivations, examples and experiments here are our own.
