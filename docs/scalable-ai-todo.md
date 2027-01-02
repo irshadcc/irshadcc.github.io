@@ -142,7 +142,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   Base-model and post-training benchmarks, error bars, pass@1 against majority vote against pass@k,
   judge bias, contamination.
   - Derive: the standard error of an accuracy, and the unbiased pass@k estimator (link `statistical-estimation`).
-- [~] **N13. Running a GPU cluster** (claimed 2027-01-02 16:56 UTC) — slug `gpu-cluster-operations` (L11). *Distributed training.* Depends on: none.
+- [x] **N13. Running a GPU cluster** — slug `gpu-cluster-operations` (done: `/blog/gpu-cluster-operations/`) (L11). *Distributed training.* Depends on: none.
   Fat-tree and dragonfly networks, storage, bring-up tests, DCGM metrics, failure attribution, and
   goodput as a product of scheduling, runtime and program goodput.
 

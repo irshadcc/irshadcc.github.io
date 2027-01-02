@@ -85,6 +85,7 @@ export type DiagramKind =
 	| "ring-allreduce"
 	| "ring-attention"
 	| "fat-tree"
+	| "shrinking-bars"
 	| "expert-mesh"
 	| "pathways-hub"
 	| "pipeline-timeline"
@@ -251,6 +252,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	// --- Distributed Training ---
 	"collective-communication": { mode: "diagram", kind: "ring-allreduce" },
 	"distributed-topology": { mode: "diagram", kind: "fat-tree" },
+	"gpu-cluster-operations": { mode: "diagram", kind: "shrinking-bars" },
 	"expert-parallelism": { mode: "diagram", kind: "expert-mesh" },
 	"google-pathways": { mode: "diagram", kind: "pathways-hub" },
 	"pipeline-parallelism": { mode: "diagram", kind: "pipeline-timeline" },

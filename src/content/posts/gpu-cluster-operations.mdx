@@ -1,0 +1,656 @@
+---
+title: "Running a GPU Cluster"
+description: "How a GPU cluster is built, tested, watched and kept busy: fat-tree and dragonfly networks, storage, bring-up tests, GPU counters and failure attribution. Derives how often a large job is interrupted, and splits goodput into scheduling, runtime and program goodput."
+date: 2027-01-03
+tags: [Distributed training, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import HeatTable from "../../utils/charts/HeatTable.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import FabricLab from "../../utils/distributed/FabricLab.astro";
+import GoodputLab from "../../utils/distributed/GoodputLab.astro";
+import {
+	clusterEdges,
+	clusterNodes,
+	counterRows,
+	failureMessages,
+	failureParticipants,
+} from "../../utils/distributed/gpuClusterFigures";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import SequenceSteps from "../../utils/payments/SequenceSteps.astro";
+
+## Background
+
+A large model trains on thousands of GPUs that act as one machine. One slow GPU slows all of them, and one
+dead GPU stops all of them. Somebody has to build that machine, test it, watch it, and explain why last
+night's job died.
+
+The gap between owning GPUs and using them is large. Suppose jobs hold 95% of a cluster's GPU time, 90% of
+that time produces training that is kept, and each step reaches 41% of the chip's peak. Then the
+cluster does $0.95 \times 0.90 \times 0.41 = 35\%$ of the work its GPUs could do. Each factor has a different cause and a
+different owner, so the first job is to tell them apart.
+
+This post follows a cluster from cables to accounting: the network, the storage, the tests before the first
+user, the counters that show what a GPU is doing, and how to find out why a job failed. It then derives how
+often a big job is interrupted and puts everything into one number, **goodput**. Which ranks talk to each
+other is in [Distributed Topology](/blog/distributed-topology/), and the cost of each collective is in
+[How GPUs Talk](/blog/collective-communication/).
+
+## What a cluster is made of
+
+A **node** is one server, usually with eight GPUs. A cluster is many identical nodes plus the parts that
+make them useful together. Click a box to read what it does.
+
+<BoxDiagram
+	nodes={clusterNodes}
+	edges={clusterEdges}
+	selected="nodes"
+	title="The parts of a training cluster"
+	grid={{ cellW: 168, cellH: 62, gapX: 62, gapY: 50 }}
+/>
+
+Two networks matter for training. The **scale-up** network joins GPUs inside a node (or a rack, on newer
+systems) with NVLink. An H100 can send 450 GB/s over it. The **scale-out** network joins the nodes, with
+400 Gb/s per GPU on Llama 3's clusters, which is 50 GB/s. That is a ninth of the speed, and it is the
+part an operator designs.
+
+## The network between the nodes
+
+### The fat tree
+
+Switches have a fixed number of ports, say $k$. To join more than $k$ hosts, switches must be stacked in
+layers. A **fat tree** does this without creating a bottleneck: at every layer, a switch has as many links
+going up as going down. A **host** here is one network port, so one GPU.
+
+Count the hosts of a three-layer fat tree built from $k$-port switches, as Al-Fares et al. lay it out:
+
+$$
+\begin{aligned}
+\text{hosts per edge switch} &= \tfrac{k}{2} && \text{half the ports face down} \\
+\text{hosts per pod} &= \tfrac{k}{2} \cdot \tfrac{k}{2} = \tfrac{k^2}{4} && \tfrac{k}{2} \text{ edge switches in a pod} \\
+\text{hosts} &= k \cdot \tfrac{k^2}{4} = \tfrac{k^3}{4} && \text{a core switch has one port per pod, so } k \text{ pods}
+\end{aligned}
+$$
+
+With 64-port switches that is $64^3/4 = 65{,}536$ hosts. The figure uses $k = 4$, which gives 16. The bottom
+row are hosts, then edge, aggregation and core switches. Move the receiver and watch the number of switches
+on the way.
+
+<FabricLab
+	fabric="fat"
+	traffic="pair"
+	from={0}
+	to={12}
+	title="One route through a small cluster network"
+	caption="Starts with the 16-host fat tree. Click a host to send to it. Dashed lines are other paths of the same length."
+/>
+
+Hosts 0 and 1 share an edge switch, so a packet passes 1 switch. Within a pod it is 3, and between pods 5.
+These are the 1, 3 and 5 switches that [Distributed Topology](/blog/distributed-topology/) uses to place
+groups of ranks. Between pods there are four equal paths, and the network must spread its traffic over all
+of them. That is hard in training, because a collective sends a few very large streams. Llama 3's
+library opened 16 streams between each pair of GPUs instead of one, so that there was more to spread.
+
+### Bisection bandwidth and oversubscription
+
+Cut the hosts into two equal halves, in the way that cuts the fewest links. The bandwidth of those links is
+the **bisection bandwidth**. It says how much one half can send to the other at once. If it equals
+what half of the hosts can send, the network has **full bisection bandwidth**.
+
+In a fat tree each pod has $k^2/4$ hosts and $k^2/4$ links to the core. Half the pods therefore have as many
+links up as hosts, and the bisection is full. For the 16-host tree that is 8 links for 8 hosts.
+
+Full bisection is expensive, so many clusters remove links at the top. The ratio of host bandwidth to
+upward bandwidth is the **oversubscription**. Llama 3's network had 3,072-GPU pods with full bisection inside, and
+1:7 oversubscription between pods. If every GPU sends to another pod at once, each one gets
+
+$$
+\frac{400\ \text{Gb/s}}{7} \approx 57\ \text{Gb/s} \approx 7\ \text{GB/s}.
+$$
+
+This is why the scheduler and the parallel layout have to know the network. Traffic that stays in a
+pod runs at 50 GB/s, and the same traffic across pods can fall to 7. In the next figure half of the core
+switches are gone, and every pod sends to the next one. All links above the pods carry twice what they can,
+so every host drops to half speed.
+
+<FabricLab
+	fabric="tapered"
+	traffic="next"
+	title="Link loads in an oversubscribed network"
+	caption="Starts with a 2:1 fat tree. Each link carries 1× in each direction. Loads assume perfect spreading over all equal paths."
+/>
+
+### The dragonfly
+
+In a fat tree every packet between pods climbs to a core switch and comes back, over two long cables. Long
+cables are optical, and Kim et al. found that cables dominate the cost of a large network. Their
+**dragonfly** removes the core layer. Switches form **groups**, every switch in a group is linked to every
+other, and the groups are linked directly to each other.
+
+Each switch has $p$ hosts, $a - 1$ links inside the group, and $h$ **global links** to other groups. Count
+the hosts when every pair of groups shares one global link:
+
+$$
+\begin{aligned}
+\text{global links per group} &= a h && a \text{ switches with } h \text{ each} \\
+\text{groups} &= a h + 1 && \text{one link to each other group, plus itself} \\
+\text{hosts} &= a p \,(a h + 1) && a p \text{ hosts in each group}
+\end{aligned}
+$$
+
+The paper balances the links with $a = 2p = 2h$. With $p = h = 16$ and $a = 32$, a switch needs
+$16 + 31 + 16 = 63$ ports and the network reaches $512 \times 513 = 262{,}656$ hosts. That is four times the fat
+tree of 64-port switches, and a packet passes at most 4 switches instead of 5.
+
+<FabricLab
+	fabric="fly"
+	traffic="next"
+	routing="minimal"
+	title="Link loads under uneven traffic"
+	caption="Starts with the paper's example dragonfly: 9 groups, 72 hosts, p = 2, a = 4, h = 2. Small dots are hosts, squares are switches."
+/>
+
+The price shows up when traffic is uneven. Here all 8 hosts of a group send to the next group, and only one
+link leads there. It is asked for 8 times its speed, so each host keeps $1/8 = 12.5\%$.
+
+The cure is a detour. Switch the routing to "via a third group", and each packet visits one of the 7 other groups on
+the way. Now count the load of one global link, from group $x$ to a group $y$ that is not its receiver:
+
+$$
+\begin{aligned}
+\text{first leg} &= \tfrac{8}{7} && \text{8 hosts of } x \text{ spread over 7 detours, one of them } y \\
+\text{second leg} &= \tfrac{8}{7} && \text{the group before } y \text{ sends } \tfrac{1}{7} \text{ of its traffic through } x \\
+\text{load} &= \tfrac{16}{7} \approx 2.29 && \text{add them} \\
+\text{speed kept} &= \tfrac{7}{16} \approx 44\% && \text{one over the load}
+\end{aligned}
+$$
+
+Every packet now uses two global links instead of one, so a detour can reach only about half speed, but that is
+far better than an eighth. Real dragonflies choose per packet: the short way when it is free, a detour
+when it is busy. For even traffic ("everyone to everyone") the short way already runs at full speed.
+
+| 16 to 72 hosts, as drawn | Fat tree | Fat tree, 2:1 | Dragonfly |
+| --- | ---: | ---: | ---: |
+| Most switches on a route | 5 | 5 | 4 |
+| Bisection, share of full | 100% | 50% | 50% |
+| Everyone to everyone | 100% | 63% | 100% |
+| Every pod to the next | 100% | 50% | 13%, or 44% with detours |
+
+The last two rows give the speed each host keeps.<Sidenote>Computed by adding up the load of every link, which the figure
+also does. The bisections were found by checking all host splits of the trees and, for the dragonfly, with an
+exact integer-programming solver: 18 links for 36 hosts.</Sidenote> The dragonfly's bisection is half of a full one, yet it
+carries even traffic at full speed. Bisection bandwidth describes the worst split, not the average day.
+
+### Keeping jobs close together
+
+The network only helps if the scheduler uses it. Slurm can be told the shape of the network. With its
+**block** topology, nodes belong to fixed groups, such as racks that share NVLink, and a job gets
+whole groups where it can. With its dragonfly setting, a job too big for one switch is spread over as
+many switches as possible instead, because that gives it more global links.
+
+Inside a pod, most designs also line up GPU $i$ of every node on the same switch, a **rail**. Collectives
+can then run almost entirely inside rails, as the
+[section on rails](/blog/collective-communication/#ring-order-and-rails) shows. Wang et al. argue that language-model training
+then barely needs the top layer, and estimate 38% to 77% lower network cost without it.
+
+## Storage
+
+Training needs storage for two very different jobs. Reading data is a trickle. Writing checkpoints is a flood.
+
+Take Llama 3 405B. It trained at about 2.7 million tokens per second
+([derived here](/blog/pretraining-loop/#from-mfu-to-tokens-per-day)). At 4 bytes per token, that is 11 MB/s for
+the whole cluster, which one disk can deliver. A checkpoint is another matter. Assume it stores each parameter and Adam's two
+averages in FP32:
+
+$$
+405 \times 10^9 \times (4 + 4 + 4)\ \text{bytes} = 4.86\ \text{TB}.
+$$
+
+Meta's storage for that run held 240 PB on 7,500 servers, and could take 2 TB/s steadily and 7 TB/s at its peak. The checkpoint then
+takes 2.4 s at the steady rate and 0.7 s at the peak. The report calls these bursts, which fill
+the storage network for a short time, a major challenge. So storage for training is sized for the bursts, not for the data.
+
+No single system is fast, large, shared and safe at once, so clusters keep several **tiers**:
+
+| Tier | Who sees it | Good for | Weak point |
+| --- | --- | --- | --- |
+| Memory and local SSD | one node | caches, container images, the first copy of a checkpoint | lost with the node |
+| Network file system | all nodes | home folders, code, small files | one server's bandwidth |
+| Parallel file system | all nodes | training data, checkpoints | cost, and trouble with many tiny files |
+| Object store | everyone, even other sites | raw data, archives | slow to start each read |
+
+A **parallel file system** such as Lustre splits each file over many servers, so bandwidth grows with the number of
+servers. DeepSeek reports 6.6 TiB/s of reads from 180 storage nodes with its own system, 3FS.
+
+Two tricks use the tiers together. MegaScale first copies the state from the GPU to the node's own memory, which takes several seconds, and
+training goes on while a background process writes it to the shared system. At restart, one GPU reads each
+piece and broadcasts it to the others that need the same one. With Llama 3's 128 data-parallel copies, reading
+the FP32 weights separately would move $128 \times 1.62 = 207$ TB, or 104 s at 2 TB/s. Reading them once takes under a second.
+
+## Testing before the first user
+
+### One bad node is enough
+
+Why test every node? Because a synchronous job runs at the speed of its slowest one. MegaScale found that about
+0.5% of its machines were noticeably slower than the rest. Suppose a share $q$ of nodes is slow and a job gets $n$
+nodes at random:
+
+$$
+\begin{aligned}
+P(\text{one node is fine}) &= 1 - q && \text{definition of } q \\
+P(\text{all } n \text{ are fine}) &= (1 - q)^n && \text{independent draws from a large cluster} \\
+P(\text{at least one is slow}) &= 1 - (1 - q)^n && \text{the opposite event}
+\end{aligned}
+$$
+
+<LineChart
+	x={() => Array.from({ length: 129 }, (_, i) => i * 8)}
+	series={[
+		{ name: "0.1% slow", fn: (n) => 100 * (1 - 0.999 ** n) },
+		{ name: "0.5% slow", fn: (n) => 100 * (1 - 0.995 ** n) },
+		{ name: "2% slow", fn: (n) => 100 * (1 - 0.98 ** n) },
+	]}
+	title="Chance that a job gets at least one slow node"
+	xLabel="nodes in the job"
+	yLabel="chance (%)"
+	height={300}
+/>
+
+With $q = 0.5\%$, a 16-node job meets a slow node 8% of the time, a 128-node job 47%, and a 1,024-node job
+99%. A fault that small jobs rarely notice is a certainty for the big one.
+
+### From one GPU to the whole cluster
+
+Bring-up tests go from small to large, so that a failure points at one part:
+
+| Step | Test | Compare with | Finds |
+| --- | --- | --- | --- |
+| One GPU | large matrix multiplies, checked for wrong results | the chip's peak FLOP/s | weak or overheating GPUs, silent errors |
+| One node | copies between GPUs, CPU and network cards | NVLink and PCIe rates | bad links, wrong slots |
+| Groups of nodes | all-reduce and all-to-all | the network card's rate | bad cables, wrong routing |
+| Storage | parallel reads and writes | the promised rate | slow servers, missing mounts |
+| Everything | a real training run, 1 node up to all | the same run elsewhere | what the parts hide from each other |
+
+Each test needs the right number to compare with. For a matrix multiply in FP16 on an H100, the peak is the number of
+cores times the work per clock times the tensor cores' top clock:
+
+$$
+132 \times 4{,}096 \times 1.83 \times 10^9\ \text{Hz} = 989\ \text{TFLOP/s}.
+$$
+
+The tensor cores stop at 1,830 MHz although the rest of the chip can reach 1,980. Using the higher clock would
+make a healthy GPU look 8% slow.
+
+For collectives, NVIDIA's `nccl-tests` prints **bus bandwidth**, which rescales the measured speed so it can be
+compared with a link. The course's log shows an all-reduce of 17.18 GB on 8 GPUs in 62.56 ms. Redo its arithmetic:
+
+$$
+\begin{aligned}
+\text{speed} &= \frac{17.18\ \text{GB}}{0.06256\ \text{s}} = 274.6\ \text{GB/s} && \text{size over time} \\
+\text{bus bandwidth} &= 274.6 \times \frac{2 \times (8 - 1)}{8} = 480.6\ \text{GB/s} && \text{all-reduce factor } \tfrac{2(n-1)}{n}
+\end{aligned}
+$$
+
+That is above the 450 GB/s an H100 can send. It is not an error. The factor assumes that GPUs pass the data to each
+other, and the sum may instead be computed inside the NVLink switches, which needs less traffic. So compare a
+node with its healthy twins first, and with the data sheet second.<Sidenote>The factor is derived in
+[How GPUs Talk](/blog/collective-communication/#algorithm-bandwidth-and-bus-bandwidth). The log does not say which algorithm
+ran, so in-switch reduction is my reading of a result above the link rate.</Sidenote>
+
+Testing does not end with bring-up. Meta's research clusters check nodes before and after each job and every five
+minutes in between. A failed serious check, such as an unreachable GPU, removes the node at once and restarts its job elsewhere. MegaScale runs a short
+version after each failure: loopback tests of the network cards, an all-to-all inside each node, then an
+all-reduce with neighbours under the same switch.
+
+## What the GPU counters say
+
+Once users arrive, the cluster is watched through **DCGM** (Data Center GPU Manager), NVIDIA's monitoring
+service. It reads counters in the chip at regular intervals, with no change to the user's code.
+
+The best-known counter is also the least useful. **GPU utilisation** is the share of time in which at least one
+kernel was running. It does not ask how much of the chip the kernel used. A GPU that spins while it waits for a
+slow neighbour is "100% utilised". The profiling counters look inside:
+
+| Counter | Share of cycles in which |
+| --- | --- |
+| GPU utilisation | any kernel was running (a share of time) |
+| SM active | a core had at least one warp (group of 32 threads) |
+| Tensor active | the matrix units were working |
+| Memory active | the memory interface was sending or receiving |
+
+In DCGM these are the fields `GPU_UTIL`, `SM_ACTIVE`, `PIPE_TENSOR_ACTIVE` and `DRAM_ACTIVE`, each behind a longer prefix.
+The current source treats them as old names and prefers forms like `TENSOR_UTIL_RATIO`.
+
+Here is one training step split into four phases. The values are made up to be plausible, and the last row is their
+average weighted by time. Compare the first column with the third.
+
+<HeatTable
+	head={["Phase", "GPU util", "SM active", "Tensor active", "Memory active"]}
+	rows={counterRows}
+	title="Four phases of a step, as the counters see them"
+	caption="Illustrative values. The last row is computed from the four above."
+/>
+
+Check one entry: tensor active is $0.55 \times 0.75 + 0.15 \times 0.02 = 0.4155$, the 42% in the last row. GPU utilisation is 100%
+throughout and hides everything. The pattern of the others names the phase:
+
+- **High tensor:** useful matrix work.
+- **High memory, low tensor:** kernels limited by memory, the left side of the [roofline](/blog/transformer-roofline/).
+- **Low everything, utilisation at 100%:** waiting for the network or for another rank.
+
+### Utilisation without asking the user
+
+MFU, the model's FLOPs over the chip's peak, needs someone to count the model's FLOPs. An operator with hundreds of
+different jobs cannot. NVIDIA's fleet team estimates it from two counters. Start from FLOP/s and split it into a part per cycle and a part per second:
+
+$$
+\begin{aligned}
+\frac{\text{FLOP/s}}{\text{peak FLOP/s}}
+&= \frac{\text{FLOPs per cycle} \times f}{\text{peak FLOPs per cycle} \times f_{\max}} && \text{rate = work per cycle × clock } f \\
+&= \frac{\text{FLOPs per cycle}}{\text{peak FLOPs per cycle}} \cdot \frac{f}{f_{\max}} && \text{group the factors} \\
+&\approx \text{tensor active} \cdot \frac{f}{f_{\max}} && \text{busy matrix units run near their peak}
+\end{aligned}
+$$
+
+The $\approx$ drops two things: the FLOPs done outside the matrix units, which are under 1% in a transformer, and the padding that
+fills up incomplete tiles, which adds a few percent. The paper calls the result **tensor FLOP utilisation** (TFU), earlier
+"overall FLOP utilisation" (OFU). For the step above at 1,600 MHz it is $0.4155 \times 1600/1830 = 36\%$.
+
+On 608 production jobs the average TFU was 25.0%, against an average MFU of 25.1%. Single jobs could differ a lot, and some of the gaps
+were bugs in the reported MFU. One job claimed 54% while the counters said 26%, because the framework counted its experts
+about three times too large. Another job reached 2.5 times its utilisation once the counters had led to a forgotten debug flag.
+
+Counters become useful when they carry a job's name. The `dcgm-exporter` can read a folder with one file per
+GPU that holds the current job's number. The scheduler writes the file before a job starts and clears it afterwards, and
+every measurement gets a `hpc_job` label.
+
+## When a job dies
+
+### Find the first event, not the loudest
+
+A user sees one line: the job failed. Was it the code, the framework, the network or a GPU? Deciding this is
+**failure attribution**. It is hard because one fault makes every rank complain. Step through an example and watch which
+machine speaks first.
+
+<SequenceSteps
+	participants={failureParticipants}
+	messages={failureMessages}
+	title="One dead GPU, seen from four places"
+/>
+
+The loudest message is the timeout, and it comes from healthy GPUs. Meta's team makes the same point: a rank that
+times out may be fine, while another one never started the operation, perhaps because it was still loading data. So
+the rule is to collect the logs of all the job's nodes, sort them by time, and ask which event came first and can explain the rest. This
+only works if the clocks agree and every line carries its job and node.
+
+On the GPU side the key evidence is the **Xid**, the driver's numbered error. Some that Cui et al. counted on the
+Delta supercomputer:
+
+| Xid | Meaning | What it takes to recover |
+| ---: | --- | --- |
+| 48 | two flipped bits in one memory word, not correctable | reset the GPU or reboot |
+| 63, 64 | a bad memory row was replaced, or could not be | reset the GPU |
+| 74 | NVLink error | reset, or a technician |
+| 79 | the GPU fell off the PCIe bus | reset, or a technician |
+| 119, 120 | the GPU's own system processor failed | reset, or a technician |
+
+Apart from NVLink and memory-management errors, nearly every job that met one of these errors died.
+
+### What breaks
+
+Llama 3's report classifies 419 unexpected interruptions in 54 days on 16,384 GPUs. It puts about 78% down to confirmed or
+suspected hardware. The largest groups were whole-GPU faults (148), GPU memory (72), software bugs (54) and network switches or cables
+(35).<Sidenote>The counts in the report's Table 5 add up to 419, but 148 of 419 is 35.3%, not the 30.1% printed beside it. I
+use the counts.</Sidenote> Only 7 were left unexplained. That is a sign of a well-run cluster.
+
+Some nodes fail again and again without tripping a check. Meta calls them **lemon nodes** and finds them from history: repair
+tickets, distinct Xids, and how often jobs died on them. Removing 40 such nodes, under 2% of each cluster, came with a drop in failures of large jobs from 14% to 4%.
+
+## How often a big job is interrupted
+
+### From one node to many
+
+Let one node stop its job $\lambda$ times per day on average, at random moments that do not depend on the past. The
+chance that it survives a time $t$ is then $e^{-\lambda t}$. A job on $n$ nodes survives only if all of them do:
+
+$$
+\begin{aligned}
+P(\text{job survives } t) &= \left(e^{-\lambda t}\right)^n && \text{nodes fail independently} \\
+&= e^{-n\lambda t} && \text{multiply the exponents}
+\end{aligned}
+$$
+
+This is the same law with the rate $n\lambda$. Failure rates add up. The mean time between interruptions is the area under the survival curve:
+
+$$
+\tau = \int_0^\infty e^{-n \lambda t}\,dt = \left[-\frac{e^{-n\lambda t}}{n\lambda}\right]_0^\infty = \frac{1}{n \lambda}
+$$
+
+Twice the nodes, half the time. The rate is easiest to read per 1,000 node-days, and it can be measured by dividing interruptions by node-days. For Llama 3, assuming all
+2,048 nodes ran throughout, it is
+
+$$
+\lambda = \frac{419}{2{,}048 \times 54\ \text{node-days}} = 3.79 \text{ per 1,000 node-days}, \qquad
+\tau = \frac{1{,}000}{2{,}048 \times 3.79}\ \text{days} = 3.09\ \text{h}.
+$$
+
+One node on its own would run for $1{,}000 / 3.79 = 264$ days. Here are three measured rates and what they
+predict:
+
+| Cluster | Failures per 1,000 node-days | 128 nodes | 2,048 nodes | 16,384 nodes |
+| --- | ---: | ---: | ---: | ---: |
+| Meta RSC-1 (A100) | 6.50 | 28.8 h | 1.8 h | 14 min |
+| Llama 3 (H100) | 3.79 | 49.5 h | 3.1 h | 23 min |
+| Meta RSC-2 (A100) | 2.34 | 80.1 h | 5.0 h | 38 min |
+
+The 1.8 hours and 14 minutes match the projections Meta published for 16,384 and 131,072 GPUs.<Sidenote>One number in that paper does
+not fit its own line: it gives 7.9 hours for 1,024-GPU jobs, where the fitted rate predicts 28.8. The fit is made on jobs above 128 GPUs.</Sidenote>
+The rates do not count the same things. Meta's two count node failures, Llama 3's counts every unexpected stop, software bugs included. Compare clusters only with the same definition.
+
+### Interruptions per GPU-hour
+
+Operators often quote the **mean time between interruptions** (MTBI) in GPU-hours, so that jobs of all sizes can be added:
+
+$$
+M = \frac{\text{GPU-hours used by jobs}}{\text{jobs ended by infrastructure}}
+$$
+
+A job on $G$ GPUs uses $G$ GPU-hours per hour, so it meets an interruption every $M / G$ hours. Llama 3's run gives $M = 16{,}384 \times 1{,}296 / 419 = 50{,}677$ GPU-hours. A 512-GPU job on that cluster could expect 99 quiet hours.
+
+Unexplained failures make this number look better than it is. Suppose $H$ jobs really died of hardware, and a share $u$ of them was filed as "unknown":
+
+$$
+M_\text{reported} = \frac{\text{GPU-hours}}{H (1 - u)} = \frac{M_\text{true}}{1 - u}
+$$
+
+With $u = 30\%$ the cluster looks 43% more reliable than it is. So publish the share of unknowns beside the MTBI.
+
+## Goodput
+
+### A product of three fractions
+
+Google's fleet team measures a cluster with **ML productivity goodput**. Follow the GPU time $C$ that the cluster
+offers through three stages:
+
+- $A$: time in which a job held **all** of the GPUs it needs;
+- $S$: the part of $A$ spent on training that reached a checkpoint;
+- $I$: the time the same training would have taken at the chip's peak FLOP/s.
+
+What we want is $I / C$: ideal time over time paid for. Multiply and divide by the stages in between:
+
+$$
+\begin{aligned}
+\frac{I}{C} &= \frac{A}{C} \cdot \frac{I}{A} && \text{multiply by } A/A \\
+&= \underbrace{\frac{A}{C}}_{\text{scheduling}} \cdot \underbrace{\frac{S}{A}}_{\text{runtime}} \cdot \underbrace{\frac{I}{S}}_{\text{program}} && \text{multiply by } S/S
+\end{aligned}
+$$
+
+Nothing is approximated. The product works because each fraction's denominator is the numerator of the one before. That
+is also the trap: three numbers from three dashboards multiply only if they are defined this way.
+
+| Factor | Question | What lowers it |
+| --- | --- | --- |
+| **Scheduling goodput** | Do jobs have their GPUs? | empty or broken nodes, jobs waiting for a full set |
+| **Runtime goodput** | Is training time kept? | restarts, lost steps, slow start-up, checkpoint pauses |
+| **Program goodput** | Is each step fast? | communication, memory-bound kernels |
+
+Operators own the first factor, share the second with the training framework, and leave most of the third to the people who write models and kernels.
+
+Program goodput is close to MFU. Time spent waiting for a slow rank lowers it too, so a bad node can hide in a number that looks like the
+user's fault.<Sidenote>Some teams define scheduling goodput per job instead, as running time over running plus waiting time. That tells how a user
+experiences the queue, but it does not multiply into the fleet's goodput.</Sidenote>
+
+For a whole cluster, add up the times before dividing. Suppose job A used 1,000 GPU-hours and kept 900, and job B used 200 and kept
+100. Runtime goodput is $(900 + 100)/(1{,}000 + 200) = 83\%$. Averaging 90% and 50% would give 70%, as if both jobs were equally large.
+
+### Runtime goodput from failures
+
+Runtime goodput can be predicted. Let a job write a checkpoint after every $\Delta$ minutes of training, pausing $\delta$ minutes each time. Failures
+come every $\tau$ minutes on average, and it takes $R$ minutes until training runs again. In a long time $T$:
+
+$$
+\begin{aligned}
+\text{failures} &= \frac{T}{\tau} && \text{definition of } \tau \\
+\text{time lost} &\approx \frac{T}{\tau}\left(R + \frac{\Delta}{2}\right) && \text{recovery, plus half an interval of work on average} \\
+\text{time left} &= T\left(1 - \frac{R + \Delta/2}{\tau}\right) && \text{subtract from } T \\
+\text{share of it training} &= \frac{\Delta}{\Delta + \delta} && \text{each cycle trains } \Delta \text{ and writes } \delta \\
+\frac{S}{A} &\approx \frac{1 - (R + \Delta/2)/\tau}{1 + \delta/\Delta} && \text{multiply, divide top and bottom by } \Delta
+\end{aligned}
+$$
+
+The $\approx$ treats a failure as landing in the middle of an interval and ignores failures during recovery. Both are fine while $R + \Delta/2$ is much smaller than
+$\tau$. This matches the formula Meta uses. The
+[pre-training loop post](/blog/pretraining-loop/#the-best-interval) finds the best $\Delta$ for this trade, close to $\sqrt{2\delta\tau}$. Recovery time does
+not change the best interval much, but it costs goodput directly.
+
+For huge jobs the approximation breaks down, and can even go below zero. The figure uses the exact result for random failures:
+
+<details>
+<summary>The exact formula</summary>
+
+Write $\lambda = 1/\tau$ for the job's failure rate. Let $E(x)$ be the average time until $x$ minutes pass without a failure, starting over after each one. A try succeeds with probability $e^{-\lambda x}$. The time a try lasts, failed or not, averages
+
+$$
+\int_0^x e^{-\lambda t}\,dt = \frac{1 - e^{-\lambda x}}{\lambda}.
+$$
+
+A try fails with probability $1 - e^{-\lambda x}$, and then everything starts again:
+
+$$
+\begin{aligned}
+E(x) &= \frac{1 - e^{-\lambda x}}{\lambda} + (1 - e^{-\lambda x})\,E(x) && \text{one try, then maybe start over} \\
+e^{-\lambda x} E(x) &= \frac{1 - e^{-\lambda x}}{\lambda} && \text{collect } E(x) \\
+E(x) &= \frac{e^{\lambda x} - 1}{\lambda} && \text{multiply by } e^{\lambda x}
+\end{aligned}
+$$
+
+Now let $s = \Delta + \delta$ be one cycle. The first try starts training at once. After a failure the job needs $R + s$ minutes without another one:
+
+$$
+\begin{aligned}
+T_\text{cycle} &= \frac{1 - e^{-\lambda s}}{\lambda} + (1 - e^{-\lambda s})\,E(R + s) && \text{first try, then tries with recovery} \\
+&= \frac{1 - e^{-\lambda s}}{\lambda}\left(1 + e^{\lambda(R + s)} - 1\right) && \text{insert } E(R + s) \\
+&= \frac{(1 - e^{-\lambda s})\, e^{\lambda s}\, e^{\lambda R}}{\lambda} && \text{split the exponent} \\
+&= \frac{e^{\lambda R}\,(e^{\lambda s} - 1)}{\lambda} && \text{multiply out}
+\end{aligned}
+$$
+
+Each cycle saves $\Delta$ minutes of training, so runtime goodput is $\Delta / T_\text{cycle}$. A simulation of 400,000 cycles agrees to within 0.1 percentage points for three
+settings.
+
+</details>
+
+### Worked example: 16,384 GPUs
+
+Take 2,048 nodes with Llama 3's failure rate, so $\tau = 3.09\ \text{h} = 185.6$ minutes. The other values are my assumptions: a checkpoint every 15 minutes that pauses training for 10 s, and 10 minutes to recover.
+
+$$
+\begin{aligned}
+1 - \frac{10 + 7.5}{185.6} &= 0.906 && \text{time not lost to failures} \\
+1 + \frac{10\ \text{s}}{900\ \text{s}} &= 1.011 && \text{cost of writing} \\
+\frac{S}{A} &\approx \frac{0.906}{1.011} = 0.896 && \text{the exact formula gives } 0.899
+\end{aligned}
+$$
+
+That fits the "higher than 90%" effective training time Llama 3 reports. With 95% scheduling goodput (assumed) and 41% program goodput (Llama 3's MFU), the cluster reaches $0.95 \times 0.899 \times 0.41 = 35.0\%$.
+Each bar below shows what the stage above it lost.
+
+<GoodputLab
+	nodes={2048}
+	rate={3.79}
+	interval={15}
+	pause={10}
+	recovery={10}
+	scheduling={0.95}
+	program={0.41}
+	title="Where the GPU time of a 16,384-GPU cluster goes"
+	caption="One job on all nodes, exact formula. Shares are of all GPU time. Move the nodes slider to see failures take over."
+/>
+
+Now change one thing at a time. The table starts from the same settings:
+
+| Change | Runtime goodput | Cluster goodput | Gain |
+| --- | ---: | ---: | ---: |
+| None | 89.9% | 35.0% | |
+| Best checkpoint interval (7.8 min) | 90.8% | 35.4% | +1.0% |
+| Recover in 5 minutes instead of 10 | 92.4% | 36.0% | +2.7% |
+| Half the failures | 94.3% | 36.7% | +4.9% |
+| No idle nodes | 89.9% | 36.9% | +5.3% |
+| Steps 10% faster | 89.9% | 38.5% | +10.0% |
+
+Gains multiply, so 10% faster steps give 10% more work whatever the other factors are. At this size the program has the most room. At eight times the
+nodes the picture flips: $\tau$ drops to 23 minutes, and the same settings keep only 45.5% of the training time. Then faster recovery and fewer failures come first.
+
+## Exercises
+
+**1. (Compute it.)** A cluster uses 32-port switches. How many hosts can a full three-layer fat tree connect? How many can a dragonfly with $p = h = 8$ and $a = 16$?
+
+<details>
+<summary>Answer</summary>
+
+The fat tree connects $32^3/4 = 8{,}192$ hosts. The dragonfly connects $16 \times 8 \times (16 \times 8 + 1) = 128 \times 129 = 16{,}512$, and a switch uses $8 + 15 + 8 = 31$ ports.
+
+</details>
+
+**2. (Prove it.)** Two kinds of fault stop a node independently, with rates $\lambda_1$ and $\lambda_2$. Show that the mean time between interruptions is $1/(\lambda_1 + \lambda_2)$. What does halving $\lambda_1$ give when $\lambda_1 = \lambda_2$?
+
+<details>
+<summary>Answer</summary>
+
+The node survives a time $t$ if neither fault happens: $e^{-\lambda_1 t} \cdot e^{-\lambda_2 t} = e^{-(\lambda_1 + \lambda_2)t}$. The area under this curve is $1/(\lambda_1 + \lambda_2)$. With both rates equal to $\lambda$, the time is $1/(2\lambda)$. Halving one gives $1/(1.5\lambda)$, which is 33% longer and not twice as long.
+
+</details>
+
+**3. (Explain it.)** A job shows 100% GPU utilisation, 20% SM active and almost no tensor activity on every GPU except one. That one shows 90% SM active. What is happening?
+
+<details>
+<summary>Answer</summary>
+
+All the others are waiting inside a collective, which keeps a kernel on the GPU and the utilisation at 100%. The odd one is still computing, so it is the slow rank. Check its clock, temperature and Xids, and whether it was given more work than the others.
+
+</details>
+
+## Summary
+
+- **Networks.** A fat tree of $k$-port switches joins $k^3/4$ hosts with full bisection bandwidth. A dragonfly reaches more hosts with fewer long cables, and needs detours when traffic is uneven. Oversubscription makes placement matter.
+- **Storage and tests.** Checkpoint bursts set the size of the storage, not the training data. Test from one GPU up to the whole cluster, because a large job will meet every bad node.
+- **Counters.** GPU utilisation only says that a kernel was running. Tensor activity times the clock ratio estimates MFU for any job.
+- **Failures.** Rates add up, so a job on $n$ nodes runs $1/(n\lambda)$ between interruptions. Find the cause by looking for the first event, and keep the share of unknowns small.
+- **Goodput** is scheduling × runtime × program goodput. Each factor has its own cause and owner, and which one to improve first depends on the size of the job.
+
+## References
+
+- Nightingale and Smith (2026). *Building AI/HPC Systems for Pre-Training*, lecture 11 of Berkeley's [Scalable AI](https://scalable-ai.eecs.berkeley.edu/F2026/). Choice of topics and the all-reduce log.
+- Al-Fares, Loukissas and Vahdat (2008). *A Scalable, Commodity Data Center Network Architecture*. SIGCOMM. §2.2 (fat tree).
+- Kim, Dally, Scott and Abts (2008). [*Technology-Driven, Highly-Scalable Dragonfly Topology*](https://research.google.com/pubs/archive/34926.pdf). ISCA. §3.1 and Fig. 5 (topology), §4.2 (worst-case traffic).
+- Wang et al. (2023). *Rail-only: A Low-Cost High-Performance Network for Training LLMs with Trillion Parameters*. [arXiv:2307.12169](https://arxiv.org/abs/2307.12169).
+- SchedMD. [*Slurm Topology Guide*](https://slurm.schedmd.com/topology.html), block topology and dragonfly setting.
+- Llama Team, Meta (2024). *The Llama 3 Herd of Models*. [arXiv:2407.21783](https://arxiv.org/abs/2407.21783). §3.3.1 (network, storage), §3.3.4 and Table 5 (interruptions).
+- Jiang et al. (2024). *MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs*. [arXiv:2402.15627](https://arxiv.org/abs/2402.15627). §4.3, §4.4, §5.1.
+- Kokolis et al. (2024). *Revisiting Reliability in Large-Scale Machine Learning Research Clusters*. [arXiv:2410.21680](https://arxiv.org/abs/2410.21680). Health checks, failure rates (Fig. 7), expected training-time ratio (Eq. 2), lemon nodes.
+- Cui et al. (2025). *Story of Two GPUs: Characterizing the Resilience of Hopper H100 and Ampere A100 GPUs*. [arXiv:2503.11901](https://arxiv.org/abs/2503.11901). Table 1 (Xid errors).
+- Pedersen et al. (2026). *Instant GPU Efficiency Visibility at Fleet Scale*. [arXiv:2605.20799](https://arxiv.org/abs/2605.20799). Tensor FLOP utilisation.
+- Wongpanich et al. (2025). *Machine Learning Fleet Efficiency: Analyzing and Optimizing Large-Scale Google TPU Systems with ML Productivity Goodput*. [arXiv:2502.06982](https://arxiv.org/abs/2502.06982). §4.2.
+- NVIDIA. [`dcgm_fields.h`](https://github.com/NVIDIA/DCGM/blob/1af5aebcfd6ba86c99088ef3d3cb3c8041b36c54/dcgmlib/dcgm_fields.h) (counter definitions), [`nvml.h`](https://github.com/NVIDIA/go-nvml/blob/d8926450596cd05419bc23354cccea439d663680/gen/nvml/nvml.h) (GPU utilisation), [`hpc.go`](https://github.com/NVIDIA/dcgm-exporter/blob/517dd340bea6a7af9688a0f39992b203aec21bfe/internal/pkg/transformation/hpc.go) (job labels), [`PERFORMANCE.md`](https://github.com/NVIDIA/nccl-tests/blob/2aba2b06a8a90ef2d2c57daf5672c37889182b9c/doc/PERFORMANCE.md) (bus bandwidth).
+- DeepSeek. [3FS README](https://github.com/deepseek-ai/3FS/blob/660f87dc04147f917dbcef58a751c99190271ff4/README.md) (read throughput).
