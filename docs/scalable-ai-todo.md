@@ -100,7 +100,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 
 ## 2. Edits to strong posts
 
-- [ ] **E2. `grouped-query-and-multi-head-latent-attention`** (L4). Add KV-cache bytes at a context
+- [~] **E2. `grouped-query-and-multi-head-latent-attention`** (claimed 2027-01-02 06:27 UTC) (L4). Add KV-cache bytes at a context
   of 128k for MHA, GQA, MQA and MLA side by side, and the reconstruction compute MLA pays for the
   bandwidth it saves.
 - [ ] **E4. `zero-and-fsdp`** (L5). Expand bucketing and overlap with a timeline, add gradient
