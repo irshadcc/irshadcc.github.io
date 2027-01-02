@@ -1,0 +1,340 @@
+---
+// Every operation of one Llama-style decoder block on an H100's roofline: numbered points at
+// (FLOPs per byte, best FLOP/s), with a table of FLOPs, bytes, compute time, memory time and share
+// of the block's time. Controls: full pass (training forward, prefill) or decode step, attention
+// that keeps its scores on the chip or stores them in HBM, and batch, length and width. Hover or
+// focus a row to find its point. Model in rooflineModel.ts, drawing in rooflineDraw.ts.
+// Usage in .mdx:
+//   <TransformerRoofline batch={1} length={8192} />
+//   <TransformerRoofline phase="decode" batch={32} length={8192} />
+import "../sampling/sampling.css";
+import { HEIGHT, drawRoofline, readout, tableRows } from "./rooflineDraw";
+import { H100, type Workload, blockOfWidth, blockTime } from "./rooflineModel";
+
+interface Props {
+	phase?: "full" | "decode";
+	attention?: "fused" | "stored";
+	/** Sequences: a power of two up to 1024. */
+	batch?: number;
+	/** Tokens per sequence: a power of two, 64 to 131072. */
+	length?: number;
+	/** Model width: one of 1024, 2048, 4096, 8192, 16384. */
+	width?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	phase = "full",
+	attention = "fused",
+	batch = 1,
+	length = 8192,
+	width = 4096,
+	title,
+	caption,
+} = Astro.props;
+const block = blockOfWidth(width);
+const work: Workload = { phase, batch, length, attention };
+const b = blockTime(block, work);
+const read = readout(block, work, b);
+const W = 640;
+const fmt = (v: number) => v.toLocaleString("en-US");
+---
+
+<figure class="smp-fig rf">
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-controls rf-top">
+		<label
+			>pass
+			<select name="phase">
+				<option value="full" selected={phase === "full"}>training forward / prefill</option>
+				<option value="decode" selected={phase === "decode"}>decode, one token each</option>
+			</select>
+		</label>
+		<label
+			>attention
+			<select name="attention" disabled={phase === "decode"}>
+				<option value="fused" selected={attention === "fused"}>scores stay on chip</option>
+				<option value="stored" selected={attention === "stored"}>scores stored in HBM</option>
+			</select>
+		</label>
+	</div>
+	<div class="smp-controls">
+		<label class="smp-slider"
+			>sequences <input name="batch" type="range" min="0" max="10" step="1" value={Math.log2(batch)} />
+			<strong data-out="batch">{fmt(batch)}</strong>
+		</label>
+		<label class="smp-slider"
+			><span data-out="lengthName">{phase === "decode" ? "cached tokens" : "length"}</span>
+			<input name="length" type="range" min="6" max="17" step="1" value={Math.log2(length)} />
+			<strong data-out="length">{fmt(length)}</strong>
+		</label>
+		<label class="smp-slider"
+			>width D <input name="width" type="range" min="10" max="14" step="1" value={Math.log2(width)} />
+			<strong data-out="width">{fmt(width)}</strong>
+		</label>
+	</div>
+	<div class="smp-legend rf-legend">
+		<span><i class="dot k-weights"></i>multiplies by weights</span>
+		<span><i class="dot k-attention"></i>attention</span>
+		<span><i class="dot k-glue"></i>elementwise and reductions</span>
+	</div>
+	<svg
+		class="smp-svg rf-svg"
+		viewBox={`0 0 ${W} ${HEIGHT}`}
+		style={`height:${HEIGHT}px`}
+		role="img"
+		aria-label="Roofline of an H100 with the operations of one transformer block"
+		set:html={drawRoofline(b.ops, H100, W)}
+	/>
+	<div class="smp-metrics" aria-live="polite">
+		<div><span>best time, this block</span><strong data-out="time">{read.time}</strong></div>
+		<div><span>best possible MFU</span><strong data-out="ceiling">{read.ceiling}</strong></div>
+		<div><span>time that is memory-bound</span><strong data-out="memory">{read.memory}</strong></div>
+		<div><span data-out="extraName">{read.extraName}</span><strong data-out="extra">{read.extra}</strong></div>
+	</div>
+	<div class="rf-scroll">
+		<table class="rf-table">
+			<thead>
+				<tr>
+					<th>operation</th><th class="rf-wide">FLOPs</th><th class="rf-wide">bytes</th><th>FLOP / byte</th>
+					<th>compute</th><th>memory</th><th>share of time</th>
+				</tr>
+			</thead>
+			<tbody set:html={tableRows(b)} />
+		</table>
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { drawRoofline, HEIGHT, readout, tableRows } from "./rooflineDraw";
+	import { H100, type Workload, blockOfWidth, blockTime } from "./rooflineModel";
+
+	for (const fig of document.querySelectorAll<HTMLElement>(".rf")) {
+		const svg = fig.querySelector<SVGSVGElement>(".rf-svg");
+		const body = fig.querySelector<HTMLElement>("tbody");
+		const input = (n: string) => fig.querySelector<HTMLInputElement | HTMLSelectElement>(`[name=${n}]`);
+		if (!svg || !body) continue;
+		const out = (n: string, s: string) => {
+			const e = fig.querySelector(`[data-out=${n}]`);
+			if (e) e.textContent = s;
+		};
+		const value = (n: string) => 2 ** Number(input(n)?.value ?? 0);
+		const mark = (id: string | undefined) => {
+			for (const e of fig.querySelectorAll<HTMLElement>("[data-id]"))
+				e.classList.toggle("on", id !== undefined && e.dataset.id === id);
+			fig.classList.toggle("rf-picking", id !== undefined);
+		};
+		const draw = () => {
+			const phase = input("phase")?.value as Workload["phase"];
+			const work: Workload = {
+				phase,
+				batch: value("batch"),
+				length: value("length"),
+				attention: input("attention")?.value as Workload["attention"],
+			};
+			const block = blockOfWidth(value("width"));
+			const b = blockTime(block, work);
+			const width = Math.max(300, svg.clientWidth || 640);
+			svg.setAttribute("viewBox", `0 0 ${width} ${HEIGHT}`);
+			svg.innerHTML = drawRoofline(b.ops, H100, width);
+			body.innerHTML = tableRows(b);
+			for (const [k, v] of Object.entries(readout(block, work, b))) out(k, v);
+			out("batch", work.batch.toLocaleString("en-US"));
+			out("length", work.length.toLocaleString("en-US"));
+			out("width", block.width.toLocaleString("en-US"));
+			out("lengthName", phase === "decode" ? "cached tokens" : "length");
+			const att = input("attention");
+			if (att) att.disabled = phase === "decode";
+			mark(undefined);
+		};
+		for (const n of ["phase", "attention", "batch", "length", "width"]) input(n)?.addEventListener("input", draw);
+		const idOf = (e: Event) =>
+			e.target instanceof Element ? e.target.closest<HTMLElement>("[data-id]")?.dataset.id : undefined;
+		for (const area of [svg, body]) {
+			area.addEventListener("pointerover", (e) => mark(idOf(e)));
+			area.addEventListener("pointerleave", () => mark(undefined));
+		}
+		body.addEventListener("focusin", (e) => mark(idOf(e)));
+		body.addEventListener("focusout", () => mark(undefined));
+		let last = 0;
+		new ResizeObserver(() => {
+			if (Math.abs(svg.clientWidth - last) < 1) return;
+			last = svg.clientWidth;
+			draw();
+		}).observe(svg);
+	}
+</script>
+
+<style is:global>
+	.rf {
+		--rf-weights: #2a78d6;
+		--rf-attention: #eb6834;
+		--rf-glue: #1baf7a;
+	}
+	@media (prefers-color-scheme: dark) {
+		.rf {
+			--rf-weights: #3987e5;
+			--rf-attention: #d95926;
+			--rf-glue: #199e70;
+		}
+	}
+	.rf .k-weights {
+		--c: var(--rf-weights);
+	}
+	.rf .k-attention {
+		--c: var(--rf-attention);
+	}
+	.rf .k-glue {
+		--c: var(--rf-glue);
+	}
+	.rf .rf-top {
+		margin-top: 0;
+	}
+	.rf .rf-legend {
+		margin-top: 0.7rem;
+	}
+	.rf .rf-legend i {
+		background: var(--c);
+	}
+	.rf-zone {
+		fill: var(--smp-shade);
+		opacity: 0.55;
+	}
+	.rf-grid {
+		stroke: var(--faint);
+		stroke-width: 0.6;
+	}
+	.rf-tick,
+	.rf-note,
+	.rf-name {
+		fill: var(--muted);
+		font-size: 11px;
+	}
+	.rf-note {
+		paint-order: stroke;
+		stroke: var(--bg);
+		stroke-width: 3px;
+	}
+	.rf-knee,
+	.rf-vector {
+		stroke: var(--muted);
+		stroke-width: 1.2;
+		stroke-dasharray: 4 3;
+	}
+	.rf-roof {
+		fill: none;
+		stroke: var(--text);
+		stroke-width: 2;
+		stroke-linejoin: round;
+	}
+	.rf-op line {
+		stroke: var(--c);
+		stroke-width: 1;
+		opacity: 0.6;
+	}
+	.rf-op circle {
+		fill: var(--c);
+		stroke: var(--bg);
+		stroke-width: 1.2;
+	}
+	.rf-op text {
+		fill: #fff;
+		font-size: 10px;
+		font-weight: 600;
+	}
+	.rf-picking .rf-op:not(.on) {
+		opacity: 0.25;
+	}
+	.rf-scroll {
+		overflow-x: auto;
+	}
+	.rf .rf-table {
+		width: 100%;
+		margin: 0.7rem 0 0;
+		border-collapse: collapse;
+		font: 0.78rem / 1.4 var(--sans);
+		font-variant-numeric: tabular-nums;
+	}
+	.rf .rf-table th,
+	.rf .rf-table td {
+		padding: 0.22rem 0.4rem;
+		border: 0;
+		border-bottom: 1px solid var(--faint);
+		text-align: right;
+		white-space: nowrap;
+	}
+	.rf .rf-table th:first-child {
+		padding-left: 0;
+		text-align: left;
+		white-space: normal;
+	}
+	.rf .rf-table thead th {
+		color: var(--muted);
+		font-weight: 500;
+	}
+	.rf .rf-table tbody th {
+		color: var(--text);
+		font-weight: 500;
+	}
+	.rf .rf-table tbody td {
+		color: var(--muted);
+	}
+	.rf .rf-table td.rf-slow {
+		color: var(--text);
+		font-weight: 600;
+	}
+	.rf .rf-table tbody th i {
+		display: inline-block;
+		width: 1.25rem;
+		margin-right: 0.45rem;
+		border-radius: 50%;
+		background: var(--c);
+		color: #fff;
+		font-size: 0.68rem;
+		font-style: normal;
+		font-weight: 600;
+		line-height: 1.25rem;
+		text-align: center;
+	}
+	.rf .rf-table tr.on {
+		background: var(--smp-shade);
+	}
+	.rf .rf-table .rf-share {
+		position: relative;
+		min-width: 5.6rem;
+	}
+	.rf .rf-share b {
+		position: absolute;
+		top: 24%;
+		left: 0.4rem;
+		max-width: calc(100% - 0.8rem);
+		height: 52%;
+		border-radius: 0 3px 3px 0;
+		background: var(--c);
+		opacity: 0.35;
+	}
+	.rf .rf-share span {
+		position: relative;
+		color: var(--text);
+	}
+	@media (max-width: 620px) {
+		.rf .rf-wide {
+			display: none;
+		}
+		.rf .rf-table {
+			font-size: 0.72rem;
+		}
+		.rf .rf-table th,
+		.rf .rf-table td {
+			padding: 0.22rem 0.2rem;
+		}
+		.rf .rf-table .rf-share {
+			min-width: 3.4rem;
+		}
+		.rf .rf-table tbody th i {
+			margin-right: 0.25rem;
+		}
+	}
+</style>

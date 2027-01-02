@@ -1,13 +1,18 @@
 ---
 title: "Understanding Nvidia Nsight Compute (NCU) Metrics"
-description: "A guide to Nvidia Nsight Compute sections, metrics, and how to triage performance bottlenecks."
+description: "How to find out why GPU code is slow: pick the kernel with Nsight Systems, read its metrics, occupancy and roofline in Nsight Compute, and turn the numbers into a hypothesis you can test."
 date: 2026-10-04
+updated: 2027-01-02
 tags: [CUDA, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
 import IssueEfficiencyChart from "../../utils/gpu/IssueEfficiencyChart.astro";
+import LaunchGaps from "../../utils/gpu/LaunchGaps.astro";
 import OccupancyChart from "../../utils/gpu/OccupancyChart.astro";
+import { profiledRoofline } from "../../utils/gpu/profileFigures";
+import SmFill from "../../utils/gpu/SmFill.astro";
 import WarpAccessChart from "../../utils/gpu/WarpAccessChart.astro";
 
 ## Background
@@ -16,26 +21,87 @@ When writing CUDA kernels, you eventually hit a wall where the kernel is slow, b
 
 Profiling matters because hardware capabilities and theoretical costs often differ from achieved performance. Understanding where a kernel spends its time prevents aimless optimization and points you directly to the limiting factor.
 
-This post covers how to use Nsight Compute to profile a kernel, the key sections it provides, what the most important metrics mean, and how to improve them using the NCU triage flow.
+This post first uses **Nsight Systems** to find the kernel worth looking at. Then it covers Nsight Compute: the triage flow, memory and latency problems, occupancy and the two ways to lose it, and the roofline view. It ends by turning the numbers of three kernels into hypotheses you can test.
+
+## Two profilers, two questions
+
+Nsight Compute explains *one kernel*. Before you open it, you need to know which kernel matters, or whether kernels are the problem at all. That is the job of **Nsight Systems**, which records a timeline of the whole program: what the CPU does, when each kernel runs, and when the GPU has nothing to do.
+
+| Question | Tool | What you read |
+| --- | --- | --- |
+| Did the change help? | A clock | Step time, tokens per second |
+| Where does the time go? | Nsight Systems | Timeline, kernel list, gaps |
+| Why is this kernel slow? | Nsight Compute | Throughput, occupancy, stalls, roofline |
+
+The two measure differently, so their times for the same kernel can disagree. Nsight Compute runs kernels one at a time, holds the clocks steady, and repeats each kernel in several **passes**, because the GPU can only count a few things at once. Between passes it empties the caches. Nsight Systems watches the program once, as it runs.<Sidenote>These are the defaults in the 2026.4 [Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html), under "Workload Durations". NVIDIA's triage guide suggests investigating when the two durations differ by more than about 2×.</Sidenote>
+
+### Record a timeline
+
+Skip the warm-up and record a few steps. In PyTorch, call `torch.cuda.profiler.start()` and `stop()` around them:
+
+```bash
+nsys profile --capture-range=cudaProfilerApi --pytorch=functions-trace \
+  -o step python train.py
+nsys stats --report cuda_gpu_kern_sum step.nsys-rep   # time per kernel name
+nsys stats --report nvtx_gpu_proj_sum step.nsys-rep   # GPU time per named range
+nsys analyze --rule gpu_gaps step.nsys-rep            # long idle stretches
+```
+
+`--pytorch=functions-trace` adds named ranges (**NVTX** ranges) for forward, backward and optimizer steps, so you can tell which part of the model a kernel belongs to.
+
+Be careful with the first report. Its "Time" column is a share of the time *in kernels*, not of the step. A kernel at 40% in a program whose GPU is idle half the time is only 20% of what you wait for.
+
+### Look for gaps first
+
+The CPU launches kernels without waiting for them to finish, so a queue builds up and the GPU stays busy. This breaks when a kernel takes less time than its launch. If launching takes $c$ and the kernel takes $d$, then over a long run of $n$ kernels:
+
+$$
+\begin{aligned}
+T &\approx n \max(c, d)
+  && \text{the slower lane sets the pace} \\
+\text{GPU busy} &= \frac{nd}{T} \approx \min\!\left(1, \frac{d}{c}\right)
+  && \text{kernel time over total time}
+\end{aligned}
+$$
+
+The $\approx$ drops the first launch or the last kernel, which is small for large $n$.
+
+<LaunchGaps
+	kernel={4}
+	launch={10}
+	title="Twelve small kernels on a timeline"
+	caption="A model with made-up times, not a recorded trace. Fusing adds up the kernel times, so the GPU does the same work. Everything you gain comes from fewer launches."
+/>
+
+With 4 µs kernels and 10 µs launches the GPU is busy about 40% of the time. Fuse pairs, and the same work finishes in 68 µs instead of 124. Then make the kernels 20 µs long: fusing stops helping, because launches are hidden behind the running kernels.
+
+Nsight Compute does not show this when it profiles kernel by kernel. Each of these kernels may look perfect.
+
+### Then profile one kernel
+
+If the GPU is busy, take the kernel with the largest total time and profile one launch of it, after the warm-up:
+
+```bash
+ncu --set full --kernel-name regex:.*gemm.* \
+  --launch-skip 200 --launch-count 1 -o gemm python train.py
+```
+
+The default set of sections is `basic`. It contains SpeedOfLight and Occupancy, but not the scheduler statistics or a roofline. `detailed` adds the memory tables' chart and one roofline. Scheduler and stall data, and all the rooflines, need `full`.<Sidenote>Read from the section files and `ncu --list-sets` of version 2026.4.1. `--set roofline` collects only the SpeedOfLight rooflines and is faster than `full`.</Sidenote>
 
 ## The Triage Flow
 
 Nsight Compute presents many metrics, but the **SpeedOfLight** and **ComputeWorkloadAnalysis** sections form a straightforward triage flow.
 
-The first step is to look at `sm__throughput` (compute) and `dram__throughput` (memory).
-- If `dram__throughput` is high (e.g., >80%), the kernel is **Memory Bound**. You need to reduce memory accesses or improve their efficiency.
+The first step is to look at `sm__throughput` (compute) and `gpu__compute_memory_throughput` (memory: the busiest part of the L1, L2 and DRAM path). Both are percentages of the peak.
+- If memory throughput is high (e.g., >80%), the kernel is **Memory Bound**. The breakdown table names the busiest unit, which is often DRAM. You need to reduce memory accesses or improve their efficiency.
 - If `sm__throughput` is high, the kernel is **Compute Bound**. You need to reduce instructions or improve instruction-level parallelism.
-- If both are low, the kernel suffers from **Latency Bound** execution or **Poor Occupancy**.
-
-<Sidenote>
-Nsight Compute groups metrics into rules. The "Compute Triage" rule typically automates this initial check, highlighting whether you are memory or compute bound.
-</Sidenote>
+- If both are low (below 60%), the kernel suffers from **Latency Bound** execution or **Poor Occupancy**.<Sidenote>Nsight Compute ships rules that read the metrics for you. The "Bottleneck" rule (`SpeedOfLight.py` in the `sections` folder) automates this check. The 60% and 80% are its thresholds.</Sidenote>
 
 ## Memory Bound: Sectors and Wavefronts
 
-When `dram__throughput` is high, we inspect the **MemoryWorkloadAnalysis** section. A common issue here is uncoalesced memory access. 
+When memory throughput is high, we inspect the **MemoryWorkloadAnalysis** section. A common issue here is uncoalesced memory access. 
 
-Global memory is accessed in 32-byte sectors. If a **warp** (32 threads) reads scattered addresses, it might touch many sectors for a single request. NCU reports this as "Sectors/Req" (`l1tex__data_pipe_lsu_wavefronts_mac_shared_cmd_read`).
+Global memory is accessed in 32-byte sectors. If a **warp** (32 threads) reads scattered addresses, it might touch many sectors for a single request. NCU reports this as "Sectors/Req" in the memory tables.
 
 <WarpAccessChart type="global" bytes={4} />
 
@@ -64,6 +130,8 @@ To improve issue efficiency:
 - **Increase ILP**: Instruction-Level Parallelism gives each warp more independent instructions to run before waiting.
 - **Resolve Stalls**: Look at the `stall_reasons` metrics. For example, `long_scoreboard` means waiting on global memory, and `math_pipe_throttle` means waiting on the math units.
 
+One exception matters for deep learning. A tensor-core instruction does far more work than an ordinary one, so a matrix multiply can keep the tensor cores busy while it issues few instructions. For such kernels a low issue rate is normal. Look at the tensor pipe's share of peak instead.
+
 ## Occupancy
 
 Occupancy is the ratio of active warps per SM to the theoretical maximum. The **Occupancy** section shows limits dictated by registers and shared memory.
@@ -72,22 +140,129 @@ For an A100 GPU (Compute Capability 8.0), an SM can hold up to 64 warps. However
 
 <OccupancyChart blockThreads={256} smemPerBlock={0} />
 
-To improve occupancy:
+NCU reports two numbers:
+
+- **Theoretical occupancy** is calculated from the launch: how many warps *could* fit, given the block size, registers and shared memory.
+- **Achieved occupancy** is measured: how many warps were there on average, while an SM was active.
+
+Warps matter because they hide waiting. While one waits hundreds of cycles for memory, the scheduler runs another. With few warps, every wait becomes idle time, and compute and memory throughput are low together. There are two ways to get there, and they need opposite fixes.
+
+<SmFill
+	preset="small"
+	title="One launch on the 132 SMs of an H100"
+	caption="Each cell is an SM, filled from below with its resident warps (full = 64), right after the launch. The limits match NVIDIA's occupancy calculator. Dealing blocks out evenly is an assumption."
+/>
+
+### Failure 1: too little work
+
+The grid has fewer blocks than the GPU has room for. Here 64 blocks of 256 threads leave 68 of 132 SMs empty and fill 6% of the warp slots. Small shapes do this, such as a layer that processes one token in decoding.
+
+Theoretical occupancy still says 100%, because eight blocks *would* fit on each SM. Look at **waves per SM** in the Launch Statistics section. A **wave** is as many blocks as the GPU can hold at once:
+
+$$
+\text{waves} = \frac{\text{blocks in the grid}}{\text{SMs} \times \text{blocks that fit per SM}} = \frac{64}{132 \times 8} = 0.06.
+$$
+
+Below one, the kernel cannot fill the GPU. Give it more work (a larger batch), cut the same work into more, smaller blocks, or run other kernels beside it.
+
+### Failure 2: oversized blocks
+
+Now the grid is large, but each block takes so much that few fit. Press "Oversized blocks": 128 registers per thread and 96 KB of shared memory per block. Check it by hand:
+
+- **Registers.** An SM has 65,536. A block needs $256 \times 128 = 32{,}768$, so 2 blocks fit.
+- **Shared memory.** An H100 SM offers up to 228 KB. A block needs 96 KB plus 1 KB for the system, so 2 blocks fit.
+- **Warps.** Two blocks of 8 warps are 16 of 64: 25%.
+
+There are 16 waves of work waiting, and every SM is three quarters empty. More work does not help. To improve this kind of occupancy:
 - **Limit Registers**: Use `__launch_bounds__` or `-maxrregcount` to force the compiler to spill to local memory or recompute values.
 - **Tune Shared Memory**: Reduce shared memory allocations, or dynamically allocate it if possible.
+- **Shrink the block**: In [Triton](/blog/triton-jit/), a smaller `BLOCK_SIZE` needs fewer registers per thread. `num_warps` spreads the same block over more threads.
 
-<Sidenote>
-Occupancy isn't always good. Sometimes a kernel runs faster with fewer warps if they use more registers to keep data locally (register blocking) instead of spilling to global memory.
-</Sidenote>
+If achieved occupancy is far below theoretical, there is a third cause: some blocks finish much later than others, or the last wave is only partly full.<Sidenote>Occupancy isn't always good. Sometimes a kernel runs faster with fewer warps if they use more registers to keep data locally (register blocking) instead of spilling to global memory. NVIDIA's triage guide also exempts kernels dominated by tensor-core work from its 60% occupancy check.</Sidenote>
+
+## The roofline view
+
+[A transformer on the roofline](/blog/transformer-roofline/) predicts a kernel's best speed from its FLOPs and bytes. Nsight Compute draws the same picture from *measured* values. The slope is the DRAM bandwidth, the flat part is the peak speed, and a point marks your kernel.
+
+The point shows both utilizations at once. Write $I$ for the measured FLOPs per byte, $B$ for the achieved bandwidth, and $C$ and $\beta$ for the two peaks:
+
+$$
+\begin{aligned}
+\text{speed} &= \frac{\text{FLOPs}}{T} = \frac{\text{FLOPs}}{\text{bytes}} \cdot \frac{\text{bytes}}{T} = I B
+  && \text{multiply and divide by the bytes} \\
+\frac{\text{speed}}{\text{slope at } I} &= \frac{I B}{I \beta} = \frac{B}{\beta}
+  && \text{the slope is } \beta I \\
+\frac{\text{speed}}{\text{flat roof}} &= \frac{I B}{C}
+  && \text{the share of peak FLOP/s}
+\end{aligned}
+$$
+
+So the height below the slope tells you how much bandwidth is unused, and the height below the flat roof how much arithmetic is unused. There are three places a point can be:
+
+- **On the slope:** memory-bound. Only a move to the *right*, fewer bytes for the same FLOPs, can raise it.
+- **On the flat roof:** compute-bound. Only fewer or cheaper FLOPs help.
+- **Far below both:** neither limit is reached. Look at occupancy and stalls.
+
+Two traps:
+
+1. **Pick the right chart.** The overview roofline counts ordinary FP32 and FP64 instructions. Tensor-core work is missing from it, so a matrix multiply seems to do almost nothing. Open the "Tensor Core" chart, which is in the `roofline` and `full` sets.
+2. **Measured bytes are not counted bytes.** Compare $I$ with your count on paper. If it is lower, the kernel moves extra data: poor coalescing, or a cache that is too small, so that data is read twice. If it is higher, the caches saved traffic.
+
+The hierarchical charts add slopes for L1 and L2. They show whether a kernel that is far from the DRAM slope is held back by a cache instead.
+
+## From a profile to a hypothesis
+
+A profile is useful once you can say: *this kernel is limited by X, so changing Y should save Z*. Here are three kernels on an H100, with FLOPs and bytes counted from bf16 shapes. The times are invented, to stand in for what a profiler would report.
+
+<div style="overflow-x:auto">
+
+| Kernel | FLOPs | Bytes | Time | FLOP/s, of 989 T | Bytes/s, of 3.35 T |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A: MLP multiply, 8,192 tokens | 962 G | 419 MB | 1,150 µs | 85% | 11% |
+| B: residual add, 8,192 tokens | 33.6 M | 201 MB | 72 µs | 0.05% | 83% |
+| C: 4,096 × 4,096 multiply, 1 token | 33.6 M | 33.6 MB | 36 µs | 0.09% | 28% |
+
+</div>
+
+Check one entry: B reads two inputs and writes one output of $8192 \times 4096$ numbers, 2 bytes each. That is 201 MB, and $201 \times 10^6 / 72 \times 10^{-6} = 2.80$ TB/s, or 83% of 3.35.
+
+<DataPlot
+	{...profiledRoofline}
+	hover={false}
+	title="The three kernels on an H100's roofline"
+	caption="A is just under the flat roof and B just under the slope. C has a gap to both. FLOPs and bytes are counted, times are invented."
+/>
+
+- **A is compute-bound.** It is at 85% of the peak. Leave it alone unless it dominates the step.
+- **B is memory-bound.** A faster add is impossible at this traffic. *Hypothesis:* fuse the add into the kernel that produces one of its inputs. That input is then neither written nor read, which saves 2 of the 3 tensors of traffic in B: 134 MB, or 48 µs at the same bandwidth.
+- **C should be memory-bound but isn't at the limit.** At full bandwidth it would take 10 µs, not 36. *Hypothesis:* too little work. The test is cheap: read the waves per SM. If they are far below 1, a batch of 8 sequences should take about the same time as one.
+
+Now ask what a fix is worth. Suppose all kernels of this block take 5.5 ms, including two adds like B and three multiplies like A. Fusing both adds saves 96 µs, which is 1.7%. Raising A from 85% to 90% of peak would save 208 µs, 3.8%, but is much harder. A correct diagnosis of a small kernel is still a small gain.
+
+Then change one thing and measure again. Judge by the **time**, not the percentages. After fusing the add, bandwidth utilization may well fall, and the step is still faster.
+
+| What you see | Hypothesis | Try |
+| --- | --- | --- |
+| Gaps between kernels | Launches or the CPU are too slow | Fuse, compile, batch, fix the data loader |
+| Bandwidth near peak | Memory-bound | Fuse, coalesce, reuse, smaller data types |
+| FLOP/s near peak | Compute-bound | Better algorithm, lower precision |
+| Both low, waves below 1 | Too little work | Larger batch, smaller blocks, overlap kernels |
+| Both low, few blocks fit | Oversized blocks | Fewer registers, less shared memory |
+| Both low, occupancy high | Stalls | Read the stall reasons, more independent instructions |
 
 ## Summary
 
-- **SpeedOfLight**: Start here to determine if you are memory, compute, or latency bound.
+- **Nsight Systems first**: Find the kernel that takes the most time, and check that the GPU is not idle between kernels. Kernel-by-kernel profiles do not show gaps.
+- **SpeedOfLight**: Start here in Nsight Compute to determine if you are memory, compute, or latency bound.
 - **MemoryWorkloadAnalysis**: Check sectors per request for global memory and wavefronts for shared memory conflicts.
 - **Scheduler Statistics**: Use `smsp__issue_active` to see if warps are stalling, and `stall_reasons` to see why.
-- **Occupancy**: Understand your register and shared memory limits, but don't blindly maximize occupancy.
+- **Occupancy**: It fails in two ways. Too little work shows up as less than one wave, and oversized blocks as low theoretical occupancy. Don't blindly maximize it.
+- **Roofline**: The height below each roof is the unused bandwidth or arithmetic. Turn it into a hypothesis with a predicted saving, change one thing, and compare times.
 
 ## References
 
-- [Nsight Compute Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)
-- [Nsight Compute Triage Flow](https://docs.nvidia.com/nsight-compute/CustomizationGuide/index.html)
+- [Nsight Compute Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html), version 2026.4.1, and the section files and rules shipped with it
+- [Nsight Compute Triage Guide](https://docs.nvidia.com/nsight-compute/ComputeTriage/index.html)
+- [Nsight Compute Customization Guide](https://docs.nvidia.com/nsight-compute/CustomizationGuide/index.html)
+- [Nsight Systems User Guide](https://docs.nvidia.com/nsight-systems/UserGuide/index.html), version 2026.3
+- [Scalable AI, lecture 3](https://scalable-ai.eecs.berkeley.edu/F2026/assets/lecture_slides/lecture3.pdf), UC Berkeley, Fall 2026: the choice of topics

@@ -10,6 +10,8 @@ export type SurfaceKind =
 	| "terrain";
 
 export type DiagramKind =
+	| "roofline-plot"
+	| "budget-valley"
 	| "modular-clock"
 	| "s-z-plane"
 	| "taylor-curve"
@@ -138,6 +140,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"importance-sampling": { mode: "diagram", kind: "two-curves" },
 
 	// --- Machine Learning ---
+	"scaling-laws": { mode: "diagram", kind: "budget-valley" },
 	"gradient-descent": { mode: "surface", kind: "loss-bowl" },
 	"mu-transfer": { mode: "surface", kind: "loss-bowl" },
 	"bayesian-statistics-and-optimisation": { mode: "surface", kind: "bimodal" },
@@ -279,6 +282,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"hard-system-design-problems": { mode: "diagram", kind: "fat-tree" },
 	"high-bandwidth-memory": { mode: "diagram", kind: "hbm-stack" },
 	"systolic-arrays": { mode: "diagram", kind: "systolic-grid" },
+	"transformer-roofline": { mode: "diagram", kind: "roofline-plot" },
 	"how-browsers-render-pages": { mode: "diagram", kind: "browser-dom" },
 	"qemu-internals": { mode: "diagram", kind: "isa-split" },
 	"cpu-microarchitecture": { mode: "diagram", kind: "cpu-pipeline" },

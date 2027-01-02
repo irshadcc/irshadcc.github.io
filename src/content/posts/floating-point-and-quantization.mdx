@@ -1,7 +1,8 @@
 ---
 title: "Floating Point and Quantization: From IEEE 754 to NF4"
-description: "How a number is stored in FP32, FP16, BF16 and FP8, why the gap between representable numbers grows with their size, how rounding errors build up in sums and softmaxes, and how 4-bit quantization with block-wise scales and the NormalFloat code book lets QLoRA fine-tune a 65B model on one GPU. Every number is computed by a script, with interactive figures for the bit layout and for block quantization."
+description: "How a number is stored in FP32, FP16, BF16 and FP8, why the gap between representable numbers grows with their size, how rounding errors build up in sums and softmaxes, which tensors stay in FP32 when a model trains in BF16 or FP8, and how 4-bit quantization with block-wise scales and the NormalFloat code book lets QLoRA fine-tune a 65B model on one GPU. Every number is computed by a script, with interactive figures for the bit layout and for block quantization."
 date: 2026-12-09
+updated: 2027-01-02
 tags: [Machine learning, Draft]
 ---
 
@@ -9,6 +10,9 @@ import Sidenote from "../../components/Sidenote.astro";
 import LineChart from "../../utils/charts/LineChart.astro";
 import FloatBits from "../../utils/numerics/FloatBits.astro";
 import QuantBlock from "../../utils/numerics/QuantBlock.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import { fp8Snr, layerEdges, layerNodes, precisionRuns } from "../../utils/numerics/mixedPrecision";
 import { BLOCK_SIZES, blockMse, runningSums, SUM_STEP } from "../../utils/numerics/numericsFigures";
 
 ## Background
@@ -34,11 +38,13 @@ This post covers, in order:
 3. **Rounding error**: the standard model, cancellation, and how errors grow in long sums.
 4. **Stable softmax and log-sum-exp**.
 5. **Quantization**: scales and zero points, quantization noise, outliers and block-wise scales.
-6. **NF4 and QLoRA**: why equal-probability levels suit Gaussian weights, and double
+6. **Mixed-precision training**: which tensors stay in FP32, and how one scale per tensor makes
+   FP8 usable.
+7. **NF4 and QLoRA**: why equal-probability levels suit Gaussian weights, and double
    quantization.
 
 It links to the [FlashAttention post](/blog/flash-attention/) for the online softmax and to the
-[information theory post](/blog/information-theory-for-deep-learning/) for rate–distortion.<Sidenote>Every number in this post was computed by a script: NumPy for FP32 and FP16, `ml_dtypes` 0.7.0 for BF16 and FP8, and the hard-coded NF4 and FP4 tables from the bitsandbytes 0.50.2 package. The interactive figures use their own TypeScript encoder and quantizer, which were checked against those scripts: the encoder agrees with `ml_dtypes` on 1,655 test values, including ties, overflows and subnormals.</Sidenote>
+[information theory post](/blog/information-theory-for-deep-learning/) for rate–distortion.<Sidenote>Every computed number in this post comes from a script: NumPy for FP32 and FP16, `ml_dtypes` 0.7.0 for BF16 and FP8, and the hard-coded NF4 and FP4 tables from the bitsandbytes 0.50.2 package. The interactive figures use their own TypeScript encoder and quantizer, which were checked against those scripts: the encoder agrees with `ml_dtypes` on 1,655 test values, including ties, overflows and subnormals.</Sidenote>
 
 ## How a float is stored
 
@@ -316,13 +322,219 @@ $(2, -7, 1, 5, -1, 4, -3)$, and the error is $0.00025$, 40 times smaller.
 
 The standard defence is to use **many scales**: one per output channel (**per-channel**), or one
 per **block** of consecutive weights (**block-wise**). An outlier then only coarsens the grid of
-its own block. Storing more scales costs memory, which is the trade-off the next section
-quantifies.
+its own block. Storing more scales costs memory, a trade-off quantified under
+[double quantization](#double-quantization-and-the-memory-bill) below.
 
 <QuantBlock codebook="int4" blockSize={64} outlier={8} caption="64 weights drawn from N(0, 1), quantized to 4 bits (the block option uses 16 weights per block instead of QLoRA's 64, so the blocks can be seen). Start: int4 with one scale and weight #37 replaced by an outlier of 8; the other 63 weights fall onto just 5 levels (code entropy 1.94 bits) and their MSE is 0.106. Switch to one scale per block of 16: only the outlier's block is coarse and the MSE falls to 0.031. Then switch the code book to NF4 (0.016), and turn the outlier off." />
 
 With the outlier switched off, the same 64 weights show the effect of the scale alone: one scale
 gives a mean squared error of $0.0106$ for int4, and four block scales give $0.0076$.
+
+## Mixed-precision training, tensor by tensor
+
+### Which tensor gets which format
+
+**Mixed-precision training** gives each tensor the cheapest format it can tolerate. Two properties
+decide what a tensor tolerates: whether its rounding errors are *kept* from step to step, and
+whether anything *adds up* many of its values.
+
+| Tensor or operation | 16-bit recipe | FP8 recipe | Why |
+| --- | --- | --- | --- |
+| Inputs of the large matrix multiplies | BF16 | FP8, scaled | Most of the time goes here, and the errors are made fresh at every step |
+| Sums inside a matrix multiply | FP32 | FP32 | A long sum |
+| Activations saved for the backward pass | BF16 | FP8 or BF16 | Large, used once, then discarded |
+| Normalization, softmax, loss | FP32 | FP32 | Sums and exponentials; cheap to run |
+| Gradients while they are accumulated | FP32 | FP32 | A running sum over micro-batches and GPUs |
+| Master weights, Adam's moments | FP32 | FP32 | Kept for the whole run |
+
+The figure follows one linear layer, $Y = XW$, through a training step of the FP8 recipe. The FP8
+tensors touch only the three matrix multiplies in the middle column. Everything that survives to
+the next step, on the left, is FP32.
+
+<BoxDiagram nodes={layerNodes} edges={layerEdges} selected="master" title="One linear layer in one FP8 training step" hint="Click a box to see why it has that format." />
+
+The gradient row is the easiest to overlook. Llama 3's authors compared the loss between different
+ways of splitting the model over GPUs, and fixed the numerical issues they found by accumulating gradients in FP32 and
+also summing them across GPUs in FP32.<Sidenote>Llama Team, "The Llama 3 Herd of Models", [arXiv:2407.21783](https://arxiv.org/abs/2407.21783), Section 3.3.2.</Sidenote>
+A small test shows the size of the effect. Add 64 random gradients with mean and standard deviation
+$10^{-3}$: a BF16 running total ends with a median error of 0.51%, against 0.14% when the sum is
+done in FP32 and rounded once at the end.
+
+### Why the master weights stay in FP32
+
+An optimizer step adds a small update $\Delta$ to a weight $w$. If $w$ is stored with $m$ mantissa
+bits, how small can $\Delta$ be before the addition does nothing? Take
+$2^E \le |w| < 2^{E+1}$, where the gap between neighbours is $2^{E-m}$:
+
+$$
+\begin{aligned}
+|\Delta| &< \tfrac12 \cdot 2^{E-m} && \text{under half a gap: rounds back} \\
+\frac{|\Delta|}{|w|} &< \frac{2^{E-m-1}}{|w|} && \text{divide by } |w| \\
+\frac{2^{E-m-1}}{2^{E+1}} = 2^{-m-2} &< \frac{2^{E-m-1}}{|w|} \le \frac{2^{E-m-1}}{2^{E}} = 2^{-m-1} && \text{the two ends of the range of } |w|
+\end{aligned}
+$$
+
+So an update smaller than $2^{-m-2}$ of the weight is **always lost**, and one larger than
+$2^{-m-1}$ always moves it.<Sidenote>At exactly $|w| = 2^E$ the gap towards zero is only $2^{E-m-1}$, half the usual size. Both statements still hold: half of that gap is $2^{-m-2}|w|$.</Sidenote>
+For BF16, with $m = 7$, the two limits are $2^{-9} \approx 0.2\%$ and $2^{-8} \approx 0.4\%$. For
+FP32 the first is $2^{-25} \approx 3 \times 10^{-8}$.
+
+Check it on $w = 0.1$, which BF16 stores as $0.10009765625$, with a gap of $2^{-11} = 0.00049$. An
+update of $10^{-4}$ is 0.1% of the weight, below the limit. After 1,000 such updates a BF16 weight
+is still $0.10009765625$. An FP32 master weight has reached $0.2000$, and its BF16 copy moved for
+the first time at the fourth update. The master copy lets small updates **add up** until
+they are large enough to see.
+
+The same thing happens to a whole network. This one has three layers and is trained with Adam at a
+learning rate of $3 \times 10^{-5}$, four times from the same start:
+
+<DataPlot
+	x={{ min: 0, max: 1500, ticks: [0, 500, 1000, 1500], label: "training step", short: "step" }}
+	y={{ min: 1, max: 2.5, ticks: [1, 1.5, 2, 2.5], label: "loss on held-out data", short: "loss" }}
+	series={[
+		{ name: "BF16 weights, no master copy", points: precisionRuns.bf16Only, tone: 2 },
+		{ name: "FP8 multiplies, FP32 master", points: precisionRuns.fp8Scaled, tone: 3 },
+		{ name: "BF16 multiplies, FP32 master", points: precisionRuns.bf16Master, tone: 1 },
+		{ name: "all FP32", points: precisionRuns.fp32, tone: "muted", dashed: true },
+	]}
+	title="Without an FP32 master copy, training almost stops"
+	caption="An emulated toy run, not a language model. The three lower curves nearly coincide."
+/>
+
+With BF16 weights only, 98% of the updates to the middle layer round away and the loss goes from
+2.39 to just 2.29. With an FP32 master copy, BF16 multiplies end at 1.154, the same as FP32, and FP8
+multiplies at 1.157.<Sidenote>Layers of 64–256–256–10 units classify random inputs labelled by a fixed random network. Formats are emulated by rounding the inputs of every matrix multiply, so this says nothing about speed. Two other seeds give the same picture: 2.27 and 2.30 without the master copy, and FP8 within 0.006 of FP32. At a learning rate ten times larger the updates are bigger, and BF16 weights fall behind by only about 0.04 after 4,000 steps.</Sidenote>
+
+### FP8 needs a scale for every tensor
+
+E4M3 covers only the sizes from about $10^{-3}$ to 448. Activations, weights and gradients do not
+all live there. The cure is the scale from the previous
+section. Before converting a tensor, multiply it by
+
+$$
+s = \frac{\text{largest FP8 value}}{\max_i |x_i|},
+$$
+
+so that its largest entry lands on the largest FP8 value. This $s$ multiplies, where the quantization
+scale above divided. Undoing it after a matrix multiply is cheap. Write $\operatorname{fl}_8$ for
+rounding to FP8, and give $X$ and $W$ the scales $s_X$ and $s_W$:
+
+$$
+\begin{aligned}
+\sum_k \operatorname{fl}_8(s_X X_{ik})\, \operatorname{fl}_8(s_W W_{kj})
+&\approx \sum_k (s_X X_{ik})(s_W W_{kj}) && \text{drop the rounding errors} \\
+&= s_X s_W \sum_k X_{ik} W_{kj} && \text{neither scale depends on } k \\
+&= s_X s_W\, Y_{ij} && \text{definition of } Y = XW
+\end{aligned}
+$$
+
+The dropped errors are at most 6% of each E4M3 factor, except for entries too small to be normal
+numbers. One division per output removes both scales, however long the sum is. That works only
+because the scale is the same for every $k$.
+
+**A worked example.** Take one row of activations and one column of weights:
+
+$$
+\begin{aligned}
+x &= (0.0004,\ -0.0031,\ 0.0009,\ 0.0120) \\
+w &= (0.21,\ -0.47,\ 0.08,\ 0.33) \\
+x \cdot w &= 0.005573
+\end{aligned}
+$$
+
+Here are the activations in E4M3, without a scale and with $s_x = 448/0.012 = 37{,}333$:
+
+| $x$ | no scale | $s_x x$ | rounded |
+| ---: | ---: | ---: | ---: |
+| 0.0004 | 0 | 14.9 | 15 |
+| −0.0031 | −0.0039 | −115.7 | −112 |
+| 0.0009 | 0 | 33.6 | 32 |
+| 0.0120 | 0.0117 | 448 | 448 |
+
+Check the first row: $0.0004$ is below half the smallest subnormal, $2^{-10} \approx 0.00098$, so without
+a scale it becomes $0$. The weights are large enough to survive unscaled, as
+$(0.203, -0.469, 0.078, 0.344)$. With $s_w = 448/0.47 = 953.2$ they become $(208, -448, 80, 320)$.
+
+- **Without scales** the dot product is $0.005859$, which is 5.1% off.
+- **With scales** it is $199{,}216$. Dividing by $s_x s_w$ gives $0.005598$, which is 0.45% off.
+
+The next figure repeats this for normally distributed tensors of every size. The **signal-to-noise
+ratio** compares the tensor's power with the power of the rounding error; higher is better, and 10 dB
+means a factor of 10. Without a scale, E4M3 works in a window and E5M2 in a wider one. With a scale, the size
+no longer matters.
+
+<DataPlot
+	x={{ min: -8, max: 5, ticks: [-8, -6, -4, -2, 0, 2, 4], label: "log₁₀ of the tensor's standard deviation", short: "log₁₀ std" }}
+	y={{ min: 0, max: 35, ticks: [0, 10, 20, 30], label: "signal-to-noise ratio (dB)", short: "dB" }}
+	series={[
+		{ name: "E4M3, one scale per tensor", points: fp8Snr.e4m3Scaled, tone: 1 },
+		{ name: "E4M3, no scale", points: fp8Snr.e4m3Raw, tone: 2 },
+		{ name: "E5M2, no scale", points: fp8Snr.e5m2Raw, tone: 3 },
+		{ name: "E5M2, one scale per tensor", points: fp8Snr.e5m2Scaled, tone: "muted", dashed: true },
+	]}
+	title="A scale makes FP8 work at every magnitude"
+	caption="262,144 normal samples per point. Values above the largest FP8 number are set to it."
+/>
+
+The scaled curves also show why two formats are used. E4M3's extra mantissa bit is worth 6 dB, so it
+is the better choice whenever the range suffices. One scale per tensor fixes the *position* of the
+range, not its *width*: with the largest value at 448, entries 458,752 times smaller become zero. For
+E5M2 that factor is $7.5 \times 10^9$. Gradients, with their wide spread, usually get E5M2.
+
+FP16's loss scaling does not carry over to FP8. It is one scale for the whole backward pass, and it skips the step
+when something overflows. With FP8's narrow range that would skip too many steps, so values above the
+maximum are **saturated** (set to the maximum) instead.<Sidenote>Micikevicius et al., "FP8 Formats for Deep Learning", Section 2. In their simulated FP8 training, GPT-3 175B reached a perplexity of 6.68 against 6.65 for BF16, measured at 75% of training (Table 4).</Sidenote>
+
+### Choosing the scale: now, or from history
+
+**Current scaling** finds the tensor's maximum and then converts it. That takes two passes over the
+data, and the first must finish before the second can start. **Delayed scaling** skips the first
+pass: it uses the largest maximum seen in recent steps, and records the new maximum during conversion. NVIDIA's Transformer Engine keeps the last
+1,024 steps by default.<Sidenote>[`DelayedScaling`](https://github.com/NVIDIA/TransformerEngine/blob/v2.9/transformer_engine/common/recipe/__init__.py#L121) in Transformer Engine 2.9: `amax_history_len = 1024`, `amax_compute_algo = "max"`, and the `HYBRID` format, which is E4M3 forward and E5M2 backward. It also takes the maximum over a group of GPUs, so that they share one scale; see the [topology post](/blog/distributed-topology/).</Sidenote>
+
+The price is a stale scale. Suppose the recent maximum is $2.0$, so $s = 448/2 = 224$, and a value of
+$3.0$ arrives. It becomes $672$, saturates to $448$ and comes back as $2.0$.
+
+DeepSeek-V3 avoided both the stale scale and the shared one. It computes current maxima for small groups: $1 \times 128$
+tiles of activations and $128 \times 128$ blocks of weights. With so few values per scale, E4M3 has enough
+range for gradients too. The scale now changes along the sum over $k$, so partial sums are
+rescaled and added in FP32 every 128 elements. This also fixed a second problem: the authors measured that the
+H800's FP8 multiply keeps only about 14 bits while accumulating.<Sidenote>DeepSeek-AI, "DeepSeek-V3 Technical Report", [arXiv:2412.19437](https://arxiv.org/abs/2412.19437), Section 3.3. The embedding, output head, expert router, normalization and attention operators stay in BF16 or FP32. Master weights and accumulated gradients are FP32, but Adam's moments are stored in BF16. The loss stayed within 0.25% of BF16 in trial runs of about a trillion tokens (Appendix B.1).</Sidenote>
+On newer GPUs the hardware applies such scales itself, one per 32 values; the [CuTe post on
+tcgen05](/blog/cute-dsl-tcgen05-mma/) shows how.
+
+### The recipe in code
+
+In PyTorch the parameters themselves are the FP32 master copy, and **autocast** makes the 16-bit
+copies operation by operation:
+
+```python
+model = Model().cuda()                       # FP32 parameters: the master copy
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+
+for step in range(steps):
+    for _ in range(accum):                   # gradients add up in FP32, in p.grad
+        x, y = next(batches)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = model(x)                # matmuls in BF16, layer norm in FP32
+            loss = F.cross_entropy(logits, y) / accum
+        loss.backward()                      # same formats as the forward
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step()                               # FP32 update
+    opt.zero_grad()
+```
+
+Do not call `model.bfloat16()` before training: it throws away the master copy and produces the
+flat curve above.<Sidenote>I ran a CPU version of this loop in PyTorch 2.9.0 and confirmed that linear layers return BF16 while parameters, gradients and Adam's moments are FP32. Which operations run in FP32 on a GPU is listed in [`autocast_mode.h`](https://github.com/pytorch/pytorch/blob/v2.9.0/aten/src/ATen/autocast_mode.h#L854). In 2.9.0 that list has `layer_norm` but not `rms_norm`, so a model with RMSNorm should convert to FP32 itself.</Sidenote>
+To move to the other formats:
+
+- **FP16**: wrap the loop in `torch.amp.GradScaler`, and call `scaler.unscale_(opt)` before clipping,
+  or the threshold is compared with scaled gradients. It starts at $S = 2^{16}$, halves $S$ after an overflow
+  and doubles it after 2,000 good steps in a row.
+- **FP8**: replace the linear layers by Transformer Engine's, and run the forward pass under
+  `te.autocast(enabled=True, recipe=DelayedScaling())` as well as PyTorch's BF16 autocast. The recipe covers the
+  multiplies with weights; the attention scores stay in higher precision unless `fp8_dpa` is set.
+  This needs an FP8-capable GPU, so I did not run it.
 
 ## NF4 and QLoRA
 
@@ -430,6 +642,10 @@ single 48 GB GPU.
   formulas to avoid cancellation; subtract the maximum before exponentiating.
 - Quantization error is roughly $\Delta^2/12$, and the step is set by the largest value sharing a
   scale, so **block-wise scales** contain the damage of outliers.
+- **Mixed-precision training** rounds the inputs of matrix multiplies and keeps what accumulates in
+  FP32: sums, gradients and master weights. BF16 loses any update below 0.2% of its weight.
+- **FP8** covers so few sizes that every tensor needs its own **scale**, chosen from the current
+  maximum or from recent ones.
 - **NF4** puts 4-bit levels at normal quantiles so each code is used about equally often, giving
   27% less error than int4 on Gaussian weights; **double quantization** cuts the cost of the
   block scales from 0.5 to 0.127 bits per weight.
@@ -442,6 +658,10 @@ single 48 GB GPU.
   *ACM Computing Surveys* 23(1), 1991.
 - P. Micikevicius et al., "Mixed Precision Training", ICLR 2018.
 - P. Micikevicius et al., "FP8 Formats for Deep Learning", arXiv:2209.05433, 2022.
+- DeepSeek-AI, "DeepSeek-V3 Technical Report", [arXiv:2412.19437](https://arxiv.org/abs/2412.19437), 2024.
+- Llama Team, "The Llama 3 Herd of Models", [arXiv:2407.21783](https://arxiv.org/abs/2407.21783), 2024.
+- NVIDIA Transformer Engine 2.9, `common/recipe/__init__.py` and `pytorch/quantization.py`.
+- PyTorch 2.9.0, `torch/amp/grad_scaler.py` and `aten/src/ATen/autocast_mode.h`.
 - T. Dettmers, A. Pagnoni, A. Holtzman and L. Zettlemoyer, "QLoRA: Efficient Finetuning of
   Quantized LLMs", NeurIPS 2023. [arXiv:2305.14314](https://arxiv.org/abs/2305.14314).
 - bitsandbytes 0.50.2, `bitsandbytes/functional.py` (`create_normal_map`, `get_4bit_type`).

@@ -1,0 +1,606 @@
+---
+title: "A Transformer on the Roofline"
+description: "Counting FLOPs and bytes predicts which transformer operations wait for memory. This post places every operation of a Llama 3 8B block on an H100's roofline, derives the 6 × parameters × tokens rule, and turns the result into MFU and the price of a token in training and in serving."
+date: 2027-01-02
+tags: [Systems, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import DataBars from "../../utils/charts/DataBars.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import { cpuRoofline, decodeCost, linearLayer } from "../../utils/roofline/figures";
+import MatmulTraffic from "../../utils/roofline/MatmulTraffic.astro";
+import TransformerRoofline from "../../utils/roofline/TransformerRoofline.astro";
+
+## Background
+
+An H100 can do 989 trillion operations per second. When it generates text with Llama 3 8B for one
+user, it uses about 0.4% of them. Nothing is broken: the chip spends the time waiting for numbers to
+arrive from its memory. When the same chip trains the same model, it can use most of them.
+
+You can predict which of the two will happen before you write any code. Count the arithmetic an
+operation does, count the bytes it moves, and compare the ratio with what the hardware offers. This
+tells you whether a faster kernel, a larger batch or a different architecture would help, and which
+of them would be wasted work.
+
+The post counts first: **FLOPs**, then **bytes**, then their ratio, the **arithmetic intensity**. It
+draws the **roofline** and places every operation of one Llama 3 8B block on it, in training and in
+decoding. Then it turns the picture into two numbers people argue about: **MFU**, the share of the
+hardware you use, and the **price of a token**.
+
+## Counting FLOPs
+
+### One matrix multiply
+
+A **FLOP** is one floating-point operation: an add, a multiply, a divide. FLOP/s, with the slash, is
+a speed.
+
+Almost all of a transformer's arithmetic is in layers of the form $Y = XW$. Here $X$ holds $N$ tokens
+as rows of $D$ numbers, $W$ is a $D \times F$ matrix of weights, and $Y$ has $N$ rows of $F$ numbers.
+For a batch of $B$ sequences of $L$ tokens, $N = BL$: to a linear layer, all tokens are just
+rows.
+
+Each number in $Y$ is a dot product of length $D$: $D$ multiplies and $D - 1$ adds. So
+
+$$
+\begin{aligned}
+\text{FLOPs}(Y) &= \underbrace{NF}_{\text{entries}} \cdot \underbrace{(2D - 1)}_{\text{each}}
+  && \text{one dot product per entry} \\
+&\approx 2NDF
+  && \text{drop the } {-1}\text{, a share of } 1/2D \text{ of the total}
+\end{aligned}
+$$
+
+The weight matrix has $DF$ entries, so this is **2 FLOPs per weight per token**.
+
+### Training costs three times as much
+
+Training also needs gradients. Write $\mathcal{L}$ for the loss and $G = \partial\mathcal{L}/\partial Y$
+for the gradient that arrives from the layer above, which has the same shape as $Y$. The layer must
+compute two things: the gradient for its weights, and the gradient for its input, to pass down.
+
+$$
+\begin{aligned}
+Y_{nf} &= \textstyle\sum_d X_{nd} W_{df}
+  && \text{definition} \\
+\frac{\partial \mathcal{L}}{\partial W_{df}} &= \textstyle\sum_n G_{nf}\, \frac{\partial Y_{nf}}{\partial W_{df}}
+  = \sum_n G_{nf} X_{nd} = (X^\top G)_{df}
+  && \text{chain rule; } W_{df} \text{ only touches column } f \\
+\frac{\partial \mathcal{L}}{\partial X_{nd}} &= \textstyle\sum_f G_{nf}\, \frac{\partial Y_{nf}}{\partial X_{nd}}
+  = \sum_f G_{nf} W_{df} = (G W^\top)_{nd}
+  && \text{chain rule; } X_{nd} \text{ only touches row } n
+\end{aligned}
+$$
+
+Both are matrix multiplies, and both involve the same three sizes.<Sidenote>I checked both formulas
+against finite differences on a 3 × 4 input with a 4 × 5 weight matrix and a nonlinear loss. They agree to 3 × 10⁻⁹. [Backpropagation](/blog/backpropagation/) derives the
+general rule.</Sidenote> $X^\top G$ is $D \times N$ times $N \times F$: $2DNF$ FLOPs. $GW^\top$ is
+$N \times F$ times $F \times D$: $2NFD$ FLOPs.
+
+<MatmulTraffic caption="One linear layer in training. Every multiply pairs up the same three sides N, D and F, so each costs 2NDF FLOPs. Each also moves the same three sizes of matrix, which will matter in a moment." />
+
+So the forward pass costs $2NDF$ and the backward pass $4NDF$. Now add up all weight matrices of a
+model, with $P = \sum_i D_i F_i$ weights in total:
+
+$$
+\begin{aligned}
+\text{training FLOPs} &\approx \textstyle\sum_i (2 + 4)\, N D_i F_i
+  && \text{forward plus backward, every layer } i \\
+&= 6N \textstyle\sum_i D_i F_i
+  && N \text{ is the same for all} \\
+&= 6PN.
+\end{aligned}
+$$
+
+This is the rule **training FLOPs ≈ 6 × parameters × tokens**. Kaplan et al. (2020) use it in their
+[scaling laws](/blog/scaling-laws/). Check it on a real run: Llama 3 405B was trained on 15.6 trillion tokens, and
+$6 \times 405 \times 10^9 \times 15.6 \times 10^{12} = 3.79 \times 10^{25}$. The Llama 3 paper reports
+$3.8 \times 10^{25}$.
+
+### What the rule leaves out
+
+The rule counts only multiplies by weights. Two things are missing.
+
+**Attention has arithmetic without weights.** Comparing one query with one key costs $2D$ FLOPs,
+added over all heads, and adding one value into the output costs $2D$ more. In a causal model, token
+$n$ looks at $n$ tokens, itself included, so a sequence has $L(L+1)/2 \approx L^2/2$ pairs. Per token and layer, that
+is
+
+$$
+\frac{4D \cdot L^2/2}{L} = 2DL \ \text{FLOPs forward}, \qquad 6DL \ \text{in training.}
+$$
+
+For Llama 3 8B, $P$ is 7.50 billion.<Sidenote>The model has 8.03 billion parameters. The table of
+input embeddings (128,256 × 4,096 = 0.53 billion) is looked up and never multiplied, so it does not
+count. The output matrix, of the same size, does.</Sidenote> One training token costs $6P = 45.0$
+GFLOP in the weights. At $L = 8{,}192$ and 32 layers, attention adds $6 \times 32 \times 4096 \times 8192 = 6.4$
+GFLOP. That is 14% on top, and it grows with $L$.<Sidenote>PaLM's formula counts the
+full square of pairs, $12 \times \text{layers} \times D \times L$ per token, which is twice this. Both
+conventions are in use, so check which one a number was computed with.</Sidenote>
+
+**Elementwise work** such as norms and activation functions is well under 1% of the FLOPs. It is easy
+to conclude that it does not matter. The next section shows why that is wrong.
+
+## Counting bytes
+
+### Arithmetic intensity
+
+Weights and activations live in **HBM**, the [memory beside the GPU](/blog/high-bandwidth-memory/).
+Caches on the chip hold tens of megabytes, far less than a layer's tensors. So an operation that runs
+on its own has to read its inputs from HBM and write its output back. For $Y = XW$ with $b$ bytes per
+number, that is at least
+
+$$
+\text{bytes} = b\,(\underbrace{ND}_{\text{read } X} + \underbrace{DF}_{\text{read } W} + \underbrace{NF}_{\text{write } Y}).
+$$
+
+The **arithmetic intensity** $I$ is the number of FLOPs per byte moved. For the linear layer:
+
+$$
+\begin{aligned}
+I &= \frac{2NDF}{b\,(ND + DF + NF)}
+  && \text{FLOPs over bytes} \\
+&= \frac{2}{b} \cdot \frac{1}{\dfrac{1}{F} + \dfrac{1}{N} + \dfrac{1}{D}}
+  && \text{divide top and bottom by } NDF
+\end{aligned}
+$$
+
+The three sizes enter in the same way, and **the smallest one decides**, because it has the largest
+reciprocal. Two cases follow:
+
+- **Few tokens**, $N \ll D, F$. Then $1/N$ dominates and $I \approx 2N/b$. With **bf16**, a 2-byte
+  format, $I \approx N$. Every weight is fetched and then used for only $N$ tokens.
+- **Many tokens**, $N \gg D, F$. Then $I \to \frac{2}{b} \cdot \frac{DF}{D + F}$. More tokens no
+  longer help, because their own activations fill the traffic.
+
+Look at the picture of the three multiplies again. The backward pass moves the same matrix sizes as
+the forward pass, so all three have the same intensity. Training triples the time but does not change
+the kind of bottleneck.
+
+### The roofline
+
+The chip has two limits: a peak speed $C$ and a memory bandwidth $\beta$. If computing and loading
+overlap perfectly, the slower one sets the time:
+
+$$
+\begin{aligned}
+T &\ge \max\!\left(\frac{\text{FLOPs}}{C},\ \frac{\text{bytes}}{\beta}\right)
+  && \text{neither limit can be beaten} \\
+\frac{\text{FLOPs}}{T} &\le \min\!\left(C,\ \beta\, \frac{\text{FLOPs}}{\text{bytes}}\right) = \min(C,\ \beta I)
+  && \text{divide FLOPs by both sides}
+\end{aligned}
+$$
+
+Draw that best speed against $I$ on logarithmic axes and you get a slanted line that turns flat: a
+**roofline** (Williams, Waterman and Patterson, 2009). The corner, or **knee**, is where the two limits are
+equal, at $I^\star = C/\beta$. Left of it an operation is **memory-bound**. Right of it, it can be
+**compute-bound**.
+
+An H100 SXM has $C = 989$ TFLOP/s for bf16 matrix multiplies and $\beta = 3.35$ TB/s, so
+
+$$
+I^\star = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} = 295 \text{ FLOPs per byte.}
+$$
+
+Every two-byte number that arrives has to take part in 590 operations, or the chip idles.
+
+There is a second, lower ceiling. Only the **tensor cores** reach 989 TFLOP/s, and they only multiply
+matrices. Everything else runs on the ordinary cores: 16,896 of them at up to 1.98 GHz, one operation
+per cycle each, give 33.5 TFLOP/s. Their knee is at $33.5 / 3.35 = 10$.
+
+How many tokens does a linear layer need to reach 295? Set $b = 2$ and solve for $N$:
+
+$$
+\begin{aligned}
+\frac{1}{1/N + 1/D + 1/F} &= I^\star
+  && \text{the layer sits on the knee} \\
+\frac{1}{N} &= \frac{1}{I^\star} - \frac{1}{D} - \frac{1}{F}
+  && \text{invert, move the other terms over}
+\end{aligned}
+$$
+
+For the MLP's $4{,}096 \times 14{,}336$ matrices, $N = 325$. The plot shows the climb. It also shows a
+$512 \times 512$ matrix, whose intensity can never pass $512/2 = 256$. It stays memory-bound for any
+batch.
+
+<DataPlot
+	{...linearLayer}
+	title="Best speed of one linear layer on an H100, bf16"
+	caption="Computed from the formulas above. Up to a few hundred tokens, doubling the tokens doubles the speed: the extra work is free. The dashed line is where the MLP matrix reaches the chip's peak."
+/>
+
+### Measured
+
+I have no H100 here, but every processor has a roofline. This is one thread of a server CPU
+multiplying $N$ rows by a 1 GiB matrix of weights in float32.
+
+<DataPlot
+	{...cpuRoofline}
+	title="X (N × 16,384) times W (16,384 × 16,384) on one CPU thread"
+	caption="Measured with numpy and OpenBLAS, best of four runs each. The roof uses this machine's own measured limits: 163 GFLOP/s on a 4,096 × 4,096 multiply and 11.2 GB/s on a dot product over 1 GiB."
+/>
+
+From 2 to 32 rows the work grows 16-fold, and the time goes from 632 to 702 ms, only 11% more. That
+is what memory-bound looks like. The measured points stay under the roof, by a factor of about seven at
+worst: the roofline is a limit, not a forecast.<Sidenote>One row uses a separate
+matrix–vector routine that reads the weights once, in order, and comes within 16% of the roof. For two or more rows,
+OpenBLAS copies blocks of the matrix into a layout that suits its kernel, which is extra traffic that
+our byte count leaves out. The machine is a shared virtual one, so expect other numbers elsewhere.</Sidenote>
+
+## A transformer block on the roofline
+
+Now the whole block. Llama 3 8B has width $D = 4{,}096$, MLP hidden size $F = 14{,}336$, 32 query heads
+and 8 key/value heads of 128 numbers each. Its keys and values are therefore only
+$D_{kv} = 8 \times 128 = 1{,}024$ wide ([grouped-query attention](/blog/grouped-query-and-multi-head-latent-attention/)).
+
+There are three kinds of operation:
+
+- **Multiplies by weights**: the Q, K, V and O projections and the three MLP matrices. They follow the
+  formula above.
+- **Attention**, which multiplies activations with activations.
+- **Glue**: norms, rotary positions, the activation function, residual adds. A residual add does one
+  FLOP per number and moves three numbers of two bytes: $I = 1/6$.
+
+The table below the plot has every count. Start with the numbers on the flat roof, and then move the
+sliders.
+
+<TransformerRoofline
+	batch={1}
+	length={8192}
+	title="One Llama-style decoder block on an H100"
+	caption="Best case: each operation runs alone, reads its inputs once, writes its output once, and overlaps loading with computing perfectly. Other widths keep Llama 3 8B's proportions. Hover a row or a point to match them. Computed, not measured."
+/>
+
+Things to try:
+
+1. **Shorten the sequence to 256.** The matrix multiplies slide off the flat roof, because 256 is less
+   than 325. Then raise the number of sequences: they slide back. For layers with weights, only $B \times L$ counts.
+2. **Store the scores in HBM.** Attention and softmax become the slowest part of the block.
+3. **Switch to decode.** Everything falls to the left.
+
+### Glue: no arithmetic, real time
+
+All the glue together does 0.03% of the FLOPs at $L = 8{,}192$ and takes 10% of the time. Its
+intensity is 1 or less, whatever you do to the batch, because FLOPs and bytes grow together. The only
+fix is to not go back to HBM: **fuse** the operation into a neighbour's kernel, so that the numbers are
+used while they are still on the chip. That is what [compilers such as Inductor](/blog/torch-inductor/) do for elementwise
+code.
+
+### Attention: it depends on the scores
+
+Written naively, attention stores a matrix $S$ of all scores, runs softmax on it to get $P$, and
+multiplies $P$ with the values. $S$ has $L^2$ entries for each of the $H$ heads. Producing it costs
+$2DL^2$ FLOPs, and as $L$ grows, writing it dominates the bytes:
+
+$$
+\begin{aligned}
+I_{\text{stored}} &= \frac{2DL^2}{b\,(LD + LD_{kv} + HL^2)}
+  && \text{read Q and K, write } S \\
+&= \frac{2D}{b\,\big((D + D_{kv})/L + H\big)}
+  && \text{divide by } L^2 \\
+&\to \frac{2D}{bH} = \frac{D}{H} = 128
+  && L \to \infty,\ b = 2
+\end{aligned}
+$$
+
+The limit is the size of one head, and 128 is below the knee at 295. So naive attention is
+memory-bound at every length, and its softmax even more so. [FlashAttention](/blog/flash-attention/)
+computes scores in small tiles and uses them before they leave the chip. Then only Q, K, V and the
+output travel:
+
+$$
+\begin{aligned}
+I_{\text{fused}} &= \frac{4D \cdot L^2/2}{b\,(2LD + 2LD_{kv})}
+  && \text{half the pairs are masked; read Q, K, V, write the output} \\
+&= \frac{L}{b} \cdot \frac{D}{D + D_{kv}}
+  && \text{cancel } 2L
+\end{aligned}
+$$
+
+At $L = 8{,}192$ this is 3,277, far right of the knee, and it rises with $L$.<Sidenote>This is an upper
+bound. It assumes each key and value is read from HBM only once. At 8,192 tokens, one key/value head
+is 4 MB, which fits in the H100's 50 MB L2 cache. Much longer sequences need several passes. It also
+leaves out the softmax arithmetic, about 5 FLOPs per score on the ordinary cores. That is 0.16 ms here
+if nothing overlaps, next to 0.56 ms for the multiplies.</Sidenote> The $L^2$ arithmetic is still
+there. Only the $L^2$ traffic is gone.
+
+### Decoding: one token at a time
+
+When the model generates text, each step adds one token to each of $B$ sequences. The keys and values
+of earlier tokens come from the [KV cache](/blog/kv-cache-and-paged-attention/). The linear layers now
+see $N = B$ rows instead of $BL$, so $I \approx B$. With one user, the GPU loads each weight, uses it
+for one multiply and one add, and throws it away.
+
+Larger batches fix that for the weights. They do nothing for attention. Each sequence needs its own
+cache, $L$ keys and $L$ values of $D_{kv}$ numbers:
+
+$$
+I_{\text{decode}} = \frac{4D \cdot BL}{b\,(2BL D_{kv} + 2BD)} \approx \frac{2D}{b D_{kv}} = \frac{D}{D_{kv}} = 4,
+$$
+
+dropping the query and the output, which are $D/(L D_{kv})$ of the cache traffic: 0.05% at
+$L = 8{,}192$. Both $B$ and $L$ cancel. **No batch size and no context length can move attention's decode point.** Only the
+architecture can, by making $D_{kv}$ smaller.
+
+<TransformerRoofline
+	phase="decode"
+	batch={32}
+	length={8192}
+	title="The same block, decoding for 32 sequences"
+	caption="Raise the number of sequences: the blue points climb the slope and the orange one stays at 4. Raise the cached tokens: attention takes more of the time but does not move. Computed, not measured."
+/>
+
+Could you batch until the linear layers reach the knee at 325? At 8,192 cached tokens you can't. One sequence's
+cache takes 1.07 GB over the 32 layers, and an 80 GB card with 16 GB of weights has room for 59. Decoding
+is memory-bound twice: too little bandwidth to go fast, and too little capacity for the batch that
+would help.
+
+## Worked example
+
+One H100, one block, one sequence of 8,192 tokens, forward pass. These are the numbers behind the
+first figure.
+
+Take the MLP's "up" and "gate" matrices, each $4{,}096 \times 14{,}336$, and do them by hand.
+
+1. **FLOPs.** $2 \times 8192 \times 4096 \times 14336 = 9.62 \times 10^{11}$ each, so 1.92 TFLOP for both.
+2. **Bytes.** $X$ has $8192 \times 4096 = 33.6$ million numbers, $W$ has 58.7 million and $Y$ has 117.4
+   million. Together 209.7 million, times 2 bytes: 419 MB each, 839 MB for both.
+3. **Intensity.** $1.92 \times 10^{12} / 839 \times 10^6 = 2{,}294$. Far above 295, so compute-bound.
+4. **Time.** Compute: $1.92 \times 10^{12} / 989 \times 10^{12} = 1.95$ ms. Memory:
+   $839 \times 10^6 / 3.35 \times 10^{12} = 0.25$ ms. The larger one counts: 1.95 ms.
+
+The same four steps for every operation, with the time that counts in bold:
+
+<div style="overflow-x:auto">
+
+| Operation | FLOPs | Bytes | FLOP / byte | Compute | Memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RMSNorm (two) | 268 M | 268 MB | 1.0 | 8 µs | **80 µs** |
+| Q projection | 275 G | 168 MB | 1,638 | **278 µs** | 50 µs |
+| K and V projections | 137 G | 185 MB | 745 | **139 µs** | 55 µs |
+| Rotary positions | 126 M | 168 MB | 0.75 | 4 µs | **50 µs** |
+| Attention, fused | 550 G | 168 MB | 3,277 | **556 µs** | 50 µs |
+| O projection | 275 G | 168 MB | 1,638 | **278 µs** | 50 µs |
+| MLP up and gate | 1,924 G | 839 MB | 2,294 | **1,946 µs** | 250 µs |
+| SiLU × gate | 587 M | 705 MB | 0.83 | 18 µs | **210 µs** |
+| MLP down | 962 G | 419 MB | 2,294 | **973 µs** | 125 µs |
+| Residual adds (two) | 67 M | 403 MB | 0.17 | 2 µs | **120 µs** |
+
+</div>
+
+The bold times, the larger of each pair, add up to 4.63 ms. With the scores stored in HBM, the three attention steps alone take
+5.18 ms instead of 0.56, and the block takes 9.25 ms.<Sidenote>To check the counting rules, I ran
+them on Llama 2 7B at 2,048 tokens and compared with Table 1 of Yuan et al. (2024). FLOPs, bytes and
+intensities agree for the projections, the MLP, the score multiplies and softmax, for example 34 G,
+302 MB and 114 for the scores. They count norms and residual adds a little differently (1.75 and 0.25
+FLOP/byte against 1 and 0.17 here). Both are far to the left.</Sidenote>
+
+## MFU: how much of the chip you use
+
+**Model FLOPs utilization** (MFU) compares the arithmetic your model needs with what the hardware
+could have done in the same time. Chowdhery et al. (2022) introduced it with PaLM:
+
+$$
+\text{MFU} = \frac{\text{FLOPs per token} \times \text{tokens per second}}{\text{GPUs} \times C}
+$$
+
+The numerator counts what the *model* requires, not what the GPU executed. Work that is repeated to
+save memory counts once. That makes MFU a fair way to compare two systems: it only rises when tokens come
+out faster.
+
+For PaLM 540B the paper gives 238,300 tokens per second on 6,144 TPUs of 275 TFLOP/s each:
+
+$$
+\frac{6 \times 540 \times 10^9 \times 238{,}300}{6144 \times 275 \times 10^{12}} = 45.7\%,
+$$
+
+which is the number it reports without attention.
+
+The roofline gives MFU a ceiling. Divide the block's FLOPs by what the chip could do in the block's
+best time. For the worked example, $4.12 \times 10^{12} / (989 \times 10^{12} \times 4.63 \times 10^{-3}) = 90\%$.
+
+<DataBars
+	groups={[
+		{
+			name: "Best possible on one H100, from the roofline",
+			rows: [
+				{ label: "8,192 tokens, fused attention", value: 0.9005 },
+				{ label: "256 tokens", value: 0.7149, note: "below the 325-token knee" },
+				{ label: "8,192 tokens, stored scores", value: 0.4506 },
+				{ label: "Decode, 32 sequences", value: 0.0406, note: "8,192 cached tokens" },
+				{ label: "Decode, 1 sequence", value: 0.0041, note: "8,192 cached tokens, 0.4%" },
+			],
+		},
+		{
+			name: "Reported for training runs",
+			rows: [
+				{ label: "PaLM 540B", value: 0.457, tone: 2, note: "6,144 TPU v4" },
+				{ label: "Llama 3 405B", value: 0.41, tone: 2, note: "16,384 H100s" },
+			],
+		},
+	]}
+	title="MFU: what the roofline allows, and what runs achieve"
+	caption="The ceilings are for one Llama 3 8B block. The reported runs are other, larger models, so compare the orders of magnitude only."
+/>
+
+Why do real runs reach 40% and not 90%? The model in this post has one GPU and perfect kernels. Real
+kernels stay under the roof: the FlashAttention-3 paper reports 80–90% of peak for good matrix
+multiplies on an H100 and up to 75% for its own attention. Large runs also recompute activations,
+send gradients over the network, and wait for the slowest GPU.
+
+MFU is a symptom and not a diagnosis. Decoding at 4% can be perfectly tuned, and training at 30% can
+hide a bug. To find out which, go back to single operations and compare their measured speed with their
+roof. [Nsight Compute](/blog/nsight-compute-guide/) reports that per kernel.
+
+## The price of a token
+
+Time on a GPU costs money. I assume \$2 per GPU hour, the rate the DeepSeek-V3 report uses for an
+H800. Replace it with your own: every price here is proportional to it.
+
+### Training
+
+A training token of Llama 3 8B costs $45.0 + 6.4 = 51.5$ GFLOP. For a run of $N$ tokens:
+
+$$
+\text{GPU hours} = \frac{N \times \text{FLOPs per token}}{3600 \times C \times \text{MFU}}
+$$
+
+For 15 trillion tokens this is 217,000 GPU hours at 100% MFU. At 41% it is 529,000 hours, or \$1.06
+million: about \$0.07 per million tokens.
+
+Meta's model card reports 1.3 million GPU hours for the 8B model, trained on over 15 trillion tokens.
+That is 17% of what those GPUs could have done. For the 405B model it reports 30.84 million hours,
+which works out to 35%, while the paper gives 38–43% for the training steps themselves. I don't know
+what the hours include beyond the final run. But the gap is a useful warning: the MFU of a good step is
+not the MFU of a project.
+
+### Serving
+
+Serving has two phases. **Prefill** reads the prompt in one pass, like a training forward pass.
+**Decode** then produces the answer one token at a time.
+
+At 8,192 cached tokens every operation of a decode step is memory-bound, so the step's time is simply bytes over bandwidth. It reads
+all $W = 15.0$ GB of weight matrices once, plus the cache of every sequence. Llama 3 8B caches
+$\kappa = 131{,}072$ bytes per token over all layers. Dividing one step by the $B$ tokens it produces:
+
+$$
+\begin{aligned}
+T_{\text{step}} &\approx \frac{W + B\,\kappa L}{\beta}
+  && \text{drop the activations, under 1\% of the traffic} \\
+\frac{T_{\text{step}}}{B} &\approx \frac{1}{\beta}\left(\frac{W}{B} + \kappa L\right)
+  && \text{time per generated token}
+\end{aligned}
+$$
+
+The sequences share the first term. The second they pay alone. At $L = 8{,}192$ the cache is
+$\kappa L = 1.07$ GB, so the two terms are equal at $B = 15.0 / 1.07 = 14$ sequences. Beyond that,
+batching helps less and less, and the price approaches a floor of $\kappa L / \beta = 0.32$ ms of GPU time
+per token: \$0.18 per million.
+
+<DataPlot
+	{...decodeCost}
+	title="Best-case price of a generated token, Llama 3 8B on one H100"
+	caption="At $2 per GPU hour. Each line ends where the KV caches no longer fit in 80 GB. Long contexts stop early and high. Computed from the same model as the figures above."
+/>
+
+Here are all the prices side by side:
+
+| Work | FLOPs per token | Tokens per second | $ per million tokens |
+| --- | ---: | ---: | ---: |
+| Training, 41% MFU | 51.5 G | 7,880 | 0.071 |
+| Prefill of an 8,192-token prompt, best case | 16.1 G | 55,200 | 0.010 |
+| Decode, 59 sequences at 8,192 tokens, best case | 19.3 G | 2,500 | 0.22 |
+| Decode, 1 sequence at 8,192 tokens, best case | 19.3 G | 208 | 2.67 |
+
+A generated token and a prompt token need about the same arithmetic. In the best case of each, the
+generated one costs 22 times as much, because it travels alone while prompt tokens share every byte of
+the weights. This is a physical reason for charging more for output than for
+input.<Sidenote>These are lower bounds on GPU time. They leave out sampling, scheduling, idle capacity
+and everything that is not a GPU. The training row uses a utilization reported for another
+model, so it is not a best case like the others.</Sidenote>
+
+The picture also explains what people do about it:
+
+- **Shrink the cache** ($\kappa$): fewer key/value heads, latent attention, quantized caches. This
+  lowers the floor.
+- **Shrink the weights** ($W$): quantization. This helps most at small batches.
+- **Do more per pass over the weights**: larger batches, or guessing several tokens and checking them in
+  one step (speculative decoding).
+
+## Exercises
+
+**1. (Prove it.)** Suppose the weights are stored in one byte per number, while activations stay at two
+bytes and the arithmetic still runs at 989 TFLOP/s. Show that the number of tokens needed to reach the
+knee is about half as large when $D$ and $F$ are large.
+
+<details>
+<summary>Answer</summary>
+
+The traffic is now $2ND + DF + 2NF$. Divide FLOPs and bytes by $NDF$:
+
+$$
+I = \frac{2}{2/F + 1/N + 2/D} \approx 2N \quad \text{for } N \ll D, F.
+$$
+
+Before, it was $I \approx N$. Setting $2N = 295$ gives $N \approx 148$. Each weight now costs half the traffic, so half as
+many tokens have to share it.
+
+</details>
+
+**2. (Compute it.)** A cluster of 1,024 H100s trains Llama 3 8B at $L = 8{,}192$ and processes 6.5 million
+tokens per second. What is its MFU?
+
+<details>
+<summary>Answer</summary>
+
+The model needs $6.5 \times 10^6 \times 51.5 \times 10^9 = 3.35 \times 10^{17}$ FLOP/s. The cluster offers
+$1024 \times 989 \times 10^{12} = 1.013 \times 10^{18}$. The ratio is 33%. Counting attention over the full
+square, as PaLM does, gives 57.9 GFLOP per token and an MFU of 37% for the same run.
+
+</details>
+
+**3. (Explain it.)** A colleague profiles a decode server. The GPU is busy all the time, HBM bandwidth is
+at 92% of its peak, and MFU is 4%. They want to rewrite the matrix multiply kernel. What do you tell them?
+
+<details>
+<summary>Answer</summary>
+
+The kernel already runs close to its roof, which is the memory roof. A faster multiply would wait for the
+same bytes, and at most 8% is left to gain. What helps is moving fewer bytes per token: a larger batch if the weights
+dominate the traffic, a smaller or quantized cache if attention does.
+
+</details>
+
+**4. (Compute it.)** Replace the 8 key/value heads by a single one (multi-query attention) and keep
+everything else. What happens to the decode intensity of attention, to the batch size at which weights and
+caches cost the same, and to the price floor at 8,192 tokens?
+
+<details>
+<summary>Answer</summary>
+
+$D_{kv}$ falls from 1,024 to 128, so the intensity rises from 4 to $4096 / 128 = 32$. That is still far
+below 295. The cache per token falls 8-fold, to $\kappa = 16{,}384$ bytes. Weights and caches are then
+equal at $B = 15.0 \times 10^9 / (16384 \times 8192) \approx 112$ sequences, and the floor falls 8-fold to
+\$0.022 per million tokens.<Sidenote>The K and V weight matrices shrink too, from 15.0 to 14.5 GB of
+weights in total. This changes 112 to 108.</Sidenote>
+
+</details>
+
+## Summary
+
+- **A linear layer costs $2NDF$ FLOPs forward and three times that in training.** Summed over the model
+  this gives $6PN$. Attention adds $6DL$ per token and layer.
+- **Intensity is FLOPs per byte, and the smallest of $N$, $D$ and $F$ decides it.** On an H100, a bf16
+  layer needs about 300 tokens per pass over the weights before compute is the limit.
+- **In training and prefill, the matrix multiplies are compute-bound.** What holds the block back is glue
+  that isn't fused, and attention if its scores go to HBM.
+- **In decoding, the weights are memory-bound below about 325 sequences, and the KV cache always is.**
+  Batching spreads the weights over more tokens, but attention's intensity is $D/D_{kv}$ for any batch and
+  length.
+- **MFU is the result, not the cause.** While decoding is memory-bound, the price of a token is set by bytes:
+  $(W/B + \kappa L)/\beta$.
+
+## References
+
+- S. Williams, A. Waterman, D. Patterson, [Roofline: an insightful visual performance model for multicore
+  architectures](https://doi.org/10.1145/1498765.1498785), 2009.
+- J. Kaplan et al., [Scaling Laws for Neural Language Models](https://arxiv.org/abs/2001.08361), 2020. The
+  $6NBS$ estimate is in Section 3.
+- A. Chowdhery et al., [PaLM: Scaling Language Modeling with Pathways](https://arxiv.org/abs/2204.02311),
+  2022. MFU is in Section 4.1 and Appendix B.
+- Llama Team, [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783), 2024. Model sizes are in
+  Table 3, MFU in Table 4. GPU hours: model cards of
+  [Llama 3](https://github.com/meta-llama/llama3/blob/a0940f9cf7065d45bb6675660f80d305c041a754/MODEL_CARD.md) and
+  [Llama 3.1](https://github.com/meta-llama/llama-models/blob/a059b09c423d05633c039e1874581da5f855b044/models/llama3_1/MODEL_CARD.md).
+- Z. Yuan et al., [LLM Inference Unveiled: Survey and Roofline Model
+  Insights](https://arxiv.org/abs/2402.16363), 2024. Table 1 was used to check the counts.
+- T. Dao et al., [FlashAttention](https://arxiv.org/abs/2205.14135), 2022, and J. Shah et al.,
+  [FlashAttention-3](https://arxiv.org/abs/2407.08608), 2024.
+- DeepSeek-AI, [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437), 2024. The \$2 per GPU
+  hour is in Section 1.
+- J. Austin et al., [How to Scale Your
+  Model](https://github.com/jax-ml/scaling-book/blob/d2226ce30967ea8374661c899b552fd8832bf459/gpus.md), the
+  source of the H100's core count, clock, cache size, bandwidth and peak speed.
+- *Scalable AI*, UC Berkeley, Fall 2026, [Lecture 2: All About
+  Performance](https://scalable-ai.eecs.berkeley.edu/F2026/assets/lecture_slides/lecture2.pdf), which
+  suggested the topics of this post.

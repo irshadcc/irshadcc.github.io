@@ -2,12 +2,15 @@
 title: "Pipeline Parallelism, from GPipe to DualPipe"
 description: "Pipeline parallelism splits a model's layers across GPUs and streams microbatches through them. This post builds a working pipeline in about a hundred lines of PyTorch, then walks through the schedules that shrink its idle time: GPipe, 1F1B, Megatron-LM's virtual pipeline (interleaved 1F1B), zero-bubble pipelines and DeepSeek's DualPipe, with a simulator to compare them."
 date: 2026-10-02
+updated: 2027-01-02
 tags: [Distributed training, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
 import MarginNote from "../../components/MarginNote.astro";
 import PipelineSchedule from "../../utils/distributed/PipelineSchedule.astro";
+import PipelineServing from "../../utils/distributed/PipelineServing.astro";
+import LogicalDistributedTopology from "../../component/ProcessGroup/LogicalDistributedTopology.astro";
 
 ## Background
 
@@ -28,6 +31,10 @@ The cost is idle time. Stage 2 cannot start until stage 1 has finished, and stag
 to do while it waits for the gradients to come back. This idle time is the **pipeline bubble**,
 and every schedule in this post is a different answer to the question of how to shrink it without
 running out of memory.
+
+The post builds a pipeline, then goes through the schedules from GPipe to DualPipe. The last three
+sections leave the ideal case: stages that are not equally long, a pipeline combined with tensor and
+data parallelism, and a pipeline that serves a model instead of training it.
 
 ## The naive pipeline
 
@@ -605,3 +612,277 @@ Interleaving buys a shorter bubble for more communication. The zero-bubble sched
 bubble with weight gradients, for some complexity in the backward. And if the pipeline also has
 heavy expert-parallel all-to-alls to hide, DualPipe and DualPipeV turn the second half of every
 forward and backward pair into time to do it.
+
+## When stages are not equal
+
+Every formula so far assumed equal stages. Real ones differ. The layers may not divide evenly, and the
+last stage also runs the **output head**, which multiplies each hidden state by an
+$h \times V$ matrix to score the $V$ words of the vocabulary.
+
+Like cars on a one-lane road, the microbatches end up moving at the speed of the slowest stage. Let
+stage $d$ take $t_d$ for the forward and backward of one microbatch, let $t_{\max}$ be the largest of
+these, and $\bar t$ their average. Assume a backward costs the same multiple of a forward on every
+stage. For GPipe:
+
+$$
+\begin{aligned}
+T &= \underbrace{\textstyle\sum_d t_d}_{\text{first microbatch}} + \underbrace{(m-1)\,t_{\max}}_{\text{the others}}
+  && \text{one microbatch leaves every } t_{\max} \\
+\text{idle per GPU} &= T - m\,\bar t
+  && \text{a GPU works } m\,\bar t \text{ on average} \\
+&= p\,\bar t + (m-1)\,t_{\max} - m\,\bar t
+  && \textstyle\sum_d t_d = p\,\bar t \\
+&= (p-1)\,\bar t + (m-1)(t_{\max} - \bar t)
+  && \text{write } m\bar t = \bar t + (m-1)\bar t
+\end{aligned}
+$$
+
+<details>
+<summary>Why the first line holds</summary>
+
+Number the stages and microbatches from 0. Let $C(i, d)$ be when stage $d$ finishes the forward of
+microbatch $i$, which takes $f_d$. It starts once the stage is free and the input is there, so
+$C(i,d) = \max\big(C(i-1,d),\, C(i,d-1)\big) + f_d$. Write $S_d = f_0 + \dots + f_d$ and
+$M_d = \max(f_0, \dots, f_d)$. The claim is $C(i,d) = S_d + i\,M_d$.
+
+- **Microbatch 0** never waits for a busy stage, so $C(0,d) = S_d$. **Stage 0** never waits for input, so
+  $C(i,0) = (i+1) f_0 = S_0 + i M_0$.
+- **Otherwise**, assume the claim for $C(i-1,d)$ and $C(i,d-1)$. The stage was busy until
+  $S_d + (i-1)M_d = S_{d-1} + f_d + (i-1)M_d$, and the input arrives at $S_{d-1} + i\,M_{d-1}$.
+- If $f_d \ge M_{d-1}$, then $M_d = f_d$. The first time is $S_{d-1} + i f_d$, which is the later one. Adding
+  $f_d$ gives $S_d + i M_d$.
+- If $f_d < M_{d-1}$, then $M_d = M_{d-1}$. The second time is now the later one, and adding $f_d$ gives
+  $S_d + i M_d$ again.
+
+At the last stage, the forwards end at $\sum_d f_d + (m-1) f_{\max}$. The backwards start then, and
+follow the same rule in the other direction. Adding the two gives $T$, because the same stage is the
+slowest in both.
+
+</details>
+
+The idle time has two parts. The first, $(p-1)\,\bar t$, is the bubble we know, paid once per step.
+The second is paid again for *every* microbatch. Dividing by $T$ and letting $m$ grow, the bubble does
+not go to zero but to
+
+$$
+\frac{(m-1)(t_{\max} - \bar t) + (p-1)\,\bar t}{(m-1)\,t_{\max} + p\,\bar t}
+\;\longrightarrow\; \frac{t_{\max} - \bar t}{t_{\max}} = 1 - \frac{\bar t}{t_{\max}}
+\qquad \text{keep the terms that grow with } m
+$$
+
+Take 14 layers and a head on 4 GPUs. In the matrix sizes of Llama 3 405B, the head costs
+0.66 of a layer.<Sidenote>Counting weights, since each costs one multiply-add per token. A layer
+has $2h^2$ for queries and output, $2h \cdot 1024$ for the 8 key-value heads and $3hF$ for the SwiGLU:
+3.19 billion with $h = 16384$ and $F = 53248$. The head has $hV = 2.10$ billion with $V = 128256$.
+The embedding has as many weights, but only looks rows up, so it costs memory and almost no
+time.</Sidenote> Two layers are left over after giving each GPU three. The tabs compare giving them to
+the middle stages with giving them to the last two:
+
+<PipelineSchedule
+	schedules={["gpipe", "1f1b"]}
+	p={4}
+	m={8}
+	unit={4}
+	controls
+	splits={[
+		{ label: "3 · 4 · 4 · 3 + head", cost: [3, 4, 4, 3.66] },
+		{ label: "3 · 3 · 4 · 4 + head", cost: [3, 3, 4, 4.66] },
+	]}
+	title="14 layers and a head on 4 GPUs (time unit: one layer's forward)"
+/>
+
+Check the first split. The costs add up to 14.66 and the largest is 4. A forward and a backward take 3
+units per layer, so $T = 3\,(14.66 + 7 \cdot 4) = 128.0$. In the second split the largest is 4.66, and
+$T = 3\,(14.66 + 7 \cdot 4.66) = 141.8$, which is 11% slower with the same layers on the same GPUs. Now
+move $m$ to 24. The bubble falls to 17.5% in the first split but only to 27.8% in the second, on its way to 21%.
+In the second, look at the backwards: GPU 3 runs them without a break, while the others pause after
+every one.<Sidenote>1F1B can finish slightly earlier
+than this formula, because its last stage does not hold back its first backward: 127.0 instead of
+128.0 here. In 3,000 random cases it was never later. Its floor is the same, since the slowest
+stage still needs $m\,t_{\max}$. Interleaving thins the $(p-1)$ part only, for the same
+reason.</Sidenote>
+
+So balance the work, not the layer count:
+
+- **Llama 3 405B** has 126 layers on 16 stages. Meta [removed one layer each from the first and
+  the last stage](https://arxiv.org/abs/2407.21783), which leaves 7 there and 8 elsewhere: $7 + 14 \cdot 8 + 7 = 126$.
+  The head's stage then costs 7.66. With 128 layers, 8 on every stage, it would cost 8.66
+  and set a clock 8% slower, for 1.6% more layers. The first stage gives up a layer for memory: it
+  holds the embedding and the most activations.
+- **Megatron-LM** makes the same trade with
+  [`account_for_embedding_in_pipeline_split` and `account_for_loss_in_pipeline_split`](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/transformer/transformer_block.py#L148-L160),
+  which count each as one layer. Without them or another explicit layout, $L$ must be
+  a multiple of $p$.
+- **vLLM** puts leftover layers [on the stages just before the
+  last](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/vllm/distributed/utils.py#L243-L249),
+  so 14 layers become 3, 4, 4, 3, our first tab. `VLLM_PP_LAYER_PARTITION=3,4,4,3` sets it by hand.
+
+In a profile, the two problems look different. A fill-and-drain bubble shows as one gap at each end of
+the step. Imbalance shows as a short wait that repeats with every microbatch, on all stages but the
+slowest. Raising $m$ cures only the first.
+
+## Combining PP with TP and DP
+
+Large jobs rarely use PP alone. They cut $n$ GPUs three ways, $n = t \cdot p \cdot d$: **tensor parallelism**
+over $t$ GPUs inside each stage, $p$ stages, and $d$ data-parallel copies of the whole pipeline.
+
+<LogicalDistributedTopology
+	parallel={{ tp: 4, dp: 2, pp: 4 }}
+	network={{ gpusPerServer: 4, serversPerPod: 4, spinesPerPod: 2 }}
+	selected={0}
+	title="32 GPUs as TP 4 × PP 4 × DP 2"
+/>
+
+Click rank 0. Its TP group is its own server, its next pipeline stage is rank 8 in another server, and
+its DP partner is rank 4.
+
+What goes over which wire decides this layout. Take the first configuration in the Llama 3 paper: TP 8, PP 16, DP 64, 8,192 tokens
+per sequence and 32 sequences per pipeline. I assume microbatches of one sequence, so
+$m = 32$, a Megatron-style implementation with 16-bit gradients, and rings. One microbatch's hidden states are
+$8192 \cdot 16384 \cdot 2$ bytes $= 256$ MiB. Per training step, for a GPU in a
+middle stage with 8 layers, with TP on NVLink at 450 GB/s and the rest on the network at 50 GB/s:
+
+| | One GPU sends | GB | Seconds |
+| --- | --- | ---: | ---: |
+| TP | 4 all-reduces of 256 MiB, per layer and microbatch | 481 | 1.07 |
+| PP | 256 MiB on and 256 MiB back, per microbatch | 17.2 | 0.34 |
+| DP | One all-reduce of its 3.2 billion gradients | 12.6 | 0.25 |
+
+Check TP: a ring all-reduce over 8 GPUs sends $2 \cdot \tfrac78$ of the tensor, so a layer sends
+$4 \cdot 1.75 \cdot 268$ MB $= 1.88$ GB, and $8 \cdot 32$ of those make 481 GB. Over the network, that would
+take almost 10 seconds. So TP stays inside the server, and the thin flows of PP and DP go
+outside.<Sidenote>With [sequence parallelism](/blog/tensor-parallelism/), each TP rank holds only
+$1/t$ of the hidden states between layers, and [Megatron sends only that
+slice](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/pipeline_parallel/schedules.py#L2195-L2205)
+to the next stage: 2.1 GB instead of 17.2. Llama 3 itself used FSDP where this table has
+DP.</Sidenote>
+
+The schedules also fit together well. Microbatches are [gradient accumulation](/blog/zero-and-fsdp/),
+so DP needs only one all-reduce, after the last of them. Most stages can even hide it. The last stage
+finishes its backwards first, and would sit in the drain bubble until stage 0 is done. Megatron-LM
+therefore [sends gradients in overlapping buckets only on stage 0](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/distributed/distributed_data_parallel.py#L205-L216).
+Its comment gives the reason: on the others, this traffic "is not on the critical path".
+
+### How many stages?
+
+Narayanan et al. (2021) answer this with the bubble. With a global batch of $B$ sequences in microbatches
+of $b$, and here as idle time relative to *useful* time:
+
+$$
+\begin{aligned}
+m &= \frac{B}{d\,b} && \text{each pipeline gets } B/d \text{ sequences} \\
+\frac{p-1}{m} &= \frac{(p-1)\,d\,b}{B} && \text{substitute } m \\
+&= \Big(1 - \frac1p\Big)\,\frac{n\,b}{t\,B} && d = \frac{n}{t\,p}
+\end{aligned}
+$$
+
+For a fixed cluster, batch and TP size, more stages always mean more bubble, and $p = 1$ has none. So use TP
+up to the size of a server, then only as many stages as the model needs to fit, and give the remaining GPUs to
+DP. The paper gives the same advice.
+
+The factor $n/B$ also explains why pipelines get worse as jobs grow. Llama 3 went from 8,192 to 16,384
+GPUs at the same global batch, so each pipeline dropped from 32 sequences to 16. With our $b = 1$, the
+bubble goes from $15/32 = 47\%$ to $15/16 = 94\%$ of the useful time, before interleaving divides it by $v$. With
+$v = 8$ it would be 6% and 12%. The paper reports 43% and 41% of peak FLOPs, and blames the
+drop on the smaller batch per DP group.
+
+## Pipelines in inference
+
+Serving has no backward pass, so nothing has to drain. New work can follow old work down the pipeline
+forever. But there is a new dependency: a sequence's next token can't start until the
+current one has come out of the *last* stage. A batch therefore has only one step in flight.
+
+<PipelineServing mode="decode" p={4} q={1} title="Decoding on 4 stages: A1 is the first token of batch A" />
+
+With one batch, each GPU works a quarter of the time. Raise the
+batches in flight to 4, and every GPU is busy, with four times the tokens. Batch A doesn't notice: it still
+gets a token every 4 stage times. With 6 it starts to queue and gets one every 6. For $q$ batches, a
+stage time $\tau$ and a hop of $\lambda$ stage times between stages:
+
+$$
+\text{time per token} = \tau \max\big(p\,(1 + \lambda),\; q\big)
+\qquad\qquad
+\text{GPU busy} = \frac{q}{\max\big(p\,(1+\lambda),\; q\big)}
+$$
+
+The first term is one trip through the stages, with the token sent back to stage 0 at the end, and the second is the wait while a stage serves the
+other batches.
+
+This is why vLLM [keeps at least $p$ batches in
+flight](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/vllm/config/vllm.py#L701-L708).
+The Llama 3 team reports the same effect for
+the 405B model on two servers (TP 8, PP 2): two microbatches improved throughput at the same batch size
+per microbatch, at some cost in latency.
+
+### Throughput yes, latency no
+
+Put numbers on that setup. In 16 bits, the 405B model is 812 GB, more than the 640 GB of a server with 8 H100s, so
+it needs two. A decode step must at least read the weights and the KV cache from memory, at 3.35 TB/s per
+GPU:
+
+- **Weights**: $812\ \text{GB} / (8 \cdot 3.35\ \text{TB/s}) = 30.3$ ms, half of it on each server.
+- **KV cache**: 504 KiB per token, so 2.25 GB for a sequence of 4,352 tokens: 0.084 ms per sequence.
+- **Communication**: 252 TP all-reduces at 10 µs each, and 10 µs per hop: 2.5 ms.
+
+| Batches in flight | Time per token | Tokens per second | GPU busy |
+| --- | ---: | ---: | ---: |
+| 1 of 64 sequences | 38.2 ms | 1,676 | 50% |
+| 2 of 32 sequences | 35.5 ms | 1,802 | 100% |
+| 2 of 64 sequences | 38.2 ms | 3,352 | 100% |
+
+These are lower bounds from a model, not measurements. Check the first row: $30.3 + 64 \cdot 0.084 + 2.5 = 38.2$ ms,
+and $64 / 0.0382 = 1676$. Splitting the same 64 sequences in two hardly helps, because each
+half still reads all the weights. The gain comes from the third row, *more* sequences.
+
+The time per token, however, never drops below the 30.3 ms of one server's bandwidth, whatever $p$
+is. TP makes all GPUs read at once, but PP makes them take turns. So in serving, PP buys capacity, and
+TP buys speed.<Sidenote>TP across all 16 GPUs would halve the read to 15.1 ms. But its 252 all-reduces now cross the
+network. A 16-GPU ring takes 30 steps of 10 µs, or 76 ms per token. An all-reduce in
+$\log_2 16 = 4$ steps would take 10 ms, and win on paper. What decides it is the latency of a small
+network all-reduce.</Sidenote>
+
+### Prefill is different
+
+The prompt's tokens are all known in advance, so there is nothing to wait for. Cut the prompt into $k$
+chunks, and chunk 2 can enter stage 0 while chunk 1 is in stage 1:
+
+<PipelineServing mode="prefill" p={4} q={4} title="One prompt in 4 chunks on 4 stages (dashed: first token)" />
+
+Let the whole prompt take $T_1$ through all the stages. If a chunk's time is proportional to its length, it
+takes $T_1/(kp)$ per stage:
+
+$$
+\begin{aligned}
+\text{time to first token} &= p \cdot \frac{T_1}{kp} + (k-1)\,\frac{T_1}{kp} && \text{first chunk, then one per slot} \\
+&= \frac{p + k - 1}{k\,p}\; T_1
+\end{aligned}
+$$
+
+With $k = p = 4$ that is $7/16$, or 44% of the unchunked time. So for long prompts, a pipeline does
+lower latency. vLLM does this: it [divides the prefill tokens that remain by the number of
+stages](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/docs/configuration/optimization.md#sizing-prefill-chunks),
+with a default minimum of 4,096 per chunk. Very small chunks lose, because real chunks have a
+fixed cost that this formula leaves out.
+
+## Summary
+
+- **The schedule is the only difference.** GPipe, 1F1B, interleaved 1F1B, zero-bubble and DualPipe run the same
+  forwards and backwards in a different order. 1F1B caps the memory, and the later ones shrink the bubble for
+  more communication, complexity or memory.
+- **The slowest stage sets the clock.** More microbatches shrink the fill-and-drain bubble, but not the
+  $1 - \bar t/t_{\max}$ lost to imbalance. Count the output head when dividing the layers.
+- **TP inside the server, PP across servers, DP with the rest.** TP sends the most by far, and PP and DP send
+  little enough for the network. Use only as many stages as the model needs to fit.
+- **In serving, keep $p$ batches in flight.** That fills the pipeline without slowing any batch. Each
+  token still passes through every stage in turn, so only long prompts, cut into chunks, get faster.
+
+## References
+
+- Huang et al., [GPipe: Efficient Training of Giant Neural Networks using Pipeline
+  Parallelism](https://arxiv.org/abs/1811.06965), 2019.
+- Narayanan et al., [Efficient Large-Scale Language Model Training on GPU Clusters Using
+  Megatron-LM](https://arxiv.org/abs/2104.04473), 2021.
+- Qi et al., [Zero Bubble Pipeline Parallelism](https://arxiv.org/abs/2401.10241), 2023.
+- DeepSeek-AI, [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437), 2024.
+- Llama Team, [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783), 2024. Section 3.3 covers
+  the training pipeline, Section 6.1 the serving one.

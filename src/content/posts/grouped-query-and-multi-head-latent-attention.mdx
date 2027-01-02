@@ -1,11 +1,22 @@
 ---
 title: "From Grouped-Query Attention to Multi-Head Latent Attention"
-description: "GQA shares key-value heads; MLA compresses keys and values into a learned latent. This post derives both designs, draws their architectures, and works through their KV-cache costs."
+description: "GQA shares key-value heads; MLA compresses keys and values into a learned latent. This post derives both designs, draws their architectures, and counts their KV caches at 128k tokens and the compute MLA pays for its savings."
 date: 2026-10-02
+updated: 2027-01-02
 tags: [Machine learning, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
+import {
+  V3,
+  cacheBytes,
+  flopsPerCachedToken,
+  headNumbers,
+  latentNumbers,
+  stepSeconds,
+} from "../../utils/attention/mlaCost";
+import DataBars from "../../utils/charts/DataBars.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
 import { NNGraph } from "../../utils/neuralnetwork/NNGraph";
 import NeuralNetworkGraph from "../../utils/neuralnetwork/NeuralNetworkGraph.astro";
 
@@ -132,6 +143,75 @@ export const mlaGraph = (() => {
   return g;
 })();
 
+export const absorbGraph = (() => {
+  const g = new NNGraph();
+  const q = g.node("input", "Content query q", {
+    detail: "new token, one per head",
+    shape: "n_h×d_head",
+  });
+  const down = g.node("linear", "Translate query", {
+    from: q,
+    detail: "once per new token",
+    shape: "n_h×d_c",
+    formula: String.raw`\tilde q_i = (W_i^{UK})^\top q_i^C`,
+  });
+  const cache = g.node("other", "Latent cache", {
+    detail: "L tokens, never expanded",
+    shape: "L×d_c",
+  });
+  const score = g.node("attention", "Score latents", {
+    from: [down, cache],
+    detail: "rotary scores added here",
+    shape: "n_h×L",
+    formula: String.raw`a_{j,i} = \operatorname{softmax}_j\!\left(\frac{\tilde q_i^\top c_j + (q_i^R)^\top k_j^R}{\sqrt{d_h + d_h^R}}\right)`,
+  });
+  const sum = g.node("attention", "Sum latents", {
+    from: [score, cache],
+    shape: "n_h×d_c",
+    formula: String.raw`\tilde o_i = \sum_j a_{j,i}\, c_j`,
+  });
+  g.node("linear", "Translate result", {
+    from: sum,
+    detail: "once per new token",
+    shape: "n_h×d_head",
+    formula: String.raw`o_i = W_i^{UV}\,\tilde o_i`,
+  });
+  return g;
+})();
+
+export const cacheRows = [
+  { label: "MHA", note: "128 KV heads", numbers: headNumbers(V3, 128) },
+  { label: "GQA", note: "8 KV heads", numbers: headNumbers(V3, 8) },
+  { label: "MQA", note: "1 KV head", numbers: headNumbers(V3, 1) },
+  { label: "MLA", note: "512 + 64 numbers", numbers: latentNumbers(V3), tone: 2 },
+].map(({ numbers, ...row }) => ({ ...row, value: cacheBytes(V3, numbers, 131072) / 2 ** 30 }));
+
+export const timeGroups = [
+  ["stored", "Stored K and V"],
+  ["rebuilt", "Latent, rebuilt every step"],
+  ["absorbed", "Latent, absorbed"],
+].map(([scheme, name]) => {
+  const t = stepSeconds(V3, scheme, 131072);
+  return {
+    name,
+    rows: [
+      { label: "reading the cache", value: t.memory * 1e3 },
+      { label: "arithmetic", value: t.compute * 1e3, tone: 2 },
+    ],
+  };
+});
+
+export const queryCurves = [
+  ["stored", "stored K and V", "muted"],
+  ["rebuilt", "rebuilt", 1],
+  ["absorbed", "absorbed", 2],
+].map(([scheme, name, tone]) => ({
+  name,
+  tone,
+  dashed: scheme === "stored",
+  points: Array.from({ length: 13 }, (_, i) => [2 ** i, flopsPerCachedToken(V3, scheme, 2 ** i) / 1e6]),
+}));
+
 ## Background
 
 A decoder generates one token at a time. At every layer, the new token's query attends to the
@@ -146,7 +226,8 @@ Two attention designs attack this memory cost in different ways. **Grouped-query
 Both preserve many query heads, but they choose very different things to remember about the past.
 
 This post first establishes multi-head attention as the baseline, then derives GQA and MLA,
-works through a cache-size example, and closes with the practical trade-offs. The architecture
+works through a cache-size example, first at a small scale and then at 128k tokens, and counts the
+compute MLA spends to save that memory. It closes with the practical trade-offs. The architecture
 figures use eight heads so the sharing is visible; production models are usually much wider.
 
 ## The expensive part of multi-head attention
@@ -483,6 +564,202 @@ as the cache size of GQA with 2.25 groups. Its reported 93.3% cache reduction co
 DeepSeek-V2 design with the preceding DeepSeek 67B model, so it should not be treated as a fixed
 property of MLA for every architecture.
 
+### The same comparison at 128k tokens
+
+Real models and long contexts make the gap concrete. Take the published shape of DeepSeek-V3: 61
+layers, 128 heads of width 128, $d_c=512$ and $d_h^R=64$. Keep everything fixed and swap only what the
+cache stores. The MLA row is the real model. The other three are hypothetical versions of it, with
+128, 8 and 1 KV heads. The context is $128\times1024=131{,}072$ tokens in bfloat16.
+
+<DataBars
+	title="KV cache of one 131,072-token sequence, 61 layers, bf16"
+	groups={[{ rows: cacheRows }]}
+	max={488}
+	format="number"
+	caption="GiB. A DeepSeek-V3-shaped model with four kinds of attention; only the MLA row exists. Computed, not measured."
+/>
+
+| Attention | Numbers per token per layer | KiB per token | GiB at 128k | Time to read it once |
+| --- | ---: | ---: | ---: | ---: |
+| MHA, 128 KV heads | 32,768 | 3,904 | 488 | 156 ms |
+| GQA, 8 KV heads | 2,048 | 244 | 30.5 | 9.8 ms |
+| MQA, 1 KV head | 256 | 30.5 | 3.8 | 1.2 ms |
+| MLA | 576 | 68.6 | 8.6 | 2.7 ms |
+
+Check the MLA row: $61\times576\times2=70{,}272$ bytes per token, which is the 70.272 KB that
+DeepSeek's own hardware paper reports. Times 131,072 tokens, that is 9.21 GB, or 8.6 GiB.<Sidenote>It is easy
+to get the MHA row wrong by using the model width, 7,168, in place of $n_hd_h=128\times128=16{,}384$.
+DeepSeek-V3's heads are together wider than its residual stream. With 7,168, the answer would be
+213.5 GiB.</Sidenote>
+
+The last column divides the bytes by 3.35 TB/s, the memory bandwidth of one H100. Every decode step
+reads the whole cache, so this is a floor on the time per token for one sequence on one such GPU. MHA
+fails twice: its cache would fill more than six 80 GB cards, and reading it would take 156 ms per token.
+Spreading it over more GPUs divides the time, but the bytes still have to be paid for.
+
+**MQA's cache is smaller than MLA's**, so size alone does not explain why DeepSeek chose MLA. Quality does.
+The DeepSeek-V2 paper trained 7B models that differ in their attention. They scored 45.2 on MMLU with MHA,
+41.2 with eight-group GQA and 37.9 with MQA. In a separate test on mixture-of-experts models of about
+250B parameters, MLA scored 59.0 against 57.5 for MHA, with 4% of the cache. These are one
+group's ablations, on its own data and recipe. They support this reading: in cache size MLA sits
+at 2.25 KV groups, and it did not show the loss that GQA and MQA did.
+
+## What MLA pays: reconstruction compute
+
+MLA's 57-fold smaller cache is not free. The attention formula still wants a key and a value for every head,
+and the cache no longer has them. Something must apply $W^{UK}$ and $W^{UV}$. How much that costs
+depends on where you apply them.
+
+Think of a library that stores books in a compact code. You can decode every book each time someone asks
+a question. Or you can translate the question into the code, search the coded books directly, and
+decode only the answer.
+
+### Three ways to run one decode step
+
+Count one layer, one new token, and $L$ cached tokens. A multiply and an add are two
+FLOPs, so multiplying a $p\times q$ matrix by a vector costs $2pq$. The softmax is left out.
+
+**1. Store full keys and values.** Expand each token once, when it arrives, and cache the result. This gives
+up the small cache. Each head takes a dot product of width $d_h+d_h^R$ for the score, then
+adds up values of width $d_h$:
+
+$$
+\begin{aligned}
+F_{\text{stored}} &= \underbrace{2n_h(d_h+d_h^R)}_{\text{scores}}+\underbrace{2n_hd_h}_{\text{weighted sum}}
+  && \text{per cached token} \\
+&= 2n_h(2d_h+d_h^R) && \text{collect terms} \\
+&= 2\cdot128\cdot(256+64)=81{,}920.
+\end{aligned}
+$$
+
+**2. Cache the latent and rebuild.** Every step first multiplies each cached latent by two matrices
+of shape $n_hd_h\times d_c$, then does the same attention as before:
+
+$$
+\begin{aligned}
+F_{\text{rebuilt}} &= 2\cdot 2\,(n_hd_h)\,d_c + F_{\text{stored}}
+  && \text{one product for K, one for V} \\
+&= 4\cdot16{,}384\cdot512+81{,}920 \\
+&= 33{,}554{,}432+81{,}920=33{,}636{,}352.
+\end{aligned}
+$$
+
+**3. Cache the latent and absorb.** Move the matrices to the other side. For the content score of head
+$i$ this is the rearrangement from [the absorption trick](#the-absorption-trick):
+
+$$
+\begin{aligned}
+(q_i^C)^{\mathsf T}k_{j,i}^C &= (q_i^C)^{\mathsf T}(W_i^{UK}c_j) && \text{definition of } k_{j,i}^C \\
+&= \big((W_i^{UK})^{\mathsf T}q_i^C\big)^{\mathsf T}c_j && \text{associativity; } (AB)^{\mathsf T}=B^{\mathsf T}A^{\mathsf T}.
+\end{aligned}
+$$
+
+For the values, let $a_{j,i}$ be the attention weight of head $i$ on token $j$:
+
+$$
+\begin{aligned}
+o_i &= \sum_j a_{j,i}\,W_i^{UV}c_j && \text{definition of } v_{j,i}^C \\
+&= W_i^{UV}\sum_j a_{j,i}\,c_j && \text{linearity: } W_i^{UV} \text{ does not depend on } j.
+\end{aligned}
+$$
+
+So each head translates its query into latent space once, scores and sums the latents themselves, and
+translates the one result back. In the figure, both up-projections now touch only the new token, and no
+arrow from the cache passes through them.
+
+<NeuralNetworkGraph graph={absorbGraph} direction="LR" title="Absorbed decode: the up-projections act on the query and the output, never on the cache" />
+
+The dot products are now $d_c$ wide instead of $d_h$:
+
+$$
+\begin{aligned}
+F_{\text{absorbed}} &= 2n_h(d_c+d_h^R)+2n_hd_c && \text{scores, then weighted sum} \\
+&= 2n_h(2d_c+d_h^R) && \text{collect terms} \\
+&= 2\cdot128\cdot(1{,}024+64)=278{,}528.
+\end{aligned}
+$$
+
+The two translations add $2\cdot2\,n_hd_hd_c=33.6$ million FLOPs per *new* token. That is the cost of
+rebuilding a single cached token, paid once instead of $L$ times.<Sidenote>DeepSeek's reference code applies
+$W^{UQ}$ and then $(W^{UK})^{\mathsf T}$, one after the other. Multiplying them into one matrix ahead of time would give
+a $d_c'\times d_c$ matrix per head: $128\times1{,}536\times512=101$ million numbers, against 34 million
+for the two factors. I checked all counts here with PyTorch's FLOP counter, and that rebuilding and absorbing
+give the same output to double precision.</Sidenote>
+
+### Is it a good trade?
+
+Put the work beside the bytes, with the H100 numbers from the [roofline post](/blog/transformer-roofline/):
+989 TFLOP/s and 3.35 TB/s. Its break-even point is 295 FLOPs per byte. Operations below that wait for memory,
+and operations above it wait for arithmetic.
+
+| One new token | Bytes read per cached token | FLOPs per cached token | FLOPs per byte |
+| --- | ---: | ---: | ---: |
+| Stored K and V | 65,664 | 81,920 | 1.2 |
+| Latent, rebuilt | 1,152 | 33,636,352 | 29,198 |
+| Latent, absorbed | 1,152 | 278,528 | 242 |
+
+Check the last row: $576$ numbers of two bytes are 1,152 bytes, and $278{,}528/1{,}152=242$. Both columns
+grow with $L$, so the intensity does not depend on the context length. Multiplying by 61 layers and 131,072
+tokens gives the best possible times:
+
+<DataBars
+	title="Attention over a 128k cache, one new token, 61 layers"
+	groups={timeGroups}
+	max={272}
+	format="number"
+	caption="Milliseconds on one H100 at peak bandwidth and peak bf16 speed, as if one GPU held the cache. The larger bar of each pair is the floor. Computed, not measured."
+/>
+
+- **Stored K and V** wait 157 ms for memory and compute for less than one. (The
+  shared rotary key adds a little to the 156 ms of plain MHA above.)
+- **Rebuilding every step is worse still.** It saves the bytes and then needs 272 ms of arithmetic. The
+  saving is real only if the up-projection stays off the cache.
+- **Absorbing** does 3.4 times the FLOPs of stored K and V, for 57 times fewer bytes. It needs 2.3 ms
+  of arithmetic, which fits beside the 2.7 ms of reading.
+
+At 242 FLOPs per byte, absorbed MLA sits just below the H100's knee at 295: it uses the
+memory and the arithmetic units almost equally. GQA cannot do that. It shrinks the bytes, but its
+intensity is about the number of query heads per KV head, 16 in the eight-group version.<Sidenote>These
+counts leave out the layer's own weights. In bf16 they take 374 MB per layer, more than the 151 MB of one
+sequence's 128k cache, so at batch size 1 they matter more. But a batch
+reads them once for all its sequences, while every sequence reads its own cache. An analysis by
+Geens and Verhelst includes the weights and finds that how you handle the absorbed matrix then
+becomes a trade-off of its own.</Sidenote>
+
+### Prefill turns the answer around
+
+With $m$ new tokens in one step, the rebuilt keys and values are shared by all $m$ queries. The
+absorbed version pays for its wider dot products $m$ times. Set the two costs per cached token equal:
+
+$$
+\begin{aligned}
+4n_hd_hd_c+2m\,n_h(2d_h+d_h^R) &= 2m\,n_h(2d_c+d_h^R) && \text{rebuilt = absorbed} \\
+2d_hd_c+m(2d_h+d_h^R) &= m(2d_c+d_h^R) && \text{divide by } 2n_h \\
+2d_hd_c &= 2m(d_c-d_h) && \text{subtract; } d_h^R \text{ cancels} \\
+m^\star &= \frac{d_hd_c}{d_c-d_h}=\frac{128\cdot512}{384}\approx171. && \text{divide by } 2(d_c-d_h)
+\end{aligned}
+$$
+
+<DataPlot
+	title="Cost per cached token as more tokens are processed at once"
+	x={{ min: 1, max: 4096, log: true, ticks: [1, 4, 16, 64, 256, 1024, 4096], label: "new tokens in the step, m" }}
+	y={{ min: 0.05, max: 2000, log: true, ticks: [0.1, 1, 10, 100, 1000], label: "million FLOPs, one layer", short: "million FLOPs" }}
+	series={queryCurves}
+	refs={[{ x: 171, text: "m = 171" }]}
+	caption="DeepSeek-V3's shape. Left of the dashed line, absorb. Right of it, rebuild: the fixed cost of the up-projections is spread over many queries, and the curve joins the stored one. The two one-off translations of the absorbed form are left out, as in the derivation. Hover for values."
+/>
+
+A decode step has $m=1$, and absorbing wins by a factor of 121. A prompt of thousands of tokens is on the other side. So an
+engine wants both. SGLang's DeepSeek code (v0.4.6)
+[chooses per batch](https://github.com/sgl-project/sglang/blob/84022c0e563c9b519fa16bf0eb7f9d750a728531/python/sglang/srt/models/deepseek_v2.py#L570):
+by default, a prefill with no cached prefix runs ordinary multi-head attention on rebuilt keys and values. Decode
+uses the absorbed form, and so does verifying the few tokens of a speculative draft.
+
+In prefill, rebuilding is not even an extra cost. Every attention design must produce keys and values for the
+new tokens. MHA would use two $16{,}384\times7{,}168$ matrices, 470 million FLOPs per token. MLA goes
+through the 512-wide bottleneck, and needs $2\cdot7{,}168\cdot576+33.6\text{ million}=41.8$ million,
+11 times fewer. The reconstruction bill arrives only when you decode without absorbing.
+
 ## Choosing between them
 
 GQA is the simpler serving design. It changes the number of KV projection heads, and mature
@@ -518,6 +795,11 @@ budget, serving implementation, and memory target.
   per token per layer.
 - Decoupled RoPE keeps position-dependent rotation away from the compressed content path, which
   enables key and value projection weights to be absorbed into the query and output projections.
+- At 128k tokens, a DeepSeek-V3-shaped model needs 488 GiB of cache per sequence with MHA, 30.5 with
+  eight-head GQA, 3.8 with MQA and 8.6 with MLA.
+- Absorbed MLA does 3.4 times the FLOPs of attention on stored keys and values and reads 57 times fewer
+  bytes. Rebuilding keys and values at every decode step would cost more time than it saves; in a
+  long prefill, rebuilding is the cheaper choice.
 - GQA is structurally simpler; MLA offers a more flexible learned bottleneck but needs specialized
   training and inference support.
 
@@ -527,3 +809,8 @@ budget, serving implementation, and memory target.
 2. Shazeer, [Fast Transformer Decoding: One Write-Head is All You Need](https://arxiv.org/abs/1911.02150), 2019.
 3. Ainslie et al., [GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints](https://arxiv.org/abs/2305.13245), 2023.
 4. DeepSeek-AI, [DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model](https://arxiv.org/abs/2405.04434), 2024.
+5. DeepSeek-AI, [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437), 2024. Section 4.2 gives the shape used in the 128k example.
+6. Zhao et al., [Insights into DeepSeek-V3: Scaling Challenges and Reflections on Hardware for AI Architectures](https://arxiv.org/abs/2505.09343), 2025. Table 1 lists KV cache per token.
+7. Geens and Verhelst, [Hardware-Centric Analysis of DeepSeek's Multi-Head Latent Attention](https://arxiv.org/abs/2506.02523), 2025.
+8. DeepSeek-AI, [reference inference code](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/model.py#L471), with "naive" and "absorb" paths.
+9. SGLang, [`deepseek_v2.py`](https://github.com/sgl-project/sglang/blob/84022c0e563c9b519fa16bf0eb7f9d750a728531/python/sglang/srt/models/deepseek_v2.py), v0.4.6.

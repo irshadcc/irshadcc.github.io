@@ -1,0 +1,291 @@
+---
+// What a long prompt does to the requests that are already decoding, on a time axis in ms. Top row:
+// the engine's steps, drawn as long as they take, tinted when they carry prompt tokens. Middle row:
+// when each running request gets a token, with the longest gap marked. Bottom row: the new request
+// waiting for its first token. Buttons pick the token budget per step, up to "whole prompt" (no
+// chunking). Every view is drawn at build time; the script only switches between them.
+// Times are the best case of a roofline model (prefillStall.ts), Llama 3 8B on one H100.
+// Usage in .mdx:
+//   <PrefillStall />
+//   <PrefillStall budgets={[512, 2048]} initial={512} prompt={4096} until={120} />
+// budgets are tokens per step, decodes included; 0 stands for the whole prompt at once.
+import { simulateStall } from "./prefillStall";
+
+interface Props {
+	budgets?: number[];
+	initial?: number;
+	decoding?: number;
+	context?: number;
+	prompt?: number;
+	/** Length of the time axis in ms. */
+	until?: number;
+	title?: string;
+}
+
+const {
+	budgets = [0, 4096, 2048, 1024, 512, 256],
+	initial = budgets[0],
+	decoding = 32,
+	context = 2048,
+	prompt = 8192,
+	until = 290,
+	title = "One long prompt arrives while other requests are decoding",
+} = Astro.props;
+
+const W = 660;
+const L = 92;
+const R = 12;
+const LEAD = 24; // ms of plain decoding shown before the prompt arrives
+const x = (ms: number) => L + ((ms + LEAD) / (until + LEAD)) * (W - L - R);
+const f = (n: number) => n.toFixed(1);
+const fmt = (n: number) => n.toLocaleString("en-US");
+const ticks = Array.from(
+	{ length: Math.floor(until / 50) + 1 },
+	(_, i) => i * 50,
+);
+
+const views = budgets.map((b) => {
+	const run = (chunks: boolean) =>
+		simulateStall({
+			decoding,
+			context,
+			prompt: chunks ? prompt : 0,
+			budget: b === 0 ? Number.POSITIVE_INFINITY : b,
+			until: chunks ? until : LEAD - 8,
+		});
+	const before = run(false).steps;
+	const shift = before[before.length - 1].end;
+	const res = run(true);
+	const steps = [
+		...before.map((s) => ({
+			...s,
+			start: s.start - shift,
+			end: s.end - shift,
+		})),
+		...res.steps,
+	].filter((s) => s.end <= until);
+	const worst = res.steps
+		.slice(0, res.prefillSteps)
+		.reduce((a, s) => (s.end - s.start > a.end - a.start ? s : a));
+	return { b, steps, worst, res };
+});
+---
+
+<figure class="ps">
+	<figcaption class="ps-title">{title}</figcaption>
+	<div class="ps-tabs" role="group" aria-label="Token budget per step">
+		<span>Tokens per step:</span>
+		{
+			budgets.map((b) => (
+				<button type="button" data-b={b} aria-pressed={b === initial ? "true" : "false"}>
+					{b === 0 ? "whole prompt" : fmt(b)}
+				</button>
+			))
+		}
+	</div>
+	{
+		views.map(({ b, steps, worst, res }) => (
+			<div class="ps-view" data-b={b} hidden={b !== initial}>
+				<div class="ps-canvas">
+					<svg viewBox={`0 0 ${W} 176`} role="img" aria-label={`Longest gap ${f(res.worstGap)} ms, first token after ${f(res.ttft)} ms`}>
+						<text class="row" x={L - 10} y="45">GPU steps</text>
+						{steps.map((s) => (
+							<rect class={s.chunk ? "step fill" : "step"} x={f(x(s.start))} y="28" width={f(x(s.end) - x(s.start))} height="26">
+								<title>{`${f(s.end - s.start)} ms: ${decoding} decode tokens${s.chunk ? ` + ${fmt(s.chunk)} prompt tokens` : ""}, ${s.bound}-bound`}</title>
+							</rect>
+						))}
+						<text class="row" x={L - 10} y="82">Running</text>
+						<text class="row" x={L - 10} y="94">requests</text>
+						<line class="rail" x1={L} x2={W - R} y1="85" y2="85" />
+						{steps.map((s) => (
+							<circle class="tok" cx={f(x(s.end))} cy="85" r="2.6" />
+						))}
+						<line class="gap" x1={f(x(worst.start))} x2={f(x(worst.end))} y1="85" y2="85" />
+						<text class="gaplab" x={f(Math.min(Math.max(x((worst.start + worst.end) / 2), L + 60), W - 66))} y="104">
+							{`longest gap ${f(res.worstGap)} ms`}
+						</text>
+						<text class="row" x={L - 10} y="126">New</text>
+						<text class="row" x={L - 10} y="138">request</text>
+						<line class="wait" x1={f(x(0))} x2={f(x(res.ttft))} y1="129" y2="129" />
+						{steps
+							.filter((s) => s.end >= res.ttft - 1e-6)
+							.map((s) => (
+								<circle class="tok" cx={f(x(s.end))} cy="129" r="2.6" />
+							))}
+						<text class="ttft" x={f(x(res.ttft / 2))} y="122">{`first token after ${f(res.ttft)} ms`}</text>
+						<line class="arrive" x1={f(x(0))} x2={f(x(0))} y1="18" y2="150" />
+						<text class="tick" x={f(x(0))} y="13">prompt arrives</text>
+						{ticks.map((t) => (
+							<>
+								<line class="axis" x1={f(x(t))} x2={f(x(t))} y1="150" y2="154" />
+								<text class="tick" x={f(x(t))} y="167">{t === ticks[ticks.length - 1] ? `${t} ms` : t}</text>
+							</>
+						))}
+						<line class="axis" x1={L} x2={W - R} y1="150" y2="150" />
+					</svg>
+				</div>
+				<p class="ps-note">
+					{`${fmt(prompt)} prompt tokens in ${res.prefillSteps} step${res.prefillSteps > 1 ? "s" : ""}. `}
+					{b === 0
+						? "The running requests get nothing until the whole prompt is done."
+						: `Each step also gives all ${decoding} running requests a token.`}
+				</p>
+			</div>
+		))
+	}
+	<div class="ps-legend">
+		<span><i class="sw"></i>decodes only</span>
+		<span><i class="sw fill"></i>decodes + prompt tokens</span>
+		<span><i class="dot"></i>a token arrives</span>
+	</div>
+</figure>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>(".ps")) {
+		const buttons = fig.querySelectorAll<HTMLButtonElement>("button[data-b]");
+		for (const btn of buttons)
+			btn.addEventListener("click", () => {
+				for (const b of buttons)
+					b.setAttribute("aria-pressed", String(b === btn));
+				for (const v of fig.querySelectorAll<HTMLElement>(".ps-view"))
+					v.hidden = v.dataset.b !== btn.dataset.b;
+			});
+	}
+</script>
+
+<style>
+	.ps {
+		margin: 1.75rem 0;
+		font-family: var(--sans);
+		--ps-fill: #e8a33d;
+		--ps-gap: #c2410c;
+	}
+	@media (prefers-color-scheme: dark) {
+		.ps {
+			--ps-fill: #b9791f;
+			--ps-gap: #fb923c;
+		}
+	}
+	.ps-title {
+		text-align: center;
+		font-size: 0.9rem;
+		font-weight: 600;
+		margin-bottom: 0.5rem;
+	}
+	.ps-tabs {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		align-items: center;
+		gap: 0.35rem;
+		margin-bottom: 0.6rem;
+		font-size: 0.78rem;
+		color: var(--muted);
+	}
+	.ps-tabs button {
+		font: inherit;
+		color: var(--text);
+		background: var(--surface);
+		border: 1px solid var(--faint);
+		border-radius: 5px;
+		padding: 0.2rem 0.55rem;
+		cursor: pointer;
+	}
+	.ps-tabs button[aria-pressed="true"] {
+		border-color: var(--accent);
+		color: var(--accent);
+		font-weight: 600;
+	}
+	.ps-view[hidden] {
+		display: none;
+	}
+	.ps-canvas {
+		overflow-x: auto;
+	}
+	.ps svg {
+		display: block;
+		width: 100%;
+		min-width: 34rem;
+		height: auto;
+	}
+	.ps text {
+		font: 11px var(--sans);
+		fill: var(--muted);
+		text-anchor: middle;
+	}
+	.ps text.row {
+		text-anchor: end;
+		fill: var(--text);
+	}
+	.ps text.gaplab {
+		fill: var(--ps-gap);
+		font-weight: 600;
+	}
+	.ps text.ttft {
+		fill: var(--text);
+		font-weight: 600;
+		text-anchor: middle;
+	}
+	.step {
+		fill: var(--surface);
+		stroke: var(--muted);
+		stroke-width: 0.8;
+	}
+	.step.fill {
+		fill: var(--ps-fill);
+	}
+	.rail,
+	.axis {
+		stroke: var(--faint);
+	}
+	.tok {
+		fill: var(--text);
+	}
+	.gap {
+		stroke: var(--ps-gap);
+		stroke-width: 3;
+	}
+	.wait {
+		stroke: var(--muted);
+		stroke-dasharray: 4 3;
+	}
+	.arrive {
+		stroke: var(--accent);
+		stroke-dasharray: 2 3;
+	}
+	.ps-note {
+		text-align: center;
+		font-size: 0.8rem;
+		color: var(--muted);
+		margin: 0.3rem 0 0;
+	}
+	.ps-legend {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 0.3rem 1rem;
+		margin-top: 0.4rem;
+		font-size: 0.75rem;
+		color: var(--muted);
+	}
+	.ps-legend span {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+	}
+	.sw {
+		width: 0.85rem;
+		height: 0.85rem;
+		background: var(--surface);
+		border: 1px solid var(--muted);
+	}
+	.sw.fill {
+		background: var(--ps-fill);
+	}
+	.dot {
+		width: 0.4rem;
+		height: 0.4rem;
+		border-radius: 50%;
+		background: var(--text);
+	}
+</style>

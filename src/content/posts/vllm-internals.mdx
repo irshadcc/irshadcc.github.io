@@ -2,6 +2,7 @@
 title: "Inside vLLM: From an HTTP Request to a CUDA Kernel"
 description: "How vLLM serves a language model: its processes, the path of one request from the API server through the scheduler to the GPU, the paged KV cache and its prefix cache, the CUDA kernels that write and read that cache, and prefill/decode disaggregation over NIXL."
 date: 2026-10-03
+updated: 2027-01-02
 tags: [Inference, Draft]
 ---
 
@@ -12,6 +13,9 @@ import BatchTimeline from "../../utils/inference/BatchTimeline.astro";
 import BlockPoolSteps from "../../utils/inference/BlockPoolSteps.astro";
 import PagedAddress from "../../utils/inference/PagedAddress.astro";
 import TokenStrip from "../../utils/inference/TokenStrip.astro";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import { asyncSpecFigure } from "../../utils/inference/asyncSpec";
+import { hybridPoolFigure } from "../../utils/inference/hybridPool";
 import {
 	vllmNodes,
 	vllmEdges,
@@ -42,8 +46,10 @@ what a "prefix cache hit" saves.
 
 We follow one request through vLLM, reading the code at each step. First the processes and what
 each one owns. Then the request's path: the HTTP route, the chat template, tokenization, the
-engine core loop, the scheduler, the GPU worker and, on the way back, detokenization. Then the KV
-cache: how big it is, how it is laid out, and how blocks are allocated, shared and evicted. Then
+engine core loop, the scheduler, the GPU worker, how speculative decoding runs without making the
+GPU wait for the scheduler and, on the way back, detokenization. Then the KV cache: how big it is,
+how it is laid out, how blocks are allocated, shared and evicted, and how one pool serves models
+that mix several kinds of attention. Then
 multimodal requests: how an image in a chat message becomes a run of placeholder tokens, when the
 vision encoder runs, and how its output replaces those tokens' embeddings. Then the CUDA code that
 writes keys and values into the cache, reads them back during attention, merges partial attention
@@ -92,6 +98,7 @@ runner. The table lists the ones this post touches.
 | Chunked prefill | A long prompt is split across steps and shares them with decodes | `Scheduler.schedule()` |
 | Paged KV cache | The cache is split into fixed-size blocks; a block table maps a request to them | `KVCacheManager`, `BlockPool` |
 | Prefix caching | Full blocks are hashed and reused by later requests with the same prefix | `BlockPool`, `kv_cache_utils.py` |
+| Hybrid KV cache | One pool serves full-attention, sliding-window and Mamba layers | `HybridKVCacheCoordinator` |
 | CUDA graphs, `torch.compile` | The forward pass is captured once and replayed with little CPU overhead | model runner, `vllm/compilation/` |
 | Tensor, pipeline, data, expert parallelism | One model across many GPUs | `vllm/distributed/`, executors |
 | Speculative decoding | A cheap proposer drafts tokens, the model verifies several per step | `vllm/v1/spec_decode/` |
@@ -428,7 +435,8 @@ CPU overlaps the GPU. **Async scheduling**, on by default unless an option confl
 further: the loop runs `step_with_batch_queue()`, which keeps two steps in flight (one more per
 pipeline stage) and schedules step $n+1$ before step $n$'s tokens are known. The new tokens'
 positions are reserved as placeholders and filled in on the GPU, so the CPU work of one step hides
-behind the GPU work of the previous one.
+behind the GPU work of the previous one. [Speculative decoding](#async-scheduling-with-speculative-decoding)
+makes this harder, because then even the number of new tokens is unknown.
 
 ### The scheduler: one token budget
 
@@ -612,8 +620,113 @@ The runner then runs the model. For decode-heavy batches it replays a **CUDA gra
 start-up for that batch size, which replaces thousands of kernel launches from Python with one
 launch. The graph reads its inputs from fixed buffers, which is why the runner copies inputs into
 persistent tensors instead of allocating new ones, and why padded slots are marked with slot
-$-1$, which the cache kernels skip. Finally the runner samples, and the sampled token ids go back
-to the engine core.
+$-1$, which the cache kernels skip. [Which graph runs a given
+step](/blog/vllm-sglang-model-integration/#cuda-graphs-which-graph-runs-this-step) is covered in a
+separate post. Finally the runner samples, and the sampled token ids go back to the engine core.
+
+### Async scheduling with speculative decoding
+
+**Speculative decoding** lets one forward pass produce several tokens. A cheap **drafter** (a small
+model or an extra head) proposes $k$ tokens. The large model runs on the last sampled token plus
+the $k$ drafts, then accepts a prefix of the drafts and samples one more token after it. A pass
+that accepts $a$ drafts yields $a + 1$ tokens, with $a$ anywhere from 0 to $k$.
+
+That is a problem for async scheduling, which plans step $n+1$ while step $n$ is still running.
+Without drafts, only the *value* of the next token is missing, and a placeholder stands in for it.
+With drafts, the *number* of tokens is missing too, and so are the positions at which step $n+1$
+must run. Waiting for the count would bring back the idle GPU that async scheduling removes.
+
+vLLM's answer is to split the work by what depends on the count:
+
+- **The query length does not.** A decoding request always gets $1 + k$ tokens, however many drafts
+  the last step accepted. So the CPU can fix the batch's shape and choose a CUDA graph in advance.
+- **The positions and token ids do.** The CPU never sends them. Small Triton kernels at the start of
+  step $n+1$ read them from GPU state that step $n$ has just updated.
+
+The CPU side is optimistic: it assumes every draft will be accepted
+([`AsyncScheduler._update_after_schedule()`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/core/sched/async_scheduler.py#L26)),
+and takes the rejected ones off when the result arrives
+([`Scheduler.update_from_output()`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/core/sched/scheduler.py#L2062)):
+
+```python
+# after scheduling: the step will produce 1 token plus all its drafts
+request.num_output_placeholders += (
+    self.num_sampled_tokens_per_step + cur_num_spec_tokens
+)
+request.spec_token_ids = self._spec_token_placeholders      # [-1] * k
+
+# when the step's result arrives
+num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+num_rejected = num_draft_tokens - num_accepted
+request.num_computed_tokens -= num_rejected
+request.num_output_placeholders -= num_rejected
+```
+
+The worker keeps its own `num_computed_tokens` in GPU memory. Right after sampling,
+[`_post_update_kernel`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/worker/gpu/input_batch.py#L556)
+advances it by the true amount, and the next step's
+[`_prepare_pos_seq_lens_kernel`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/worker/gpu/input_batch.py#L347)
+derives positions and sequence lengths from it:
+
+```python
+# _post_update_kernel, end of step n
+computed_delta = query_len - num_rejected
+tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + computed_delta)
+
+# _prepare_pos_seq_lens_kernel, start of step n+1
+num_computed_tokens = tl.load(num_computed_tokens_ptr + req_state_idx)
+tl.store(seq_lens_ptr + req_id, num_computed_tokens + query_len)
+pos = num_computed_tokens + block
+```
+
+A third kernel, `_combine_sampled_and_draft_tokens_kernel`, copies the last sampled token and the
+drafts into `input_ids`. All of this is queued on one CUDA stream, which runs kernels in order, so
+step $n+1$ sees step $n$'s result without the CPU taking part. The sampled ids are copied to the CPU
+on a separate stream, for the scheduler and the client.
+
+Step through one request with a 5-token prompt and $k = 3$. Compare the two rows: the top one is
+what the scheduler planned, the bottom one is where the GPU really ran.
+
+<AlgoSteps figure={asyncSpecFigure()} step={4} />
+
+Check "result 1" by hand. Step 1 ran at positions 5–8 and accepted 1 of its 3 drafts, so the GPU's
+counter moves from 5 to $5 + 4 - 2 = 7$. Step 2 had been planned from position 9, and runs from
+position 7 instead. It overwrites the keys and values of the two rejected drafts, so nothing has to
+be erased.<Sidenote>The figure is a simulation in `asyncSpec.ts` of the rules quoted here. Its
+scheduler counters were compared with vLLM's own `AsyncScheduler` methods on 200 random requests
+(5,000 states). The GPU row follows the Triton kernels, which could not be run here without a
+GPU.</Sidenote>
+
+How wrong can the plan be? Let $G_n$ be the position at which step $n$ really starts, $P_n$ the
+planned one, and $r_n$ the number of drafts step $n$ rejects. When the scheduler plans step $n+1$
+it has already processed step $n-1$, so it knows $G_n$ exactly:
+
+$$
+\begin{aligned}
+P_{n+1} &= G_n + (1 + k) && \text{assume all of step } n \text{ is accepted} \\
+G_{n+1} &= G_n + (1 + k) - r_n && \text{what } \texttt{\_post\_update\_kernel} \text{ stores} \\
+P_{n+1} - G_{n+1} &= r_n && \text{subtract the second line from the first} \\
+0 \le P_{n+1} - G_{n+1} &\le k && \text{a step rejects between 0 and } k \text{ drafts}
+\end{aligned}
+$$
+
+So the plan is never too low and at most $k$ tokens too high, and the error does not build up over
+steps. That makes it safe to use for memory. The scheduler allocates KV blocks for the planned
+positions, which always cover the real ones, and the price is at most $k$ token slots per request
+reserved a little early.<Sidenote>A drafter with its own KV cache adds another margin,
+`num_lookahead_tokens`, for the positions it writes while it drafts ahead of the large
+model.</Sidenote>
+
+Two cases limit the trick:
+
+- **The drafter must run on the GPU.** vLLM's original n-gram drafter searches the token ids with
+  CPU code, so it needs each step's real tokens before it can propose the next ones. Choosing it
+  turns async scheduling off. EAGLE, multi-token prediction, draft models and a GPU version of the
+  n-gram drafter keep it on
+  ([`VllmConfig`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/config/vllm.py#L1571)).
+- **Structured output needs the real tokens on the CPU,** because the grammar that masks the logits
+  runs there. For a batch with such a request, the engine still starts the forward pass early but
+  holds back sampling until the previous result has arrived.
 
 ### Back to text: incremental detokenization
 
@@ -815,6 +928,119 @@ Three rules from the code produce what you see:
 The free queue is a hand-written linked list rather than a Python `deque` because a hit must
 remove a block from the middle of the queue in $O(1)$. The `KVCacheBlock` objects carry their own
 `prev_free_block` and `next_free_block` pointers, so no list nodes are allocated.
+
+### Hybrid models: one pool for several kinds of attention
+
+So far every layer kept the keys and values of every token. Many recent models mix in layers that
+need less. A **sliding-window** layer attends only to the last $W$ tokens, and a **Mamba** layer (a
+state-space model, which like other recurrent layers summarises the past in a fixed-size state)
+keeps one state per sequence, however long it is. Gemma 3 27B, for example, has 62 layers: every
+sixth one uses full attention, 10 in all, and the other 52 have a window of 1,024
+tokens.<Sidenote>From Google's
+[`config.py`](https://github.com/google/gemma_pytorch/blob/014acb7ac4563a5f77c76d7ff98f31b568c16508/gemma/config.py#L277)
+for the 27B model.</Sidenote>
+
+There are two simple ways to give such a model a KV cache, and both waste memory. Treating every
+layer as full attention stores old tokens that the sliding layers will never read. Splitting the
+memory into one pool per layer type fixes the split at start-up, but the right split depends on the
+requests: short prompts fill the sliding pool first, long ones the full pool, and the other pool
+sits idle.
+
+vLLM instead keeps the single pool and gives each request **several block tables**. Three rules
+make that work:
+
+- **Layers are split into groups of equal size.** All layers in a **KV cache group** have the same
+  kind of attention and share one block table. The group size is normally the layer count of the
+  rarest kind
+  ([`_get_kv_cache_groups_uniform_page_size()`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/core/kv_cache_utils.py#L1470)).
+  Gemma 3 27B gets one group of 10 full layers and $\lceil 52 / 10 \rceil = 6$ groups of sliding
+  layers.
+- **Every block has the same size in bytes.** Then any free block can serve any group, and freeing a
+  block never leaves a hole that only some layers can use.
+- **Blocks that a group no longer needs go back to the pool at once.** Before each allocation, a
+  sliding group frees every block that lies entirely outside the window and puts a shared **null
+  block** in its place, so that positions still line up
+  ([`remove_skipped_blocks()`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/core/single_type_kv_cache_manager.py#L690)).
+
+Here is a toy model with one full group and two sliding groups, blocks of 4 tokens and a window of
+8. In the top row, look at which blocks change hands; in the tables, look at the ∅ entries.
+
+<AlgoSteps figure={hybridPoolFigure()} step={2} />
+
+Check the second step. A has computed 16 tokens, and its next token attends to itself and the 7
+before it, positions 9 to 16. Positions 0 to 8 are out of reach, $16 - 8 + 1 = 9$ tokens, which is
+$\lfloor 9 / 4 \rfloor = 2$ whole blocks per sliding group. Those four blocks are what lets B in. If
+all three groups were treated as full attention, A would hold $3 \times 5 = 15$ of the 16 blocks and
+B, which needs 3 new ones, would have to wait.<Sidenote>Both outcomes, and every block id in the
+figure, come from running vLLM's own `KVCacheManager` at the pinned commit. The figure's code
+(`hybridPool.ts`) was also compared with it on 300 random request sequences.</Sidenote>
+
+#### Prefix hits need agreement
+
+A prefix is only reusable if every group can continue from it, and groups need different things. A
+full group needs **all** blocks of the prefix. A sliding group needs only the last
+$\lceil (W - 1) / B \rceil$ of them, here $\lceil 7 / 4 \rceil = 2$, because the next token never
+looks further back. A Mamba group needs just the one state saved at the end of the prefix.
+
+The
+[`HybridKVCacheCoordinator`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/core/kv_cache_coordinator.py#L620)
+therefore starts with the full group, scanning left to right until the first miss. It then asks the
+other kind for its longest hit within that length, scanning right to left. For a model with one
+kind besides full attention, one such round is enough: cutting a full-attention prefix shorter
+always leaves a valid prefix.
+
+#### What it saves for Gemma 3 27B
+
+A Gemma 3 27B layer has 16 KV heads of size 128, so in bf16 one token takes
+$2 \cdot 16 \cdot 128 \cdot 2 = 8{,}192$ bytes per layer. One block id covers 16 tokens in 10 layers:
+$16 \cdot 10 \cdot 8\ \text{KiB} = 1.25$ MiB. A request that has computed $L$ tokens and is about to
+compute the next one holds
+
+$$
+\underbrace{\left\lceil \frac{L + 1}{16} \right\rceil}_{\text{full group}}
+\qquad\text{and}\qquad
+\underbrace{\left\lceil \frac{L + 1}{16} \right\rceil -
+\left\lfloor \frac{\max(0,\, L - 1024 + 1)}{16} \right\rfloor}_{\text{each of the 6 sliding groups}}
+$$
+
+blocks: one for every 16 tokens, minus the whole blocks that have left the window. For $L = 8{,}192$
+that is 513 blocks for the full group and $513 - 448 = 65$ for each sliding group, $513 + 6 \cdot 65 =
+903$ in total, or 1.10 GiB. Storing all 62 layers in full would take 3.88 GiB.
+
+| Tokens computed | Full group | Six sliding groups | One pool (GiB) | All layers full (GiB) | Ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 65 | 390 | 0.56 | 0.49 | 0.9× |
+| 4,096 | 257 | 390 | 0.79 | 1.95 | 2.5× |
+| 8,192 | 513 | 390 | 1.10 | 3.88 | 3.5× |
+| 32,768 | 2,049 | 390 | 2.98 | 15.51 | 5.2× |
+
+The first row is a small loss. Six groups of 10 have room for 60 sliding layers and the model has
+52, so 8 layers' worth of each sliding block id is padding. At 8,192 tokens the padding is 5.8% of
+what the request holds.
+
+The table also shows why a fixed split fails: the full group needs a sixth as much as the sliding
+groups at 1,024 tokens, and five times as much at 32,768. Take 40 GiB of cache, which is 32,768
+block ids. Split in the proportion that suits 8,192-token requests, it holds 36 requests of 1,024
+tokens or 9 of 32,768. One shared pool holds 72 or 13.<Sidenote>Block counts come from vLLM's
+`KVCacheManager`, one request at a time and with no step in flight. Async scheduling frees blocks
+slightly later, because a step that is still running may read them. The fixed split is a
+hypothetical comparison: 18,615 blocks for the full group and 14,153 for the sliding
+ones.</Sidenote>
+
+#### When layers need different block sizes
+
+The equal-size rule is harder to meet when a token costs different amounts in different layers, or
+when a layer has no per-token cost at all, like Mamba.
+[`unify_kv_cache_spec_page_size()`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/core/kv_cache_utils.py#L1400)
+takes the largest block in the model as the target. An attention layer with smaller blocks gets more
+tokens per block if the sizes divide evenly, and padding otherwise. A Mamba state cannot be split by
+tokens, so it is padded to the full block.
+
+Mamba layers also make speculative decoding more expensive. Rejected keys and values are simply
+overwritten, as the previous figures showed, but a state that has absorbed a rejected token cannot
+be rolled back. So by default vLLM reserves an extra state block for each draft token
+([`MambaSpec`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/kv_cache_interface.py#L1042),
+`num_speculative_blocks`).
 
 ## Multimodal requests
 
@@ -1454,9 +1680,13 @@ transfer, would be four times larger.</Sidenote>
 - The scheduler has no prefill or decode phase: every request is a count of tokens behind, and
   each step hands out one **token budget**, running requests first, cutting long prompts into
   chunks.
+- **Async scheduling** plans the next step while the current one runs. With **speculative decoding**
+  the CPU plans as if every draft were accepted, at most $k$ tokens too far, and the GPU works out
+  the real positions from its own counter.
 - The KV cache is a pool of fixed-size **blocks**. Block tables map requests to blocks; a chained
   hash of each full block makes **prefix caching** a lookup; freed blocks stay cached until the
-  free queue reaches them.
+  free queue reaches them. **Hybrid models** share that one pool: each group of similar layers has
+  its own block table and returns blocks as soon as they leave its window.
 - An **image** becomes a run of identical placeholder tokens, as many as the vision encoder
   outputs (1,196 for a 1280×720 image in Qwen2-VL). The scheduler runs the encoder when those
   tokens are reached, caches its output by image hash, and the worker writes the embeddings over
@@ -1472,6 +1702,7 @@ transfer, would be four times larger.</Sidenote>
 
 - W. Kwon et al., [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180), SOSP 2023.
 - vLLM source at commit [`b0e21b3`](https://github.com/vllm-project/vllm/tree/b0e21b308352587a6fd02f72722a2e815bfd62f0): `vllm/v1/engine/`, `vllm/v1/core/`, `vllm/v1/worker/gpu/`, `csrc/libtorch_stable/cache_kernels.cu`, `csrc/custom_all_reduce.cuh`, `vllm/distributed/kv_transfer/kv_connector/v1/nixl/`.
+- vLLM design documents at the same commit: [Hybrid KV Cache Manager](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/docs/design/hybrid_kv_cache_manager.md) and [Model Runner V2](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/docs/design/model_runner_v2.md).
 - vLLM's FlashAttention fork at [`9cd61de`](https://github.com/vllm-project/flash-attention/tree/9cd61de38763d712bb6ce56e2a02cc2bf718c89f), `csrc/flash_attn/src/flash_fwd_kernel.h` and `utils.h`.
 - Y. Zhong et al., [DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving](https://arxiv.org/abs/2401.09670), OSDI 2024.
 - Section 2.2 of Y. Ye et al., [FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving](https://arxiv.org/abs/2501.01005), cited in `merge_attn_states.cu` for the merge formula.

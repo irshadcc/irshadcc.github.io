@@ -6,6 +6,8 @@
 // of cuda_occupancy.h. Nsight Compute reports the same quantities as
 // launch__occupancy_limit_{blocks,registers,shared_mem,warps} and
 // sm__maximum_warps_per_active_cycle_pct.
+// Checked against NVIDIA's own calculator (ncu_occupancy, shipped with Nsight Compute 2026.4.1)
+// on 1,530 configurations each for compute capability 8.0 and 9.0.
 // The functions are pure so they can be tested with `node --experimental-strip-types`.
 
 export interface SmLimits {
@@ -35,6 +37,14 @@ export const CC80: SmLimits = {
 	smemPerBlockMax: 163 * 1024,
 	smemAllocUnit: 128,
 	smemReservedPerBlock: 1024,
+};
+
+/** Compute capability 9.0 (H100): as 8.0, with 228 KB of shared memory at most. */
+export const CC90: SmLimits = {
+	...CC80,
+	name: "H100 (cc 9.0)",
+	smemPerSm: 228 * 1024,
+	smemPerBlockMax: 227 * 1024,
 };
 
 export type Limiter = "warps" | "blocks" | "registers" | "shared_mem";

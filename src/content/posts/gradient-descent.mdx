@@ -2,12 +2,27 @@
 title: "Gradient Descent: Geometry, Stochastic Optimization, Adam, and Normalization"
 description: "Chapter 7 of Bishop and Bishop, derived from the local quadratic model through SGD, momentum, learning-rate schedules, Adam, and normalization, with worked answers to every exercise."
 date: 2026-11-04
+updated: 2027-01-02
 tags: [Machine learning, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
 import LineChart from "../../utils/charts/LineChart.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
 import SurfacePlot from "../../utils/charts/3DSurfacePlot.astro";
+import {
+	decayPath,
+	examplesNeeded,
+	logSpace,
+	noiseStep,
+	spikeSteps,
+	stepsNeeded,
+	warmup,
+} from "../../utils/optimizers/adamPractice";
+
+export const steps100 = Array.from({ length: 100 }, (_, i) => i + 1);
+export const ratios = logSpace(0.05, 20, 53);
+export const thin = ([k]) => k <= 40 || k % 10 === 0;
 
 ## Background
 
@@ -19,7 +34,8 @@ direction raises the error fastest, so its negative gives a principled direction
 This post follows Chapter 7 of Bishop and Bishop's *Deep Learning: Foundations and Concepts*.
 It develops the geometry of an error surface, batch and stochastic gradient descent (SGD),
 mini-batches, initialization, momentum, schedules, RMSProp, Adam, and data, batch, and layer
-normalization. A final section gives derivations for all fourteen exercises. The next post,
+normalization. One section goes beyond the chapter to the additions used to train language models:
+AdamW, warmup, gradient clipping, and matching the learning rate to the batch size. A final section gives derivations for all fourteen exercises. The next post,
 [Backpropagation](/blog/backpropagation/), explains how the gradients are computed; the third,
 [Regularization](/blog/regularization/), explains why minimizing training error is not the whole goal.
 
@@ -306,7 +322,7 @@ with the Hessian eigenvectors.
 Adam combines this rescaling with momentum. Written for one coordinate,
 
 $$
-s_\tau=\beta_1s_{\tau-1}+(1-\beta_1)g_\tau,qquad
+s_\tau=\beta_1s_{\tau-1}+(1-\beta_1)g_\tau,\qquad
 r_\tau=\beta_2r_{\tau-1}+(1-\beta_2)g_\tau^2.
 $$
 
@@ -331,6 +347,296 @@ which member of a large set of low-training-error solutions is selected.
 This is especially important in overparameterized networks. There may be many global minima with
 essentially zero training error. “The optimizer converged” therefore does not identify a unique
 function, nor does a lower final training loss prove that the learned function is better.
+
+## Training with Adam in practice
+
+Few large models are trained with the plain Adam of the last section. Four additions are standard:
+weight decay moved out of the gradient, a warmup, a limit on the gradient norm, and a learning rate
+chosen together with the batch size. Each one repairs a side effect of dividing by
+$\sqrt{\widehat{\mathbf r}}$ or of noisy gradients.
+
+### AdamW: weight decay outside the division
+
+**Weight decay** pulls every weight towards zero ([why that helps](/blog/regularization/#weight-decay)).
+There are two ways to add it. An **$L_2$ penalty** adds $\frac\lambda2\|\mathbf w\|^2$ to the error, so
+$\lambda\mathbf w$ joins the gradient. **Decoupled** decay leaves the gradient alone and multiplies the
+weights by $1-\eta\lambda$. For plain gradient descent they are the same step:
+
+$$
+\begin{aligned}
+\mathbf w-\eta(\mathbf g+\lambda\mathbf w)
+&=\mathbf w-\eta\mathbf g-\eta\lambda\mathbf w && \text{multiply out}\\
+&=(1-\eta\lambda)\mathbf w-\eta\mathbf g && \text{collect } \mathbf w.
+\end{aligned}
+$$
+
+In Adam they differ, because whatever joins the gradient is also divided by
+$\sqrt{\widehat r_i}$. Ignore momentum and $\delta$ to see it for one weight $w_i$:
+
+$$
+\begin{aligned}
+w_i-\eta\,\frac{g_i+\lambda w_i}{\sqrt{\widehat r_i}}
+&=w_i-\eta\,\frac{g_i}{\sqrt{\widehat r_i}}-\eta\,\frac{\lambda w_i}{\sqrt{\widehat r_i}}
+&& \text{split the fraction}\\
+&=\Bigl(1-\frac{\eta\lambda}{\sqrt{\widehat r_i}}\Bigr)w_i-\eta\,\frac{g_i}{\sqrt{\widehat r_i}}
+&& \text{collect } w_i.
+\end{aligned}
+$$
+
+So each weight gets its own decay rate, and a weight with large gradients hardly decays. **AdamW**
+(Loshchilov and Hutter) restores one rate for all by using the decoupled form:
+
+$$
+\mathbf w\leftarrow(1-\eta\lambda)\,\mathbf w-\eta\,\frac{\widehat{\mathbf s}}{\sqrt{\widehat{\mathbf r}}+\delta}.
+$$
+
+The first step shows the difference by hand. Take $\mathbf w=(1,1)$, $\mathbf g=(10,0.1)$,
+$\eta=0.01$ and $\lambda=0.1$. After bias correction $\widehat{\mathbf s}=\mathbf g$ and
+$\widehat{\mathbf r}=\mathbf g^2$, so Adam's first step is $-\eta$ times the sign of the gradient. With
+the penalty, the gradient is $(10.1,0.2)$, its signs are still $(1,1)$, and the result is $(0.99,0.99)$:
+the penalty did nothing. AdamW gives $0.999\times1-0.01=0.989$ for both weights.
+
+The chart follows two weights for 3,000 steps. Their gradients flip sign at every step, $\pm5$ for
+one and $\pm0.5$ for the other, so the loss pulls them nowhere and only the decay acts. Look at the gap between the two
+$L_2$ curves. At the end the weight with large gradients still has 0.54 of its size, and the other has 0.0025.
+Under AdamW both follow the same curve, down to 0.049.<Sidenote>AdamW's curve is close to
+$(1-\eta\lambda)^{3000}=0.999^{3000}=0.0497$. The runs agree with the optax library's `adam` and `adamw` to
+$10^{-14}$.</Sidenote>
+
+<DataPlot
+	x={{ min: 0, max: 3000, ticks: [0, 1000, 2000, 3000], label: "step" }}
+	y={{ min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1], label: "weight (starts at 1)", short: "weight" }}
+	series={[
+		{ name: "L2 penalty, gradients ±5", points: decayPath(5, "l2"), tone: 2 },
+		{ name: "L2 penalty, gradients ±0.5", points: decayPath(0.5, "l2"), tone: 3 },
+		{ name: "AdamW, gradients ±5 or ±0.5", points: decayPath(5, "decoupled"), tone: 1 },
+	]}
+	title="With an L2 penalty, Adam decays each weight at a different rate"
+/>
+
+Two practical points follow:
+
+- **The schedule also scales the decay.** PyTorch multiplies the weights by `1 - lr * weight_decay`,
+  so decay fades as $\eta$ falls.<Sidenote>See [`adam.py`](https://github.com/pytorch/pytorch/blob/v2.9.0/torch/optim/adam.py#L408-L411).
+  The paper writes the factor as $1-\lambda$ times a schedule multiplier, without the base learning rate. Its $\lambda$
+  values are therefore not PyTorch's.</Sidenote> With $\eta=3\times10^{-4}$ and $\lambda=0.1$, a weight
+  that gets no gradient shrinks by a factor $e$ in $1/(\eta\lambda)\approx33{,}000$ steps.
+- **Some parameters are left out**, commonly biases and normalization scales. OLMo 2 also excludes the token
+  embeddings, after decay had made them very small.
+
+### Warmup
+
+**Warmup** raises the learning rate from near zero to its peak over the first $T_w$ steps, usually in
+a straight line, $\eta_t=\eta_{\max}\,t/T_w$. A decay schedule then takes over.
+
+Adam gives one reason to need it. Its steps are largest at the start, when they mean least. Suppose the gradients
+of one weight are pure noise: independent, with mean 0 and variance $\sigma^2$. A good optimizer would barely move. Unrolling
+the average (as in Exercise 7.12), the variance of the first moment is
+
+$$
+\begin{aligned}
+\operatorname{Var}(s_t)
+&=(1-\beta_1)^2\sigma^2\sum_{k=0}^{t-1}\beta_1^{2k} && \text{variances of independent terms add}\\
+&=(1-\beta_1)^2\sigma^2\,\frac{1-\beta_1^{2t}}{1-\beta_1^2} && \text{geometric series}\\
+&=\sigma^2\,\frac{(1-\beta_1)(1-\beta_1^{2t})}{1+\beta_1}
+&& 1-\beta_1^2=(1-\beta_1)(1+\beta_1).
+\end{aligned}
+$$
+
+Bias correction divides this by $(1-\beta_1^t)^2$. Now use
+$1-\beta_1^{2t}=(1-\beta_1^t)(1+\beta_1^t)$ and cancel one factor:
+
+$$
+\operatorname{Var}(\widehat s_t)=\sigma^2\,\frac{(1-\beta_1)(1+\beta_1^t)}{(1+\beta_1)(1-\beta_1^t)}.
+$$
+
+Replace $\widehat r_t$ by its mean $\sigma^2$, which ignores the error of that estimate.<Sidenote>A simulation
+of Adam with 200,000 noise sequences and $\beta_2=0.999$ gives 1.000, 0.329 and 0.231 at steps 1, 10 and 50. The formula
+gives 1, 0.330 and 0.231.</Sidenote> The typical step is then $\eta$ times the square root of the
+fraction. For $\beta_1=0.9$ it is $1\cdot\eta$ at $t=1$ and settles at $\sqrt{0.1/1.9}\,\eta=0.23\,\eta$.
+So the first step is over four times larger than later ones, although one noisy gradient says almost
+nothing. Warmup multiplies the early steps by a small number, as the lower curve shows.
+
+<DataPlot
+	x={{ min: 1, max: 100, ticks: [1, 25, 50, 75, 100], label: "step" }}
+	y={{ min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1], label: "typical step ÷ peak learning rate", short: "typical step" }}
+	series={[
+		{ name: "no warmup", points: steps100.map((t) => [t, noiseStep(t)]), tone: 2 },
+		{ name: "warmup over 50 steps", points: steps100.map((t) => [t, noiseStep(t) * warmup(t, 50)]), tone: 1 },
+	]}
+	title="On pure noise, Adam's first steps are its largest"
+/>
+
+This is not the only explanation, and no single one is settled:
+
+- Liu et al. (RAdam) blame $\widehat{\mathbf r}$: early on, it averages too few gradients to be a reliable divisor.
+- Xiong et al. show that transformers with layer normalization *after* each residual addition have large
+  gradients near the output at initialization. With normalization *inside* the residual branch, they
+  could train without warmup.
+- Warmup helps plain SGD with momentum too. Goyal et al. trained ResNet-50 on ImageNet with batches of 8,192 images
+  and a learning rate 32 times larger. The error was 24.84% without warmup and 23.74% with it,
+  against 23.60% for batches of 256.
+
+### Clipping the gradient norm
+
+Sometimes one batch produces a gradient far larger than usual. **Gradient-norm clipping** (Pascanu et al.) caps the length of
+the whole gradient at a threshold $c$:
+
+$$
+\mathbf g\leftarrow\mathbf g\cdot\min\!\left(1,\frac{c}{\|\mathbf g\|}\right).
+$$
+
+The norm runs over all parameters of the model together, so every entry shrinks by the same factor and
+the direction is kept. For $\mathbf g=(3,4)$ and $c=1$, the norm is 5 and the result is
+$(0.6,0.8)$. Cutting each entry at 1 instead would give $(1,1)$, a different direction.
+
+Adam seems not to need this, since it already divides by the gradient's size. But it divides by an *average* size, and a spike
+enters that average. Take a gradient of 1 at every step, so both moments are 1, and then a single gradient of 100.
+With $\beta_1=0.9$ and $\beta_2=0.999$:
+
+$$
+\begin{aligned}
+s&=0.9\times1+0.1\times100=10.9\\
+r&=0.999\times1+0.001\times100^2=10.999\\
+s/\sqrt r&=10.9/3.316=3.29.
+\end{aligned}
+$$
+
+The bad batch gets a step 3.3 times the normal size. The longer damage comes afterwards: $s$ forgets the spike in a few dozen
+steps, but $r$ remembers it for thousands. In the chart, look at the long flat part after the spike. The step
+falls to 0.31 of its normal size and is back at 0.9 only after about 3,750 steps. With $\beta_2=0.95$, the value
+GPT-3 and LLaMA use, the spike moves the weights less and the recovery takes 150 steps. With clipping at
+$c=1$ nothing happens at all.
+
+<DataPlot
+	x={{ min: -20, max: 400, ticks: [0, 100, 200, 300, 400], label: "steps after the spike" }}
+	y={{ min: 0, max: 3.5, ticks: [0, 1, 2, 3], label: "step ÷ learning rate" }}
+	series={[
+		{ name: "no clipping, β₂ = 0.999", points: spikeSteps(0.999, 100).filter(thin), tone: 2 },
+		{ name: "no clipping, β₂ = 0.95", points: spikeSteps(0.95, 100).filter(thin), tone: 3 },
+		{ name: "clipped at 1", points: spikeSteps(0.999, 1).filter(thin), tone: 1 },
+	]}
+	title="One gradient 100 times too large slows Adam down for a long time"
+/>
+
+Clip after the gradient is complete (all accumulation steps and ranks added, any loss scaling undone) and before the optimizer step.
+Log the norm from before clipping, which PyTorch returns. If it is above $c$ on almost every step, clipping
+is no longer a safety net. Every gradient then has length $c$, and the size of the gradient no longer counts.
+
+```python
+loss.backward()
+norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)  # unclipped
+for group in optimizer.param_groups:
+    group["lr"] = learning_rate(step)  # warmup, then decay
+optimizer.step()
+optimizer.zero_grad()
+```
+
+### Batch size and step size
+
+A larger batch gives a less noisy gradient, and a less noisy gradient deserves a larger step. How
+much larger? McCandlish et al. answer with the quadratic model. Let $\mathbf g$ be the true gradient, $\mathbf H$ the
+Hessian, and $\widehat{\mathbf g}$ the mean of $B$ sample gradients, each with covariance $\Sigma$. We saw that $\widehat{\mathbf g}$ has mean
+$\mathbf g$ and covariance $\Sigma/B$. The expected decrease of the error in one step is
+
+$$
+\begin{aligned}
+\Delta(\eta)
+&=\mathbb E\bigl[\eta\,\mathbf g^T\widehat{\mathbf g}-\tfrac12\eta^2\,\widehat{\mathbf g}^T\mathbf H\widehat{\mathbf g}\bigr]
+&& \text{quadratic model, step } -\eta\widehat{\mathbf g}\\
+&=\eta\|\mathbf g\|^2-\tfrac12\eta^2\,\mathbb E[\widehat{\mathbf g}^T\mathbf H\widehat{\mathbf g}]
+&& \mathbb E[\widehat{\mathbf g}]=\mathbf g\\
+&=\eta\|\mathbf g\|^2-\tfrac12\eta^2\Bigl(\mathbf g^T\mathbf H\mathbf g+\tfrac1B\operatorname{tr}(\mathbf H\Sigma)\Bigr)
+&& \mathbb E[\widehat g_i\widehat g_j]=g_ig_j+\Sigma_{ij}/B.
+\end{aligned}
+$$
+
+Set the derivative with respect to $\eta$ to zero, then divide top and bottom by $\mathbf g^T\mathbf H\mathbf g$:
+
+$$
+\eta^\star=\frac{\|\mathbf g\|^2}{\mathbf g^T\mathbf H\mathbf g+\operatorname{tr}(\mathbf H\Sigma)/B}
+=\frac{\eta_\infty}{1+B_{\text{noise}}/B},
+\qquad
+\eta_\infty=\frac{\|\mathbf g\|^2}{\mathbf g^T\mathbf H\mathbf g},
+\quad
+B_{\text{noise}}=\frac{\operatorname{tr}(\mathbf H\Sigma)}{\mathbf g^T\mathbf H\mathbf g}.
+$$
+
+Here $\eta_\infty$ is the best step without noise, and $B_{\text{noise}}$ is the **gradient noise scale**, the batch size at
+which noise costs as much as curvature. At the best step, the bracket in $\Delta$ equals $\|\mathbf g\|^2/\eta^\star$, so
+$\Delta(\eta^\star)=\eta^\star\|\mathbf g\|^2-\tfrac12\eta^\star\|\mathbf g\|^2=\tfrac12\eta^\star\|\mathbf g\|^2$. Progress per step grows with $B$
+exactly as $\eta^\star$ does:
+
+- **Small batches**, $B\ll B_{\text{noise}}$: $\eta^\star\approx\eta_\infty B/B_{\text{noise}}$. Double the batch, double the
+  learning rate, and half as many steps are needed. This is the **linear scaling rule**.
+- **Large batches**, $B\gg B_{\text{noise}}$: $\eta^\star\approx\eta_\infty$. Curvature sets the limit, and more examples are wasted.
+
+Try it on the surface from the start of this post, $E=4w_1^2+w_2^2/2$, at $\mathbf w=(1,1)$. There
+$\mathbf g=(8,1)$ and $\mathbf H=\operatorname{diag}(8,1)$, so $\|\mathbf g\|^2=65$ and
+$\mathbf g^T\mathbf H\mathbf g=8\times64+1=513$. Give each sample gradient noise of standard deviation 30 per
+coordinate: $\operatorname{tr}(\mathbf H\Sigma)=900\times9=8100$. Then $\eta_\infty=65/513=0.127$ and
+$B_{\text{noise}}=8100/513=15.8$. The last two columns count the steps and the examples (data) needed, as multiples of the
+fewest possible, $1+B_{\text{noise}}/B$ and $1+B/B_{\text{noise}}$.
+
+| $B$ | Best $\eta^\star$ | Error removed | Steps | Data |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.0075 | 0.25 | 16.79 | 1.06 |
+| 4 | 0.0256 | 0.83 | 4.95 | 1.25 |
+| 16 | 0.0638 | 2.07 | 1.99 | 2.01 |
+| 64 | 0.1016 | 3.30 | 1.25 | 5.05 |
+| 256 | 0.1193 | 3.88 | 1.06 | 17.21 |
+
+Check one entry: for $B=16$, $\eta^\star=0.1267/(1+15.79/16)=0.0638$, and half of that times 65 is
+2.07.<Sidenote>Averaging the real decrease over 4 million simulated steps per row gives 0.247, 0.832, 2.073, 3.302 and
+3.878.</Sidenote> Going from 1 to 4 cuts the steps by 3.4. Going from 64 to 256 cuts them by 1.2 and
+processes 3.4 times the data. The crossing point in the chart is the usual compromise: at $B=B_{\text{noise}}$, training takes
+twice the fewest steps and twice the fewest examples.
+
+<DataPlot
+	x={{ min: 0.05, max: 20, log: true, ticks: [0.1, 1, 10], label: "batch size ÷ noise scale" }}
+	y={{ min: 1, max: 21, log: true, ticks: [1, 2, 5, 10, 20], label: "cost ÷ lowest possible", format: "times" }}
+	series={[
+		{ name: "steps (time)", points: ratios.map((x) => [x, stepsNeeded(x)]), tone: 1 },
+		{ name: "examples (compute)", points: ratios.map((x) => [x, examplesNeeded(x)]), tone: 2 },
+	]}
+	refs={[{ x: 1, text: "B = noise scale" }]}
+	title="Large batches save steps, small batches save examples"
+/>
+
+The noise scale is not a constant. It usually grows during training, because the true gradient shrinks while the noise does
+not. That is one argument for a batch that grows, as in GPT-3 and Llama 3.
+
+**Adam follows a different rule.** While noise dominates, its divisor already contains the batch size:
+
+$$
+\widehat r\approx\mathbb E[\widehat g^2]=g^2+\frac{\sigma^2}{B}\approx\frac{\sigma^2}{B}
+\quad\Rightarrow\quad
+\eta\,\frac{g}{\sqrt{\widehat r}}\approx\eta\sqrt B\,\frac g\sigma.
+$$
+
+The second $\approx$ drops $g^2$, which is small next to $\sigma^2/B$ in this regime. Adam's average step thus grows
+by $\sqrt\kappa$ on its own when the batch grows by $\kappa$. One big step should do the work of
+$\kappa$ small ones, so the learning rate must supply only the other $\sqrt\kappa$. This is the **square-root scaling rule**: for a batch 4 times larger,
+double $\eta$.<Sidenote>Malladi et al. derive the rule from a stochastic differential equation. Their full version also replaces
+$1-\beta$ by $\kappa(1-\beta)$ for both averages and $\delta$ by $\delta/\sqrt\kappa$.</Sidenote> In the experiments of McCandlish
+et al., Adam's best learning rate grew as $B$ to a power between 0.5 and 1, and then stopped growing. Use either rule as a
+starting point for a small search.
+
+### What published recipes use
+
+| Model | Warmup | Cosine decay | $\lambda$ | Clip |
+| --- | --- | --- | ---: | ---: |
+| GPT-3 | 375M tokens | to 10% | 0.1 | 1.0 |
+| LLaMA | 2,000 steps | to 10% | 0.1 | 1.0 |
+| OLMo 2 7B | 2,000 steps | cut at 80% | 0.1 | 1.0 |
+| Llama 3 405B | 8,000 steps | to 1% | – | – |
+
+The third column says where the learning rate ends, as a share of its peak. OLMo 2 plans a cosine over 5T tokens and stops it at 4T.
+The Llama 3 report does not state the decay $\lambda$ or the clipping threshold $c$ for the 405B run.
+
+The settings agree closely. The peak learning rate does not: it is $6\times10^{-5}$ for GPT-3 175B,
+$8\times10^{-5}$ for Llama 3 405B and $3\times10^{-4}$ for OLMo 2 7B. How it should change with the width of the network is the
+subject of [μTransfer](/blog/mu-transfer/).
 
 ## Normalization
 
@@ -501,7 +807,7 @@ same sign; a positive sum says that sign is positive. Thus the unique stationary
 
 For $y_n=\sigma(wx_n+b)$ and negative cross-entropy, the sigmoid and loss derivatives cancel to
 give the same first derivatives as above: $E_w=\sum_n(y_n-t_n)x_n$ and
-$E_b=\sum_n(y_n-t_n)$. Now $partial y_n/\partial w=c_nx_n$ and
+$E_b=\sum_n(y_n-t_n)$. Now $\partial y_n/\partial w=c_nx_n$ and
 $\partial y_n/\partial b=c_n$, where $c_n=y_n(1-y_n)>0$. Therefore
 
 $$
@@ -675,6 +981,10 @@ standardized variance convention would need the same divisor.
   forward and backward signals at usable scales.
 - Momentum accumulates consistent directions; RMSProp and Adam rescale coordinates using running
   gradient moments.
+- In practice Adam is used with decay outside the division (AdamW), a warmup, and a cap on the gradient
+  norm, which keeps one bad batch from shrinking thousands of later steps.
+- Up to the gradient noise scale, a larger batch earns a larger step: proportional to $B$ for SGD and
+  to $\sqrt B$ for Adam. Beyond it, extra examples are mostly wasted.
 - Data, batch, and layer normalization standardize different axes and solve different practical
   problems.
 - Optimization finds low training error; regularization and validation determine whether that
@@ -686,4 +996,11 @@ standardized variance convention would need the same divisor.
 - C. M. Bishop and H. Bishop. [*Solutions to Exercises, Chapters 2--10*, Version 1.0](https://www.bishopbook.com/Concepts_in_Deep_Learning_Solutions_v1.0.pdf), 2024.
 - D. P. Kingma and J. Ba. [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980), 2014.
 - S. Ioffe and C. Szegedy. [Batch Normalization](https://arxiv.org/abs/1502.03167), 2015.
-
+- I. Loshchilov and F. Hutter. [Decoupled Weight Decay Regularization](https://arxiv.org/abs/1711.05101), 2017.
+- L. Liu et al. [On the Variance of the Adaptive Learning Rate and Beyond](https://arxiv.org/abs/1908.03265), 2019.
+- R. Xiong et al. [On Layer Normalization in the Transformer Architecture](https://arxiv.org/abs/2002.04745), 2020.
+- P. Goyal et al. [Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour](https://arxiv.org/abs/1706.02677), 2017.
+- R. Pascanu, T. Mikolov and Y. Bengio. [On the Difficulty of Training Recurrent Neural Networks](https://arxiv.org/abs/1211.5063), 2012.
+- S. McCandlish et al. [An Empirical Model of Large-Batch Training](https://arxiv.org/abs/1812.06162), 2018.
+- S. Malladi et al. [On the SDEs and Scaling Rules for Adaptive Gradient Algorithms](https://arxiv.org/abs/2205.10287), 2022.
+- Training recipes: [GPT-3](https://arxiv.org/abs/2005.14165) (Appendix B), [LLaMA](https://arxiv.org/abs/2302.13971) (Section 2.3), [Llama 3](https://arxiv.org/abs/2407.21783) (Section 3.4.1), [OLMo 2](https://arxiv.org/abs/2501.00656) (Table 3, Section 3.4.2).

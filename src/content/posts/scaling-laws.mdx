@@ -1,0 +1,528 @@
+---
+title: "Scaling Laws: How Big Should the Model Be?"
+description: "A training budget fixes the product of model size and training tokens, and scaling laws say how to split it. This post derives the best split from a fitted loss, sizes a model for 8 H100s and three weeks, and shows why small models are deliberately trained far past that point."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import DataBars from "../../utils/charts/DataBars.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import GlSurface from "../../utils/charts/GlSurface.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import ScalingLab from "../../utils/scaling/ScalingLab.astro";
+import {
+	budgetBest,
+	budgetLine,
+	lifecycleEdges,
+	lifecycleNodes,
+	publishedModels,
+	surfaceX,
+	surfaceY,
+} from "../../utils/scaling/figures";
+
+## Background
+
+You have eight GPUs for three weeks and want to train the best language model you can. A bigger model
+can learn more, but every token costs more to process, so it sees less text. A smaller model reads more
+but has less room to store what it reads. It is like studying for an exam with a fixed number of hours:
+you can take on more subjects, or spend longer on each.
+
+You cannot settle this by trying. The run uses up the whole budget, so you get one attempt. **Scaling
+laws** are the way out: train many small models, fit a formula for the loss, and read the answer for
+the big one from the formula. In 2022 this showed that Gopher, one of the largest language models of the time, was
+about four times too big for its training budget.
+
+The post starts with where this decision sits in the **lifecycle** of a model and why so much money goes into
+compute at all. Then it compares the two famous laws, **Kaplan** and **Chinchilla**, derives the best split between
+parameters and tokens, and applies it to the eight GPUs. The last part explains why models such as
+Llama 3 8B ignore that answer on purpose.
+
+## Where the decision sits
+
+### The lifecycle
+
+A model passes through six stages, and the last one feeds the first. Click a box to see what it
+decides.
+
+<BoxDiagram
+	nodes={lifecycleNodes}
+	edges={lifecycleEdges}
+	selected="arch"
+	grid={{ cellW: 148, cellH: 54, gapX: 34, gapY: 44 }}
+	title="The life of a language model"
+/>
+
+Two of these stages process tokens in bulk, and both bills are proportional to the model's size.
+Pre-training costs about 6 floating-point operations (**FLOPs**) per parameter per token, and serving
+about 2.<Sidenote>Derived in [A Transformer on the Roofline](/blog/transformer-roofline/). The rule
+counts the multiplies by weights. Attention scores add to it for long sequences.</Sidenote> The size
+is chosen before either bill arrives. That is why one formula about it is worth hundreds of small
+training runs.
+
+### The stack under it
+
+Each stage runs on the same layers of software and hardware. Most posts on this blog are about one of
+them:
+
+<div style="overflow-x:auto">
+
+| Layer | What it gives the layer above | Read more |
+| --- | --- | --- |
+| Workload | Training, evaluation, serving | [RL for LLMs](/blog/rl-for-llms-verl-and-miles/) |
+| Engines | A fast training or serving loop | [vLLM](/blog/vllm-internals/), [FSDP](/blog/zero-and-fsdp/) |
+| Framework | Tensors, gradients, compilation | [Dispatcher](/blog/pytorch-dispatcher/), [Inductor](/blog/torch-inductor/) |
+| Distribution | Many GPUs that act as one | [Ray](/blog/ray-architecture/), [collectives](/blog/collective-communication/) |
+| Hardware | FLOPs, bytes per second, memory | [Roofline](/blog/transformer-roofline/), [HBM](/blog/high-bandwidth-memory/) |
+
+</div>
+
+A scaling law sees all of this as one number: the FLOPs you can really use. A faster
+kernel or a better network raises that number. The law then says what to buy with it.
+
+### Why bet on compute
+
+Two essays explain why the field spends so much on compute, and what that costs.
+
+Rich Sutton's **The Bitter Lesson** (2019) looks back at chess, Go, speech and vision. In each, researchers
+first built in human knowledge of the problem. In each, general methods that
+improve with more compute, search and learning, won in the end. It is bitter because the clever
+parts were the ones that did not last. A scaling law is this lesson with numbers on it: it tells you how much better "more" is.
+
+Sara Hooker's **The Hardware Lottery** (2020) adds a warning. An idea can win because it suits the
+hardware and software of its day, and not because it is the better idea. Her main example is neural networks
+themselves. Most of the algorithms were known by the end of the 1980s, but training them means multiplying large matrices,
+which CPUs did badly. They were widely accepted only decades later, after graphics chips turned out to be
+good at it. In 2012, one paper used 16,000 CPU cores to learn to recognise cats. A year later, another
+solved the same task with two CPU cores and four GPUs.
+
+So a scaling law describes what has won so far. It is fitted to one kind of model on one kind of chip, and
+says nothing about designs that today's chips run badly.
+
+## The first laws: Kaplan, 2020
+
+The loss here is the **cross-entropy** of the next token, in nats: how surprised the model is by real text, on
+average ([more](/blog/information-theory-for-deep-learning/)). Write $N$ for the number of parameters, $D$ for
+the number of training tokens, and $C$ for the training FLOPs.
+
+Kaplan et al. trained many models of up to 1.5 billion parameters and found **power laws**: straight lines when both axes are logarithmic. If
+one thing is scarce and the rest is plentiful, the loss is
+
+$$
+L(N) = \left(\frac{N_c}{N}\right)^{0.076}, \qquad
+L(D) = \left(\frac{D_c}{D}\right)^{0.095}, \qquad
+L(C) = \left(\frac{C_c}{C}\right)^{0.050},
+$$
+
+where $N_c$, $D_c$ and $C_c$ are fitted constants. In a power law, a fixed *factor* more of the input always buys the same
+*factor* less loss. Ten times the compute multiplies the loss by $10^{-0.050} = 0.89$. That
+is 11% less, whether you go from 1 to 10 GPUs or from 1,000 to 10,000. Progress is predictable, and it is expensive.
+
+They also asked how to split a budget, and found that the best size grows as $N \propto C^{0.73}$. Since
+$C \approx 6ND$, the tokens get what is left: $D \propto C^{0.27}$. With ten times the compute, you
+would grow the model $10^{0.73} = 5.4$ times and the data only $10^{0.27} = 1.9$ times.
+
+The models that followed were large and read little. GPT-3 has 175 billion
+parameters and saw 300 billion tokens: fewer than two tokens per parameter.
+
+## The correction: Chinchilla, 2022
+
+Hoffmann et al. asked the same question again with over 400 training runs, and got a different answer: size
+and tokens should grow **equally fast**, each about as $C^{0.5}$. Ten times the compute
+should buy about three times the parameters and three times the tokens.
+
+They tested it with one large run. Gopher had 280 billion parameters and 300 billion tokens.
+**Chinchilla** got a similar compute budget, but 70 billion parameters and 1.4 trillion tokens. Chinchilla
+was better across their evaluations. It is also four times smaller, so four times cheaper to run.
+
+Its ratio, $1.4 \times 10^{12} / 70 \times 10^9 = 20$ **tokens per parameter**, became the rule of thumb.
+
+### Why the two disagreed
+
+Hoffmann et al. suspected the learning-rate schedule, because Kaplan et al. had used one fixed schedule for
+every run length. Porian et al. (2024) reran the experiment to find out. They started from a setup like
+Kaplan's, repaired one thing at a time, and watched the answer move.
+
+<DataBars
+	max={0.835}
+	format="number"
+	groups={[
+		{
+			rows: [
+				{ label: "Like Kaplan et al.", value: 0.835, tone: 2, note: "best size at Chinchilla's budget: 3T" },
+				{ label: "+ count the output layer's FLOPs", value: 0.706, note: "787B" },
+				{ label: "+ shorter warmup for small models", value: 0.602, note: "292B" },
+				{ label: "+ learning-rate decay to fit the run", value: 0.571, note: "183B" },
+				{ label: "+ tuned batch size and learning rate, no decay", value: 0.497, note: "77B" },
+			],
+		},
+	]}
+	title="Exponent a in N ∝ Cᵃ as the experiment is repaired"
+	caption="Porian et al. (2024), Figure 1, RefinedWeb data. Each row keeps the earlier repairs, except that the last one drops the decay. The notes give the model size each version recommends for 5.88 × 10²³ FLOPs."
+/>
+
+The schedule was a small part of it. The large parts are mundane. The output layer is a big share of a *small*
+model, so leaving it out made small models look cheap. A warmup of fixed length is too long for small models.
+And the settings have to be tuned for each size.
+
+All three errors are worst for small models. A tilt at the small end, extended far beyond the runs that were measured, moved
+the recommended size from 77 billion to 3 trillion. This is the main risk of any scaling law: **you
+fit it where runs are cheap and use it where they are not.**
+
+## The best split, derived
+
+### A formula for the loss
+
+Chinchilla's third method fits one formula to all runs:
+
+$$
+L(N, D) = E + \frac{A}{N^{\alpha}} + \frac{B}{D^{\beta}}
+$$
+
+Each term has a meaning:
+
+- $E$ is the loss of a perfect predictor. Text is not fully predictable, so it is not zero.
+- $A / N^\alpha$ is the price of having **too few parameters**. It is what remains with endless data.
+- $B / D^\beta$ is the price of having seen **too few tokens**. It is what remains for a model of endless size.
+
+The form is a choice. What is measured are the five constants, and they depend on the data and the
+architecture. I use two sets:
+
+<div style="overflow-x:auto">
+
+| Fit | $E$ | $A$ | $B$ | $\alpha$ | $\beta$ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hoffmann et al. (2022) | 1.6934 | 406.4 | 410.7 | 0.3392 | 0.2849 |
+| Besiroglu et al. (2024) | 1.8172 | 482.01 | 2085.43 | 0.3478 | 0.3658 |
+
+</div>
+
+The second is a repair of the first. Besiroglu et al. read the data points off a figure in the Chinchilla
+paper and fitted them again. Their constants fit clearly better, and the original authors confirmed
+why: their optimizer had stopped too early.<Sidenote>The paper itself prints the exponents rounded, as 0.34 and 0.28.
+Besiroglu et al. found the longer values in comments in the paper's TeX source. They also show that this rounding alone
+shifts the data term by about 13% at 10¹¹ tokens.</Sidenote> This post uses the second set unless it says
+otherwise.
+
+Here is that formula as a surface. Both horizontal axes are logarithms, so 9 means a billion and 12 a
+trillion. The white line holds every model that the budget from the worked example can pay for.
+
+<GlSurface
+	fn={(x, y) => 1.8172 + 482.01 * 10 ** (-0.3478 * x) + 2085.43 * 10 ** (-0.3658 * y)}
+	x={surfaceX}
+	y={surfaceY}
+	path={budgetLine}
+	marks={budgetBest}
+	contours={14}
+	wireStride={9}
+	yaw={142}
+	pitch={34}
+	distance={5.1}
+	heightScale={1.25}
+	xLabel="log₁₀ N"
+	yLabel="log₁₀ D"
+	zLabel="loss"
+	title="Loss of every (size, tokens) pair"
+	subtitle="White: one budget. Orange: its best point"
+	caption="The refitted formula. Yellow corner: few parameters, few tokens. Purple corner: many of both. On the white line, large models that read little are on the left and small ones that read a lot on the right. Without a budget, the way down leads to more of everything: drop the ball and press “Roll downhill” to see it. A budget only lets you move along the white line, and both of its ends are high. Computed from the formula, not measured."
+/>
+
+### Finding the lowest point
+
+The budget is $C = 6ND$, so choosing $N$ fixes $D = C/(6N)$. Put that into the loss, and one variable is
+left:
+
+$$
+\begin{aligned}
+L(N) &= E + A N^{-\alpha} + B\left(\frac{6N}{C}\right)^{\beta}
+  && \text{replace } 1/D \text{ by } 6N/C \\
+\frac{dL}{dN} &= -\alpha A N^{-\alpha - 1} + \beta B \left(\frac{6}{C}\right)^{\beta} N^{\beta - 1}
+  && \text{power rule, } E \text{ is constant} \\
+0 &= -\alpha A N^{-\alpha} + \beta B \left(\frac{6N}{C}\right)^{\beta}
+  && \text{set to zero, multiply by } N \\
+\alpha\, \frac{A}{N^{\alpha}} &= \beta\, \frac{B}{D^{\beta}}
+  && \text{rearrange, } 6N/C = 1/D
+\end{aligned}
+$$
+
+The loss grows without limit at both ends, $N \to 0$ and $N \to \infty$, and the slope is zero only once. So
+this point is the minimum.
+
+The last line is worth reading in words. Each side is a penalty times its exponent, which is how
+much loss you save by making that input 1% larger (divided by 1%). A 1% larger model costs exactly 1% of the
+tokens. **At the best split, the last 1% of size and the last 1% of data buy the same improvement.** If they
+did not, you would trade one for the other.<Sidenote>This is the same argument as a
+[Lagrange multiplier](/blog/lagrange-multipliers/): along the budget line, the two gradients must balance.</Sidenote>
+
+Now solve for the size:
+
+$$
+\begin{aligned}
+\alpha A N^{-\alpha} &= \beta B \left(\frac{6}{C}\right)^{\beta} N^{\beta}
+  && \text{the balance, written in } N \\
+N^{\alpha + \beta} &= \frac{\alpha A}{\beta B} \left(\frac{C}{6}\right)^{\beta}
+  && \text{collect the powers of } N \\
+N^\star &= \left(\frac{\alpha A}{\beta B}\right)^{\frac{1}{\alpha + \beta}} \left(\frac{C}{6}\right)^{\frac{\beta}{\alpha + \beta}}
+  && \text{take the root} \\
+D^\star &= \frac{C}{6 N^\star} = \left(\frac{\alpha A}{\beta B}\right)^{\frac{-1}{\alpha + \beta}} \left(\frac{C}{6}\right)^{\frac{\alpha}{\alpha + \beta}}
+  && 1 - \tfrac{\beta}{\alpha + \beta} = \tfrac{\alpha}{\alpha + \beta}
+\end{aligned}
+$$
+
+The two exponents add up to one, as they must. With the refit they are $0.513$ and $0.487$: nearly equal,
+because $\alpha$ and $\beta$ are nearly equal. That is the Chinchilla result.<Sidenote>I checked the closed form against a numerical
+minimiser for both fits, and the derivative with SymPy. Using the 2022 constants, it gives 29B tokens for a 1B-parameter
+model. Table A3 of the Chinchilla paper has 27.1B, and the constants are only known to a few digits.</Sidenote>
+
+### What a better loss costs
+
+How fast does the loss fall if you always split well? The balance says that the data
+penalty is $\alpha/\beta$ times the size penalty:
+
+$$
+\begin{aligned}
+L^\star - E &= \frac{A}{N^{\star\alpha}} + \frac{B}{D^{\star\beta}}
+  = \left(1 + \frac{\alpha}{\beta}\right) \frac{A}{N^{\star\alpha}}
+  && \text{by the balance} \\
+&\propto \left(C^{\frac{\beta}{\alpha + \beta}}\right)^{-\alpha} = C^{-\frac{\alpha\beta}{\alpha + \beta}}
+  && N^\star \propto C^{\beta/(\alpha+\beta)}
+\end{aligned}
+$$
+
+The exponent is $0.178$. To halve the avoidable loss, you need $2^{1/0.178} = 49$ times the compute. This is why the field
+looks for better data and better architectures: they change $A$, $B$ and $E$, which you don't pay for in
+FLOPs.
+
+## Worked example: 8 H100s for three weeks
+
+**1. The budget.** An H100 peaks at 989 TFLOP/s. I assume a **model FLOPs utilization** (MFU) of 40%: that share of the
+peak goes into the model's own arithmetic. Llama 3 reports about that.
+
+$$
+C = \underbrace{8}_{\text{GPUs}} \times \underbrace{989 \times 10^{12}}_{\text{FLOP/s}} \times \underbrace{0.40}_{\text{MFU}} \times \underbrace{21 \times 86{,}400}_{\text{seconds}} = 5.74 \times 10^{21} \text{ FLOPs}
+$$
+
+**2. A quick answer.** With 20 tokens per parameter, $C = 6N \cdot 20N = 120N^2$, so
+
+$$
+N = \sqrt{C/120} = \sqrt{5.74 \times 10^{21} / 120} = 6.9 \times 10^9 .
+$$
+
+That is 6.9 billion parameters on 138 billion tokens. You can do this one on paper.
+
+**3. The fitted answer.** The first factor of $N^\star$ is $0.120$ and the second is $5.69 \times 10^{10}$. Their product is
+**6.8 billion** parameters, which leaves **141 billion** tokens: 20.7 per parameter.
+
+**4. The alternatives.** Each row spends the same budget.
+
+<div style="overflow-x:auto">
+
+| Parameters | Tokens | Tokens per parameter | Size penalty | Data penalty | Loss |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1B | 957B | 957 | 0.357 | 0.086 | 2.261 |
+| 3B | 319B | 106 | 0.244 | 0.129 | 2.190 |
+| **7B** | **137B** | **20** | **0.182** | **0.176** | **2.175** |
+| 20B | 48B | 2.4 | 0.126 | 0.259 | 2.202 |
+| 70B | 14B | 0.2 | 0.081 | 0.409 | 2.307 |
+
+</div>
+
+Check the bold row: $482.01 \times (7 \times 10^9)^{-0.3478} = 0.182$ and $2085.43 \times (1.37 \times 10^{11})^{-0.3658} = 0.176$.
+With $E = 1.817$ they add up to 2.175.
+
+Move the size slider in the figure. Left of the best point the blue penalty takes over, right of it the orange one.
+
+<ScalingLab
+	mode="budget"
+	params={2e10}
+	title="One budget, every model size"
+	caption="Avoidable loss, meaning the loss above E. More training FLOPs move the best point right and down. Switch to the original fit to see how much the answer depends on the constants. Computed from the fitted formula."
+/>
+
+### How much to trust the answer
+
+Switch the figure to the original fit and the best size drops to 4.9 billion, with 40 tokens per
+parameter. Same paper, same runs, different constants.
+
+Now look at the loss instead. The valley is flat. Under the refit, a model of half the best size loses only 0.011, and so does
+one of twice the size. To make up for the wrong size, you would need 26% or 15% more compute. At a quarter of the size, you
+would need 4.5 times more. So treat the answer as a range, here roughly 4 to 12 billion, and let other needs choose within it.
+
+"20" is not a constant of nature either. Meta ran its own scaling experiments for Llama 3, on its own data. They predicted
+402 billion parameters on 16.55 trillion tokens for a budget of $3.8 \times 10^{25}$ FLOPs, which is 41 tokens per
+parameter. Meta trained 405 billion on 15.6 trillion.
+
+Two practical notes. The final run does not get the whole budget: the small runs, the
+failed runs and the experiments come out of it too. And the law assumes fresh text. If you don't have $D^\star$ tokens of
+good data, the data sets the limit and not the GPUs.
+
+## Past the Chinchilla point
+
+Plot real models, and one group ignores the rule completely.
+
+<DataPlot
+	{...publishedModels}
+	hover={false}
+	title="Published models: size and training tokens"
+	caption="Dashed: equal tokens per parameter, labelled with the number. Blue: models from before 2022 and Chinchilla. Orange: open-weight Llama models. Sizes and token counts as their papers report them; for Llama 3 8B, “about 15T”."
+/>
+
+Llama 3 8B saw about 1,900 tokens per parameter, a hundred times the best training split. This is not a
+mistake. Chinchilla answers "which model is best for this *training* budget?". People who release small
+models ask "which model is cheapest to *own*?".
+
+### Adding the serving bill
+
+Suppose the model will process $S$ tokens in its life, at 2 FLOPs per parameter each. Fix the quality, a loss
+$\ell$, and look for the model that reaches it with the fewest FLOPs in total:
+
+$$
+W = \underbrace{6ND}_{\text{training}} + \underbrace{2NS}_{\text{serving}} = 2N(3D + S),
+\qquad L(N, D) = \ell .
+$$
+
+A smaller model needs more training tokens to reach the same loss. But it is cheaper for every token it
+serves. To find the balance, use logarithms, so that changes are percentages. Along the curve of equal loss the two penalties must
+change by opposite amounts:
+
+$$
+\begin{aligned}
+0 &= d\!\left(A N^{-\alpha}\right) + d\!\left(B D^{-\beta}\right)
+  && \ell \text{ and } E \text{ are fixed} \\
+&= -\alpha A N^{-\alpha}\, d\ln N - \beta B D^{-\beta}\, d\ln D
+  && d(x^{p}) = p\, x^{p}\, d\ln x \\
+\frac{d \ln D}{d \ln N} &= - \frac{\alpha A N^{-\alpha}}{\beta B D^{-\beta}}
+  && \text{solve for the ratio}
+\end{aligned}
+$$
+
+The total is lowest where its logarithm stops changing:
+
+$$
+\begin{aligned}
+\ln W &= \ln 2 + \ln N + \ln(3D + S)
+  && \text{logarithm of a product} \\
+0 = \frac{d \ln W}{d \ln N} &= 1 + \frac{3D}{3D + S} \cdot \frac{d \ln D}{d \ln N}
+  && \text{chain rule, } dD = D\, d\ln D \\
+\frac{\alpha A N^{-\alpha}}{\beta B D^{-\beta}} &= \frac{3D + S}{3D} = 1 + \frac{S}{3D}
+  && \text{insert the ratio, rearrange}
+\end{aligned}
+$$
+
+With $S = 0$ the right side is 1, and this is the Chinchilla balance again. Every served token pushes the
+right side up. Then the size penalty has to be larger than the balance asks for: **a smaller model, trained for longer.**
+The two bills matter equally when $S = 3D$, because serving a token costs a third of training on it.
+
+There is no closed form for $N$, so the figure solves it numerically. The target is the loss our eight GPUs could reach, 2.175.
+
+<ScalingLab
+	mode="lifetime"
+	served={1e12}
+	title="Every model here reaches the same loss"
+	caption="Training FLOPs shoot up near the smallest model that can reach this loss at all, and serving FLOPs are proportional to size. Savings are against the best training split with the same traffic. Computed from the fitted formula."
+/>
+
+At one trillion tokens served, the cheapest model has 3.3 billion parameters instead of 6.8, and trains on 384
+billion tokens instead of 141.<Sidenote>Check the balance: $0.0824/0.0441 = 1.87$ on the left and
+$1 + 1000/(3 \times 384) = 1.87$ on the right. As a second check, I ran the same solver on an example from Sardana et al.: the quality of a 30B
+Chinchilla model and 10¹³ served tokens. They report 13.6B parameters and 28% fewer FLOPs. I get 13.9B and 27%, with slightly
+different constants.</Sidenote> Training costs 31% more. Over its life, the model still needs
+28% fewer FLOPs. At ten trillion, the saving is 61%.
+
+One trillion is not much: a million users who each process about 2,700 tokens a day get there in a year.
+
+### Why the real gap is larger
+
+FLOPs make serving look cheaper than it is. Generating one token at a time leaves a GPU
+[waiting for memory](/blog/transformer-roofline/#decoding-one-token-at-a-time), so each FLOP takes longer. Sardana et
+al. assume 50% utilization for training and 1% for generating. In dollars, a generated token then counts
+as 50, and the best model shrinks further. Smaller models also answer faster and fit on cheaper GPUs, which no FLOP count
+shows.
+
+### Where the formula stops working
+
+At hundreds of tokens per parameter, we are using the law far outside the runs it was fitted to. Most of
+Chinchilla's runs had fewer than about 100. Sardana et al. trained 47 models to see what happens there, with up to 10,000 tokens per
+parameter.
+
+There is good news and bad news. The loss kept falling, and they found no point where a small model is full. But it
+fell more slowly than a law fitted to ordinary runs predicts. So the formula gets the direction right and **overstates the gain**. If you
+plan to train a small model for very long, fit your own law with some long runs in it.
+
+## Exercises
+
+**1. (Prove it.)** Show that the best number of tokens per parameter, $D^\star/N^\star$, changes with the budget as
+$C^{(\alpha - \beta)/(\alpha + \beta)}$. When is "20 tokens per parameter" a rule for every budget?
+
+<details>
+<summary>Answer</summary>
+
+Divide the two solutions. The exponents of $C$ subtract:
+
+$$
+\frac{D^\star}{N^\star} \propto \frac{C^{\alpha/(\alpha+\beta)}}{C^{\beta/(\alpha+\beta)}} = C^{\frac{\alpha - \beta}{\alpha + \beta}}.
+$$
+
+It is constant only if $\alpha = \beta$. With the refit the exponent is $-0.025$, so the ratio hardly moves: from 21.6 at $10^{21}$
+FLOPs to 18.1 at $10^{24}$. With the original constants it is $+0.087$, and the ratio grows from 34 to 62.
+
+</details>
+
+**2. (Compute it.)** You get 64 H100s for 30 days, at 40% MFU. Use the 20-tokens rule to choose a model.
+
+<details>
+<summary>Answer</summary>
+
+$C = 64 \times 989 \times 10^{12} \times 0.40 \times 30 \times 86{,}400 = 6.56 \times 10^{22}$ FLOPs, and
+$N = \sqrt{C/120} = 23.4$ billion parameters. That leaves $20N = 468$ billion tokens. The budget grew 11.4 times and the model only
+$\sqrt{11.4} = 3.4$ times.
+
+</details>
+
+**3. (Compute it.)** A model was trained on $D = 2$ trillion tokens. After how many served tokens has serving used as many FLOPs as
+training? Does the answer depend on the model's size?
+
+<details>
+<summary>Answer</summary>
+
+Set $2NS = 6ND$. $N$ cancels, so $S = 3D = 6$ trillion tokens for any size.
+
+</details>
+
+**4. (Explain it.)** A team fits a scaling law on models of 10 to 100 million parameters and leaves out the output layer when it
+counts FLOPs. In which direction is its advice for a 100-billion-parameter model wrong?
+
+<details>
+<summary>Answer</summary>
+
+The output layer has one weight per vocabulary entry and unit of width. In a small model that is a large share of all weights, and in a large model
+a tiny one. Leaving it out makes small models look cheaper than they are, so they seem to be the best choice for small budgets. The line of best
+size against budget starts too low and rises too steeply. Extended to large budgets, it recommends models that are **too large**. In
+Porian et al., this one error raises the exponent from 0.706 to 0.835.
+
+</details>
+
+## Summary
+
+- A training budget fixes the product of parameters and tokens, $C \approx 6ND$. A scaling law says how to split it.
+- At the best split, 1% more size and 1% more data buy the same improvement. Both then grow about as $\sqrt{C}$: roughly 20 tokens
+  per parameter, or $N \approx \sqrt{C/120}$.
+- The valley is flat and the constants are uncertain. Half or twice the best size costs little. A quarter of it costs a lot.
+- Serving costs grow with size too. The more tokens a model will serve, the smaller it should be and the longer it should
+  train. That is why Llama 3 8B saw about 1,900 tokens per parameter.
+- A law holds where it was fitted. Small errors in small runs misled Kaplan's extrapolation, and Chinchilla's formula overstates
+  the gain from very long training.
+
+## References
+
+- J. Kaplan et al., [Scaling Laws for Neural Language Models](https://arxiv.org/abs/2001.08361), 2020.
+- J. Hoffmann et al., [Training Compute-Optimal Large Language Models](https://arxiv.org/abs/2203.15556), 2022 (Chinchilla).
+- T. Besiroglu et al., [Chinchilla Scaling: A Replication Attempt](https://arxiv.org/abs/2404.10102), 2024.
+- T. Porian et al., [Resolving Discrepancies in Compute-Optimal Scaling of Language Models](https://arxiv.org/abs/2406.19146), 2024.
+- N. Sardana et al., [Beyond Chinchilla-Optimal: Accounting for Inference in Language Model Scaling Laws](https://arxiv.org/abs/2401.00448), 2024.
+- T. Brown et al., [Language Models are Few-Shot Learners](https://arxiv.org/abs/2005.14165), 2020 (GPT-3).
+- H. Touvron et al., [LLaMA](https://arxiv.org/abs/2302.13971) and [Llama 2](https://arxiv.org/abs/2307.09288), 2023; Llama team,
+  [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783), 2024.
+- R. Sutton, [The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), 2019.
+- S. Hooker, [The Hardware Lottery](https://arxiv.org/abs/2009.06489), 2020.
+- [Scalable AI](https://scalable-ai.eecs.berkeley.edu/F2026/), UC Berkeley, Fall 2026, lecture 1. The choice of topics follows it.

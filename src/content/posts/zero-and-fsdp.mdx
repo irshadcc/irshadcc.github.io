@@ -2,6 +2,7 @@
 title: "ZeRO and FSDP, Stage by Stage"
 description: "Data parallelism keeps a full copy of the model, its gradients and its optimizer state on every GPU. ZeRO removes those copies one at a time: first the optimizer state, then the gradients, then the parameters themselves. This post works out what each stage saves and what it costs to communicate, and builds all three in PyTorch, checked against ordinary training."
 date: 2026-10-02
+updated: 2027-01-02
 tags: [Distributed training, Draft]
 ---
 
@@ -9,6 +10,7 @@ import Sidenote from "../../components/Sidenote.astro";
 import MarginNote from "../../components/MarginNote.astro";
 import ZeroMemory from "../../utils/distributed/ZeroMemory.astro";
 import CollectiveSteps from "../../utils/distributed/CollectiveSteps.astro";
+import CommOverlap from "../../utils/distributed/CommOverlap.astro";
 
 ## Background
 
@@ -23,7 +25,9 @@ data parallelism's simple programming model but removes the copies, in three sta
 **FSDP** (Fully Sharded Data Parallel) is the third stage, built into PyTorch.
 
 This post works out what each stage saves, shows that the first two cost no extra
-communication at all, and builds all three in a few dozen lines of PyTorch. The collectives
+communication at all, and builds all three in a few dozen lines of PyTorch. It then turns to speed:
+how buckets and prefetching hide the communication behind compute, what gradient accumulation
+changes, how to choose between DP, FSDP and its hierarchical version HSDP, and what each problem looks like in a profile. The collectives
 involved (all-reduce, reduce-scatter and all-gather) are covered in
 [How GPUs Talk](/blog/collective-communication/).
 
@@ -201,7 +205,8 @@ Sharding each layer separately, rather than slicing one flat vector, keeps every
 one layer's parameters, so a layer can be handled without waiting for any other. Since Adam is
 elementwise, it makes no difference which elements a rank owns, as long as the ranks agree.
 Real implementations group small layers into **buckets** of a few tens of megabytes, because
-many tiny collectives are slow: each one pays the latency $\alpha$.
+many tiny collectives are slow: each one pays the latency $\alpha$. How big a bucket should be is
+worked out [below](#buckets-how-dp-overlaps).
 
 ## Stage 3: shard the parameters
 
@@ -426,6 +431,196 @@ What FSDP adds over the code in this post is mostly about overlap and memory:
   (typically a server) and replicates across groups. The all-gathers and reduce-scatters stay on
   NVLink, and only a gradient all-reduce crosses the network.
 
+## Hiding communication behind compute
+
+The volumes above say how much is sent. How long the step takes depends on *when* it is sent: a
+collective that runs while the GPU computes costs nothing, and one that the GPU waits for costs
+its full length. Below, $F$ is the GPU's real speed in FLOP/s, $\beta$ the time to send one byte,
+and $\alpha$ the latency of one message, as in
+[the collectives post](/blog/collective-communication/).
+
+### Buckets: how DP overlaps
+
+Plain DP can start reducing gradients before the backward pass ends, because the last layer's are
+ready first. PyTorch's `DistributedDataParallel` (DDP) packs gradients into **buckets** and starts
+one all-reduce as each bucket fills. In this model of a step, one layer's backward pass takes
+2 units. Compare one big all-reduce with smaller buckets, then raise the latency:
+
+<CommOverlap mode="ddp" variant="2" title="One DP step on 8 layers: backward compute above, all-reduces below" />
+
+With one all-reduce, all communication comes after the backward pass. With two layers per bucket,
+only the last bucket sticks out. But high latency favours larger buckets.
+
+To find the best size, split the gradients into $k$ equal buckets. Let the backward pass take
+$T_b$, and let one all-reduce take $c = a + X/k$: a fixed latency $a$, plus its share of the time
+$X$ to transfer everything. Bucket $j$ is ready at $jT_b/k$, and from then on at least the
+$k - j + 1$ all-reduces $j, \dots, k$ must still run, one after another:
+
+$$
+\begin{aligned}
+T &= \max_{1 \le j \le k}\left[\frac{jT_b}{k} + (k - j + 1)\,c\right]
+  && \text{the worst bucket decides} \\
+&= \max\left[\frac{T_b}{k} + kc,\;\; T_b + c\right]
+  && \text{linear in } j \text{, so the maximum is at } j = 1 \text{ or } j = k \\
+&= \max\left[\frac{T_b}{k} + ka + X,\;\; T_b + a + \frac{X}{k}\right]
+  && \text{substitute } c = a + X/k
+\end{aligned}
+$$
+
+The second term is the good case: everything is hidden except the last bucket, so more buckets
+help. The first is the bad case: the network never catches up, and each extra bucket adds $a$.
+
+**Worked example.** Take a 1.5B-parameter model with bf16 gradients (3 GB) on $N = 8$ GPUs, with
+$1/\beta = 50$ GB/s, $\alpha = 10\ \mu\text{s}$, $F = 400$ TFLOP/s and 8,192 tokens per GPU. The
+backward pass takes $T_b = 4\Psi \cdot 8192 / F = 122.9$ ms, a ring transfers the gradients in
+$X = 2 \cdot \frac{7}{8} \cdot 3\ \text{GB} \cdot \beta = 105$ ms, and its 14 steps give $a = 14\alpha = 0.14$ ms.
+
+| Bucket | $k$ | $ka$ | Done at | Exposed |
+| --- | ---: | ---: | ---: | ---: |
+| All | 1 | 0.1 ms | 228.0 ms | 105.1 ms |
+| 100 MiB | 29 | 4.1 ms | 126.6 ms | 3.8 ms |
+| 25 MiB | 115 | 16.1 ms | 123.9 ms | 1.1 ms |
+| 1 MiB | 2,862 | 400.7 ms | 505.7 ms | 382.8 ms |
+
+"Exposed" is the time left after the backward pass ends. Check the 25 MiB row: $c = 0.14 + 105/115 = 1.053$ ms, so the second term is $122.9 + 1.05 = 123.9$ ms,
+and the first is smaller, $1.07 + 115 \times 1.053 = 122.2$ ms. DDP's default `bucket_cap_mb` is
+25.<Sidenote>DDP regroups the buckets after the first iteration, in the order the gradients arrived,
+with a first bucket of about 1 MiB ([reducer.cpp](https://github.com/pytorch/pytorch/blob/v2.9.0/torch/csrc/distributed/c10d/reducer.cpp)).
+A bucket closes once it reaches the limit, so sizes overshoot: 24 tensors of 4 MiB gave buckets
+of 4, 28, 28, 28 and 8 MiB in PyTorch 2.9.0.</Sidenote>
+
+### Prefetching: how FSDP overlaps
+
+FSDP has a harder problem. A late gradient only delays the optimizer, but a late parameter stops the
+layer that needs it. So the gather for the next layer must run *during* the current one:
+
+<CommOverlap mode="fsdp" variant="none" comm={0.9} title="One FSDP step on 6 layers, one unit per layer" />
+
+Without prefetching, every gather leaves a gap. With it, the gaps vanish as long as a gather takes
+less than one layer's forward pass, 1 unit. Push the slider past 1 and they return in *every*
+layer.<Sidenote>As in FSDP2, a second reduce-scatter can't start until the first is done: the backward pass
+waits for it
+([\_fsdp\_param\_group.py](https://github.com/pytorch/pytorch/blob/v2.9.0/torch/distributed/fsdp/_fully_shard/_fsdp_param_group.py),
+`post_backward`). This bounds the memory held by full gradients.</Sidenote>
+
+How many tokens does that take? Take a layer with $\theta$ parameters and $t$ tokens per GPU, and
+ignore latency, which is small when a layer is hundreds of megabytes:
+
+$$
+\begin{aligned}
+\underbrace{\frac{2\theta t}{F}}_{\text{forward pass}} &\ge \underbrace{\frac{N-1}{N}\,2\theta\beta}_{\text{one gather, bf16}}
+  && \text{compute must outlast the gather} \\
+t &\ge \frac{N-1}{N}\,F\beta
+  && \text{divide by } 2\theta \text{, multiply by } F
+\end{aligned}
+$$
+
+The layer's size cancels. The backward pass gives the same bound, since it has twice the
+compute, $4\theta t / F$, and two collectives to hide. So does DP: its whole backward pass,
+$4\Psi t/F$, must hide an all-reduce of $\frac{N-1}{N}4\Psi\beta$. With $F = 400$ TFLOP/s and 50 GB/s,
+the bound is at most $F\beta = 8{,}000$ tokens per GPU.<Sidenote>This is for bf16 on the wire. Reducing
+gradients in fp32 doubles their bytes: the backward pass then needs 1.5 times as many tokens with FSDP
+($2 + 4$ bytes per parameter instead of $2 + 2$) and twice as many with DP.</Sidenote>
+
+So larger FSDP units don't fix a bandwidth problem: their compute and their bytes grow together. They only
+help when units are so small that latency dominates. Below the bound, use more tokens per GPU or a
+faster link.
+
+### HSDP: keep the gathers off the network
+
+A faster link is what HSDP uses. With $S$ GPUs in each of $R$ servers, it shards within a server and
+replicates across servers. Count the bytes that must *enter* one server per step, however clever the routing:
+
+- **FSDP over all $SR$ GPUs.** The server holds $1/R$ of the parameters, so each gather brings in
+  the other $\frac{R-1}{R}2\Psi$ bytes. The reduce-scatter brings in a partial sum of the server's
+  $2\Psi/R$ bytes of gradients from each of $R - 1$ servers, which is the same amount. Total: $3\,\frac{R-1}{R}2\Psi$.
+- **HSDP.** Each GPU all-reduces its shard of $2\Psi/S$ bytes with its $R - 1$ counterparts,
+  receiving $2\frac{R-1}{R}\cdot\frac{2\Psi}{S}$. Over $S$ GPUs, that is $2\,\frac{R-1}{R}2\Psi$.
+
+HSDP moves a third less, but the larger gain is *what* it moves. Gathers, which block a layer, use
+NVLink. Only gradients cross the network, and like DP's, they can be late without stopping the
+backward pass. The HSDP tab above shows this, assuming NVLink is 4 times as fast as the network and $S = 8$. The price is memory: state is divided by $S$, not by $SR$.
+
+## Gradient accumulation
+
+**Gradient accumulation** runs $A$ small **micro-batches** before each optimizer step and adds up
+their gradients, which gives the batch size of $A$ times as many GPUs without their memory. Since
+only the sum matters, DP can skip the all-reduce on all but the last one:
+
+```python
+for i, (x, y) in enumerate(micro_batches):
+    last = i == A - 1
+    with contextlib.nullcontext() if last else ddp_model.no_sync():
+        loss = F.mse_loss(ddp_model(x), y) / A  # forward inside no_sync too
+        loss.backward()
+opt.step()
+```
+
+Dividing by $A$ turns the sum of means into the mean, if the micro-batches are equal in size. If they
+hold different numbers of real tokens, divide each summed loss by the total token count instead.
+
+FSDP gains much less. Every micro-batch needs the parameters, so it gathers them twice each time.
+The reduce-scatters can be skipped with `set_requires_gradient_sync(False)`, but then each GPU must
+keep the *full* gradients between micro-batches, which is stage 1's memory again:
+
+| | Sent per step | Gradients kept |
+| --- | ---: | --- |
+| DP, `no_sync` | $2\Psi$ | Full |
+| FSDP, reduce each time | $3A\Psi$ | Shard |
+| FSDP, reduce once | $(2A + 1)\Psi$ | Full |
+| HSDP, all-reduce once | NVLink $3A\Psi$, network $2\Psi/S$ | Shard |
+
+With $A = 4$, FSDP sends $12\Psi$ or $9\Psi$ where DP sends $2\Psi$. HSDP gets the best of both. It can
+reduce-scatter every time but hold back the all-reduce with `set_requires_all_reduce(False)`, so gradients stay
+sharded and the network is used once.<Sidenote>Checked with PyTorch 2.9.0 on 4 CPU processes, using the
+4-layer model above and $A = 4$. All variants print the same five losses as before. Per step, FSDP ran
+32 all-gathers with 16 reduce-scatters, or 4 when reducing once; HSDP on a 2 × 2 mesh ran 16
+all-reduces, or 4 with the flag.</Sidenote> If memory allows, one larger batch is better than
+accumulating, as it pays for its gathers once. How large a batch is still useful is covered in
+[the gradient descent post](/blog/gradient-descent/).
+
+## DP, FSDP or HSDP?
+
+Start from memory, at 16 bytes per parameter before activations. For 64 GPUs in 8 servers of 8:
+
+| | DP | HSDP per server | FSDP over all 64 |
+| --- | ---: | ---: | ---: |
+| State per GPU | $16\Psi$ | $16\Psi/8$ | $16\Psi/64$ |
+| 1.5B model | 24 GB | 3 GB | 0.4 GB |
+| 7.5B model | 120 GB | 15 GB | 1.9 GB |
+| 70B model | 1,120 GB | 140 GB | 17.5 GB |
+| On the network | Gradients, once | Gradient shards, once | Parameters twice, gradients once |
+| Waits when the network is slow | At the end of the step | At the end of the step | In every layer |
+
+Take the leftmost column that fits with room for activations. On 80 GB GPUs, that is DP for the
+1.5B model, HSDP for the 7.5B and FSDP for the 70B. There are two in-between options: HSDP
+with a shard group of four servers (35 GB for the 70B model), and
+[tensor parallelism](/blog/tensor-parallelism/) inside the server.
+
+None of this carries over to serving. A decode step processes one token per request, far below the
+$F\beta$ bound, so FSDP's gathers would dominate it.
+
+## When a profile looks wrong
+
+Record a timeline of a few steps, as in
+[the profiling post](/blog/nsight-compute-guide/), and look at what the GPU does while a collective
+runs. FSDP2 labels its work with ranges such as `FSDP::all_gather` and
+`FSDP::post_backward_reduce`.
+
+| What you see | Likely cause | What to try |
+| --- | --- | --- |
+| A long all-reduce after the backward pass | Too few tokens per GPU, or one huge bucket | Larger batch, `no_sync` accumulation, 25–100 MiB buckets |
+| Hundreds of tiny all-reduces | Latency dominates | Larger `bucket_cap_mb` |
+| No all-reduce until late in the backward pass, then all at once | A bucket that fills late: DDP starts buckets in a fixed order, so the rest queue behind it | Find the late parameter; turn off "find unused parameters", which stops DDP from reordering its buckets |
+| A gap before every layer, filled by an all-gather | Gathers are slower than layers | More tokens per GPU, HSDP, or keep parameters after the forward pass; larger units only if they are tiny |
+| A collective that is long on every rank but one | That rank is a **straggler**: it arrives last and the others wait inside the collective | Compare start times across ranks; look at its data loading, sequence lengths or hardware |
+| An all-reduce in every micro-batch | The forward pass ran outside `no_sync` | Move it inside |
+| Out of memory, even with many FSDP ranks | Activations, or the full parameters of a large unit | Activation checkpointing, smaller units; more ranks won't help |
+
+The straggler is the easiest to misread. A profiler shows its victims as
+"communication time", but a faster network wouldn't help: the time is spent waiting for one GPU to
+arrive.
+
 ## Beyond stage 3
 
 Two lines of work push ZeRO further:
@@ -449,7 +644,11 @@ Two lines of work push ZeRO further:
   it right after. That costs one more all-gather, 1.5 times DP's traffic, and divides all
   16 bytes per parameter by $N$.
 - ZeRO's communication doesn't grow with the batch size, so it hides behind compute as long as
-  each GPU has enough tokens per step.
+  each GPU has about $F\beta$ tokens per step (8,000 in our example). DP hides it with buckets, FSDP by
+  prefetching the next layer.
+- Use DP if the model fits, HSDP if it fits once sharded inside a server, and FSDP across servers
+  otherwise. Gradient accumulation cuts DP's and HSDP's network traffic, but FSDP still gathers the
+  parameters for every micro-batch.
 
 ZeRO shards the weights across data-parallel replicas and gathers them whenever they are needed.
 Mixture-of-experts models shard their largest weights differently: each expert lives on one GPU,

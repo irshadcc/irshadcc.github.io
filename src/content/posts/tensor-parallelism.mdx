@@ -2,6 +2,7 @@
 title: "Tensor Parallelism, One Matrix at a Time"
 description: "Tensor parallelism splits every weight matrix of a transformer across GPUs. This post derives Megatron-LM's column- and row-parallel layers from a single matrix multiply, builds a tensor-parallel transformer block in about a hundred lines of PyTorch, works out what its all-reduces cost, and adds sequence parallelism to cut the activation memory."
 date: 2026-10-02
+updated: 2027-01-02
 tags: [Distributed training, Draft]
 ---
 
@@ -10,6 +11,9 @@ import MarginNote from "../../components/MarginNote.astro";
 import TpMatmul from "../../utils/distributed/TpMatmul.astro";
 import TpBlock from "../../utils/distributed/TpBlock.astro";
 import CollectiveSteps from "../../utils/distributed/CollectiveSteps.astro";
+import LayoutPanels from "../../utils/cute/LayoutPanels.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import { decodeStepPlot, stackedCuts } from "../../utils/distributed/tpFigures";
 
 ## Background
 
@@ -23,7 +27,9 @@ Splitting every layer keeps all the GPUs busy on the same layer at the same time
 combine their partial results inside every layer. This post works out where those combinations go,
 using the scheme from Megatron-LM (Shoeybi et al., 2019), which nearly every training and serving
 framework now copies. It then counts what the communication costs, and adds **sequence
-parallelism**, which removes most of the memory TP leaves behind.
+parallelism**, which removes most of the memory TP leaves behind. It ends with the choice every
+deployment has to make: how many GPUs to put in a TP group, which has one answer for training and
+another for serving.
 
 The collectives used here (all-reduce, reduce-scatter and all-gather) and their costs are covered
 in [How GPUs Talk](/blog/collective-communication/), and
@@ -91,6 +97,57 @@ split that lets the nonlinearity run on local data.
 
 The memory saving is the point of all this: each rank stores $1/N$ of $A$ and $1/N$ of $B$, and
 the $s \times 4h$ activation $Z$, the largest one in the MLP, is split $N$ ways too.
+
+### SwiGLU: two "up" matrices
+
+Llama and most recent models replace GeLU with **SwiGLU** (Shazeer, 2020), a gated MLP. It has two
+matrices that go up, $W_\text{gate}$ and $W_\text{up}$, both $h \times F$, and one that comes down,
+$W_\text{down}$, which is $F \times h$:
+
+$$
+Y = \big(\text{SiLU}(X W_\text{gate}) \odot X W_\text{up}\big)\, W_\text{down}
+$$
+
+Here $\text{SiLU}(x) = x/(1 + e^{-x})$, and $\odot$ multiplies element by element: feature $j$ of the
+gate scales feature $j$ of the other branch, and nothing else. So cut both matrices by columns *at
+the same places*. Rank $i$ then holds both factors of each of its products:
+
+$$
+Z_i = \text{SiLU}(X W_{\text{gate},i}) \odot X W_{\text{up},i}, \qquad Y = \sum_i Z_i W_{\text{down},i}
+$$
+
+<TpMatmul modes={["swiglu"]} n={4} title="A SwiGLU MLP over 4 ranks" />
+
+Hover a rank: it holds the same columns of both up matrices, so $\odot$ never needs another rank. The
+communication hasn't changed. There is one all-reduce of an $s \times h$ tensor at the end, and in
+the backward pass one at the start, because each rank can add the gradients from its two branches
+before it communicates.<Sidenote>The third matrix needn't cost more parameters either. Shazeer
+shrinks $F$ by $2/3$, from $4h$ to $8h/3$, so that $3 \cdot \tfrac{8}{3}h^2 = 8h^2 = 2 \cdot 4h^2$.
+Llama 3 70B uses $F = 28{,}672 = 3.5h$.</Sidenote>
+
+**The trap is in how the weights are stored.** Frameworks stack the two matrices into one layer with
+$2F$ outputs, because one large GEMM is faster than two small ones. vLLM calls it
+[`gate_up_proj`](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/vllm/model_executor/models/llama.py#L94),
+and Megatron doubles the width of `linear_fc1`. Each rank then splits its local output in half: the
+first half is the gate, the second half the other branch. That only works if each matrix was cut
+separately. The figure shows a stack with $F = 4$:
+
+<LayoutPanels panels={stackedCuts} label="Ways to cut the stacked weight" />
+
+Take one token with $XW_\text{gate} = (1, -1, 2, 0.5)$ and $XW_\text{up} = (3, 2, 1, 4)$ on two ranks.
+
+- **Cut each matrix.** Rank 0 computes $(\text{SiLU}(1) \cdot 3,\ \text{SiLU}(-1) \cdot 2) = (2.193, -0.538)$.
+  Rank 1 gets $(1.762, 1.245)$. Together they are the $Z$ of the unsplit layer.
+- **Cut the stack.** Rank 0 holds four gates. It takes the last two for the other branch and computes
+  $(\text{SiLU}(1) \cdot 2,\ \text{SiLU}(-1) \cdot 0.5) = (1.462, -0.134)$, which is meaningless.
+
+Every shape is right in the second case, so nothing raises an error. The third tab shows the same
+mistake in a checkpoint: shards that were correct for 2 ranks, joined end to end and cut again for 4.
+Megatron marks the layer with a
+[stride of 2](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/transformer/mlp.py#L238)
+and saves the two halves as separate pieces for this reason. vLLM's
+[`MergedColumnParallelLinear`](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/vllm/model_executor/layers/linear.py#L713)
+shards each matrix on its own when it loads them.
 
 ## The backward pass: f and g
 
@@ -365,6 +422,37 @@ that go wrong are the layer norms', because each rank only passed its own heads'
 input gradient back into them. A missing $f$ doesn't crash anything. It trains a slightly wrong
 model.
 
+### A SwiGLU version
+
+The gated MLP needs one change: cut each matrix first, then stack the slices.
+
+```python
+class SwiGLU(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate, self.up = nn.Linear(H, FFN, bias=False), nn.Linear(H, FFN, bias=False)
+        self.down = nn.Linear(FFN, H)
+
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+
+class ParallelSwiGLU(nn.Module):
+    def __init__(self, full, rank, world):
+        super().__init__()
+        gate, up = (shard(m.weight, 0, rank, world) for m in (full.gate, full.up))
+        self.gate_up = nn.Parameter(torch.cat([gate, up]))  # (2 * FFN / world, H)
+        self.down = RowParallelLinear(full.down, rank, world)
+
+    def forward(self, x):
+        gate, up = F.linear(Copy.apply(x), self.gate_up).chunk(2, dim=-1)
+        return self.down(F.silu(gate) * up)
+```
+
+On 2 and 4 ranks, its output matches the unsplit layer to $3 \times 10^{-7}$ and its gradients to
+$3 \times 10^{-10}$. Stack the full matrices first and cut afterwards, and it still runs, but the output
+is off by up to 0.68, when the largest correct value is 0.46.
+
 ## Embeddings and the loss
 
 The two largest matrices in a language model are at its ends: the input embedding and the output
@@ -488,7 +576,48 @@ Under SP, the same layer ends with only the first half, the reduce-scatter, and 
 the all-gather, runs at the start of the next tensor-parallel region, after the layer norm. Each
 moves $\frac{N-1}{N}M$ bytes, so SP sends exactly what TP did. The backward pass swaps the two: the
 gradient of an all-gather is a reduce-scatter, and the gradient of a reduce-scatter is an
-all-gather.
+all-gather.<Sidenote>There is one exception. The gathered input is needed again for the weight
+gradient, and keeping it would undo the memory saving. So each rank keeps only its slice and gathers
+it a second time in the backward pass. Korthikanti et al. hide this extra all-gather behind the
+computation of the input gradient, and [Megatron does the
+same](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/tensor_parallel/layers.py#L852).
+The short implementation below keeps the full tensor instead.</Sidenote>
+
+### All-gather or reduce-scatter?
+
+Both collectives fix a tensor that is spread over the ranks, and it is easy to mix them up. What each
+rank holds decides:
+
+- **Slices of finished values**, as after a column-parallel layer: nothing is left to add. An
+  **all-gather** puts the slices together.
+- **Partial sums**, as after a row-parallel layer: every entry still has to be added up. A
+  **reduce-scatter** adds them and leaves each rank one slice. Follow it with an all-gather, and you
+  have the all-reduce.
+
+On a ring, an all-gather or a reduce-scatter takes $N-1$ steps that each send $1/N$ of a tensor of $M$
+bytes, so $\frac{N-1}{N}M$ per rank. An all-reduce costs twice that. The rest is a question of *which*
+tensor you communicate. Here are the options for the SwiGLU MLP of Llama 3 70B ($h = 8192$,
+$F = 28{,}672$), for 4,096 tokens in bf16 on 8 ranks:
+
+| Where the ranks synchronize | Collective | Width | Sent per rank |
+| --- | --- | ---: | ---: |
+| After $W_\text{down}$, each keeps its tokens (SP) | Reduce-scatter | $h$ | 56 MiB |
+| After $W_\text{down}$, each needs everything (TP) | All-reduce | $h$ | 112 MiB |
+| After $\odot$, then a full $W_\text{down}$ on every rank | All-gather | $F$ | 196 MiB |
+| Before $\odot$, with the up matrices split by rows | All-reduce | $2F$ | 784 MiB |
+
+Check the first row: $\tfrac{7}{8} \cdot 4096 \cdot 8192 \cdot 2$ bytes $= 56$ MiB. Two rules follow.
+Synchronize where the tensor is narrow, which is at $h$ and not at $F$. And don't ask for the full
+tensor until something needs it. SP still pays 56 MiB for the all-gather at the next layer's entrance,
+but what it stores in between is one slice.
+
+The slice could also be taken along the features, and the next layer would gather it just the same. But
+a layer norm needs a statistic over all the features of a token, so it would need another all-reduce.
+Along the sequence, each rank has whole tokens and the norm stays local.
+
+In decode there is no choice to make. A step has one new token per request, so there is no sequence to
+split, and a plain all-reduce is what is left. vLLM's row-parallel layer
+[ends in one](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/vllm/model_executor/layers/linear.py#L1853).
 
 ### In code
 
@@ -576,8 +705,8 @@ $$
 Every term now shrinks with $t$. For a layer with $h = 8192$ and $s = 4096$ at TP 8, without the
 attention-score term, that is $4.25\,sbh$ against $13\,sbh$ for plain TP: 136 MiB instead of
 416 MiB per sequence, per layer. Over 80 layers, it is the difference between 11 GiB and 33 GiB of
-activations for one sequence, at no cost in communication. That is why SP is on by default
-whenever TP is.
+activations for one sequence, at almost no cost in communication. So a training run that uses
+TP should normally turn SP on too. In Megatron-LM that is a separate flag, `--sequence-parallel`.
 
 ## Hiding the communication
 
@@ -593,6 +722,84 @@ TP, and both Megatron (through Transformer Engine's `--tp-comm-overlap`) and PyT
 "async TP", with symmetric memory and `torch.compile`) now implement it. It needs no change to
 the math in this post, only to the order in which the pieces run.
 
+## How many GPUs in a TP group?
+
+A larger group always means less weight memory per GPU. What else it buys depends on the job.
+
+**In training, a larger group buys only memory.** A GPU has to hold weights, gradients, optimizer
+state and activations, and TP divides them all. But the communication tax grows with $N - 1$. For
+$h = 8192$ on NVLink, the cost section gave forward ratios of 0.08, 0.25 and 0.58, and $2/3$ of that
+over a whole step. So with nothing overlapped, GPUs spend $1/(1 + \tfrac{2}{3} \cdot 0.58) = 72\%$ of the
+step computing at TP 8, against 86% at TP 4 and 95% at TP 2. Use the smallest group that fits, and
+give the other GPUs to data parallelism.
+
+**In serving, a larger group also buys speed.** As [the roofline
+post](/blog/transformer-roofline/) shows, decode waits for memory: to produce one token, the GPUs read
+nearly every weight from HBM. Split the weights over $N$ GPUs, and $N$ memories are read at once. Take
+Llama 3 70B in bf16: 141 GB of weights, read at 3.35 TB/s on an H100, is $A = 42.1$ ms of reading,
+shared by $N$ GPUs.
+
+Against that stand the all-reduces, two per layer, so $C = 160$ per token. For one sequence, each
+carries one hidden state, $8192 \cdot 2$ bytes $= 16$ KiB. At 450 GB/s, sending it takes well under a
+microsecond, so the fixed latency $\alpha$ of each step is all that matters. With
+$\alpha = 10\ \mu\text{s}$, as in the [collectives post](/blog/collective-communication/), and
+the $2(N-1)$ steps of a ring:
+
+$$
+\begin{aligned}
+T(N) &\approx \frac{A}{N} + 2C\alpha\,(N-1) && \text{dropping the bytes, } <0.1\ \mu\text{s per all-reduce} \\
+T'(N) &= -\frac{A}{N^2} + 2C\alpha = 0 && \text{differentiate, set to zero} \\
+N^* &= \sqrt{\frac{A}{2C\alpha}} = \sqrt{\frac{42.1\ \text{ms}}{2 \cdot 160 \cdot 0.01\ \text{ms}}} \approx 3.6 && \text{solve for } N
+\end{aligned}
+$$
+
+Past about 4 GPUs, a ring makes every token *slower*. The way out is an all-reduce with fewer steps. On
+NVLink each GPU can read all $N-1$ other buffers at once and add them itself, which takes one step and
+costs $\alpha + (N-1)M\beta$. That is why serving engines bring [their own
+kernel](/blog/vllm-internals/) for small messages.<Sidenote>vLLM picks its one-stage kernel [below 512 KiB
+on up to 4 GPUs and below 256 KiB on up to 8](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/csrc/custom_all_reduce.cuh#L301-L306).
+Above that, it reduces and gathers in two stages.</Sidenote>
+
+<DataPlot
+	{...decodeStepPlot}
+	title="Llama 3 70B: one decode step against the TP size"
+	caption="A model, not a measurement: one sequence, bf16, H100s, 10 µs per communication step, KV-cache reads left out. Of these sizes, only 2, 4 and 8 divide the 64 heads."
+/>
+
+Compare the two solid lines with the dashed one, which is the memory time alone. The ring is
+flat from 3 to 4 GPUs and then turns upward. The one-step version stays within 2 ms of the dashed line
+all the way to 8. The same numbers,
+with the memory left for the KV cache at 80 GB per GPU and 320 KiB per cached token:
+
+| $N$ | Left for KV cache | Cached tokens | Step, ring | Step, one-step | GPU time, one-step |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 19 GB | 58 thousand | 24.3 ms | 22.7 ms | 45 ms |
+| 4 | 179 GB | 546 thousand | 20.1 ms | 12.1 ms | 49 ms |
+| 8 | 499 GB | 1,520 thousand | 27.7 ms | 6.9 ms | 55 ms |
+
+The last column is $N$ times the step, the GPU time each step uses up. It rises with $N$: a larger
+group answers each user faster but gets less out of each GPU. A real server loses some of the KV
+memory to buffers, but the jump from 2 to 4 GPUs is so large that memory, not speed, often settles
+the matter.
+
+| | Training | Decode |
+| --- | --- | --- |
+| One all-reduce carries | 4,096 tokens: 64 MiB | 1 token: 16 KiB |
+| On a ring of 8, latency and bytes take | 140 µs and 261 µs | 140 µs and 0.06 µs |
+| A larger group buys | Memory | Memory and a faster token |
+| It stops paying when | Communication eats the throughput | Latency per step outweighs the shorter read |
+| Extra GPUs go to | Data parallelism, pipeline stages | More replicas |
+
+In both cases, pick the smallest group that fits the model and, in serving, meets the latency target.
+And keep it inside one server.<Sidenote>Larger groups need another layout. **2D tensor parallelism**
+cuts each matrix along both dimensions: $h$ into $p$ parts and $F$ into $q$, with $pq = N$. Activations
+are then exchanged only within a row or a column of the grid. Pope et al. (2022) count
+$2sh$ values per MLP for the 1D split, whatever $N$ is, and $2s(h/p + F/q)$ for the 2D one. With
+$F = 4h$, the sum is smallest when its two terms are equal, $q = 4p$. Then $N = pq = 4p^2$, so
+$p = \sqrt{N}/2$ and the total is $8sh/\sqrt{N}$. That beats $2sh$ once $N > 16$. They decode PaLM 540B
+this way on 64 TPU v4 chips. Optimus (Xu et al., 2021) does it for training, with an older 2D matrix
+multiplication algorithm called SUMMA. Inside an 8-GPU server, the 1D split communicates less.</Sidenote>
+
 ## Summary
 
 | Piece | Weight split | Forward | Backward |
@@ -601,6 +808,7 @@ the math in this post, only to the order in which the pieces run.
 | Row-parallel linear | By input features | All-reduce ($g$) | Nothing |
 | Entering a TP region | None | Nothing ($f$) | All-reduce |
 | Attention | By heads ($a/N$ per rank) | Nothing | Nothing |
+| SwiGLU's gate and up | By output features, at the same places | Nothing | Nothing |
 | Embedding | By vocabulary | All-reduce | Nothing |
 | Cross-entropy | By vocabulary | 3 small all-reduces | Nothing |
 | With SP: entering | None | All-gather | Reduce-scatter |
@@ -608,15 +816,33 @@ the math in this post, only to the order in which the pieces run.
 
 - **Column then row.** Every pair of linear layers in a transformer is split by columns, then by
   rows, so the nonlinearity in between runs on local data, and each attention and MLP block needs
-  just one all-reduce in each direction.
+  just one all-reduce in each direction. SwiGLU's two "up" matrices are cut at the same places, and
+  each must be cut before they are stacked.
 - **The cost is per token.** TP communication grows with the number of tokens exactly as the
   compute does, so it can't be amortized. Relative to the compute it scales like $(N-1)/h$, which
   keeps TP small (8 or less) and inside a server.
 - **Sequence parallelism is free.** Splitting an all-reduce into its reduce-scatter and all-gather
   halves, and running the layer norms in between on a slice of the sequence, removes every
-  replicated activation without sending any more data. The one cost is a gradient all-reduce for
+  replicated activation with almost no extra data sent. The other cost is a gradient all-reduce for
   the parameters of the sequence-parallel regions.
+- **Slices are gathered, partial sums are reduced.** Synchronize where the tensor is narrow, and keep
+  the result sliced for as long as the next operation allows.
+- **Choose the group size by the job.** In training, a larger group only buys memory, so take the
+  smallest that fits. In decode it also shortens each token, until the latency of 160 small
+  all-reduces takes over.
 
 Tensor parallelism splits the weights inside each layer. The other way to split the weights is to
 split them across the data-parallel replicas instead, and gather them only when they are needed,
 which is what [ZeRO and FSDP](/blog/zero-and-fsdp/) do.
+
+## References
+
+- Shoeybi et al., [Megatron-LM: Training Multi-Billion Parameter Language Models Using Model
+  Parallelism](https://arxiv.org/abs/1909.08053), 2019.
+- Korthikanti et al., [Reducing Activation Recomputation in Large Transformer
+  Models](https://arxiv.org/abs/2205.05198), 2022.
+- Shazeer, [GLU Variants Improve Transformer](https://arxiv.org/abs/2002.05202), 2020.
+- Pope et al., [Efficiently Scaling Transformer Inference](https://arxiv.org/abs/2211.05102), 2022.
+- Xu et al., [An Efficient 2D Method for Training Super-Large Deep Learning
+  Models](https://arxiv.org/abs/2104.05343), 2021.
+- Llama Team, [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783), 2024.

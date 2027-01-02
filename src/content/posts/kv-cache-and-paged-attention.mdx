@@ -1,13 +1,17 @@
 ---
 title: "The KV Cache, from First Principles to PagedAttention"
-description: "A language model generates one token at a time, and without a cache it would redo all its earlier work for every new token. This post derives the KV cache from causal attention, works out how much memory it takes for real models, and then follows vLLM's PagedAttention, which manages that memory in fixed-size blocks like an operating system manages pages, with a simulator and working code."
+description: "A language model generates one token at a time, and without a cache it would redo all its earlier work for every new token. This post derives the KV cache from causal attention, works out how much memory it takes for real models, and then follows vLLM's PagedAttention, which manages that memory in fixed-size blocks like an operating system manages pages, with a simulator and working code. It ends with the two latencies users feel, and how continuous batching and chunked prefill protect them."
 date: 2026-10-02
+updated: 2027-01-02
 tags: [Inference, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
 import MarginNote from "../../components/MarginNote.astro";
+import BatchTimeline from "../../utils/inference/BatchTimeline.astro";
 import PagedKvCache from "../../utils/inference/PagedKvCache.astro";
+import PrefillStall from "../../utils/inference/PrefillStall.astro";
+import { SLOT_BUDGET, SLOT_WORKLOAD } from "../../utils/inference/batching.ts";
 
 ## Background
 
@@ -23,7 +27,8 @@ it, not the model's weights, fills the GPU's memory.
 
 This post derives the KV cache, sizes it for real models, and then looks at **PagedAttention**
 (Kwon et al., 2023), the memory manager behind vLLM, which made it possible to fit several times
-as many requests on a GPU.
+as many requests on a GPU. The last part turns from memory to time: how long a user waits for the first
+token and between tokens, and how the engine's choice of what to run in each step decides both.
 
 ## Why keys and values can be cached
 
@@ -348,11 +353,189 @@ blocks and later recompute its cache from the prompt and the tokens generated so
 one prefill. The alternative is to swap the blocks to CPU memory and back. In the figure's trace
 memory never runs out, but a larger stream of requests would trigger it.
 
-This is also why paging pairs naturally with **continuous batching** (from Orca, Yu et al., 2022).
-Instead of running a fixed batch until every sequence in it finishes, the engine re-forms the batch
-at every step: finished requests leave at once and waiting ones join as soon as there are blocks
-for them. Paging makes "is there room?" a question of counting free blocks, which is what lets the
-scheduler make that decision every step.
+## Batching and latency
+
+Memory decides how many requests *can* run together. The **scheduler** decides which of them *do* run in
+each step, and that decides how the service feels to its users.
+
+### Two latencies
+
+A user who watches an answer stream in notices two things:
+
+- **Time to first token** (TTFT): from the moment the request arrives until its first output token. It
+  contains any time spent in the queue, and then the prefill.
+- **Inter-token latency** (ITL): the gap between one output token and the next. While a request is
+  decoding, each gap is one engine step, however long that step happens to be.
+
+Together they give the total time. Let the request arrive at time $0$ and its $n$ output tokens appear
+at times $t_1, \dots, t_n$:
+
+$$
+\begin{aligned}
+t_n &= t_1 + (t_2 - t_1) + (t_3 - t_2) + \dots + (t_n - t_{n-1}) && \text{every other term cancels} \\
+&= \text{TTFT} + \sum_{i=2}^{n} \text{ITL}_i && t_1 = \text{TTFT},\;\; \text{ITL}_i = t_i - t_{i-1} \\
+&= \text{TTFT} + (n - 1) \times \text{mean ITL} && \text{sum} = \text{count} \times \text{mean}
+\end{aligned}
+$$
+
+The mean ITL of one request is also called its **time per output token** (TPOT). It can hide a lot. Take
+a request with 200 tokens whose gaps are all 7 ms except for one of 134 ms. Its mean ITL is 7.6 ms, which
+looks healthy, yet the text visibly froze once. That is why ITL is reported as a high percentile over
+all gaps, or as the worst gap.
+
+### Static and continuous batching
+
+Every step reads all the weights, whether it serves one request or sixty. So an engine wants many requests
+in every step. The question is when a request may join.
+
+**Static batching** is the simple answer. Collect a batch, prefill it, and decode until every request in
+it has finished. Only then start the next batch. It fails because outputs have different lengths. With
+$b$ slots and output lengths $n_1, \dots, n_b$, the batch runs for $\max_i n_i$ steps, and slot $i$
+does useful work in $n_i$ of them:
+
+$$
+\begin{aligned}
+\text{slot use} &= \frac{\text{useful slot-steps}}{\text{all slot-steps}} = \frac{\sum_i n_i}{b \cdot \max_i n_i} && \text{count both} \\
+&= \frac{\text{mean length}}{\text{longest length}} && \textstyle\sum_i n_i = b \times \text{mean length}
+\end{aligned}
+$$
+
+One long answer makes everyone else's slot idle. The larger the batch, the more likely it contains one.<Sidenote>As
+an illustration, let lengths follow an exponential distribution with mean $\mu$. With $k$ requests still
+running, the next one finishes after $\mu / k$ on average, and by memorylessness the rest start afresh. So the
+longest of $b$ takes $\mu(1 + \frac12 + \dots + \frac1b)$ on average. For $b = 32$ that is $4.06\mu$: a slot
+use of about 25%. I checked the sum against a simulation.</Sidenote>
+
+**Continuous batching**, also called iteration-level scheduling (from Orca, Yu et al., 2022), re-forms the
+batch at every step. Finished requests leave at once, and waiting ones join as soon as there is room. Paging
+pairs naturally with this: "is there room?" becomes a count of free blocks.
+
+Here are six requests on an engine with 3 slots, first with static batching. A cell is the number of
+tokens a request puts into that step, and a dot marks a step that samples an output token. Look at the grey cells: B and C are done early,
+but hold their slots until A finishes.
+
+<BatchTimeline policy="static" requests={SLOT_WORKLOAD} budget={SLOT_BUDGET} maxSeqs={3} title="Static batching, 3 slots: tokens per request per step" />
+
+Now the same six requests with continuous batching. D takes B's slot the step after B finishes:
+
+<BatchTimeline policy="vllm" requests={SLOT_WORKLOAD} budget={SLOT_BUDGET} maxSeqs={3} title="Continuous batching, 3 slots: tokens per request per step" />
+
+| | Static | Continuous |
+| --- | ---: | ---: |
+| Steps for all six | 12 | 8 |
+| Useful slot-steps | 22 of 36 (61%) | 22 of 24 (92%) |
+| Mean TTFT, in steps | 4.3 | 2.0 |
+
+Check the first static batch by hand. A, B and C need 8, 2 and 3 steps, so slot use is
+$13 / (3 \times 8) = 54\%$. And D, which arrives at step 1, gets its first token in step 8. With continuous
+batching it gets it in step 2. So both throughput and TTFT improve.
+
+### A long prompt stalls everyone
+
+Counting steps hides one thing: steps are not equally long. In the last figure, D's prefill shares a step
+with A's and C's decodes. If D's prompt is long, so is that step, and A and C wait for it.
+
+How long? A step has to do its arithmetic and read its memory, and at best the two overlap perfectly. So it takes at least the
+longer of the two, as on [the roofline](/blog/transformer-roofline/). Take Llama 3 8B on one H100, with 32
+requests decoding and 2,048 tokens cached for each:<Sidenote>I use the constants of the
+[roofline post](/blog/transformer-roofline/): 989 TFLOP/s, 3.35 TB/s, and 7.50 billion weights (15.0 GB),
+which leaves out the embedding table. Arithmetic counts the weights, attention, and the output head only where a token
+is sampled. Kernels at peak speed and no host overhead make these lower bounds, not predictions.
+I checked the totals with a second, independent script.</Sidenote>
+
+- **A decode step** does 0.5 ms of arithmetic, but reads 15.0 GB of weights and 8.6 GB of cache. That is
+  23.6 GB, or **7.0 ms**. It is bound by memory.
+- **The same step with an 8,192-token prompt added** does 134 ms of arithmetic. It takes
+  **134 ms**, and is bound by compute.
+
+So one arriving user freezes 32 others for 19 normal steps. The Sarathi-Serve paper (Agrawal et al., 2024) calls this a
+**generation stall**. It measured a 4,000-token prompt on Falcon 180B at about 1,150 ms, against
+about 200 ms for a decode step of 32 requests.
+
+### Chunked prefill
+
+The two kinds of work waste opposite things. The decode step leaves the arithmetic units idle for 6.5 of its
+7.0 ms. The prefill hardly uses the memory. **Chunked prefill** puts them together: cut the prompt into chunks,
+and give every step all the decodes plus one chunk. A **token budget** caps the tokens per step.
+
+This works because a prompt's keys and values can be computed in pieces. A chunk attends to the cached
+keys and values of the chunks before it, exactly like the `t` new tokens in [the code above](#in-code).
+
+Pick a budget in the figure. "Whole prompt" shows the stall. At 512, look at how the gaps between the
+running requests' tokens even out, while the first token of the new request barely moves.
+
+<PrefillStall title="An 8,192-token prompt joins 32 decoding requests (best case, Llama 3 8B on an H100)" />
+
+| Tokens per step | Steps for the prompt | Longest gap (ms) | TTFT (ms) |
+| --- | ---: | ---: | ---: |
+| Whole prompt | 1 | 133.9 | 133.9 |
+| 4,096 | 3 | 71.0 | 140.6 |
+| 2,048 | 5 | 36.5 | 140.5 |
+| 1,024 | 9 | 18.4 | 140.2 |
+| 512 | 18 | 9.3 | 149.1 |
+| 256 | 37 | 7.4 | 267.3 |
+
+Down to 512, the longest gap shrinks 14-fold and TTFT grows by only 11%. At 256 the gap hardly improves
+any more, but TTFT almost doubles. Why there?
+
+#### How many prompt tokens ride for free
+
+A step that is bound by memory has spare arithmetic. Prompt tokens cost nothing extra until the arithmetic takes as
+long as the reading. Let the step hold $n$ tokens, and let the model have $P$ weights of 2 bytes,
+on a GPU with $C$ FLOP/s and $\beta$ bytes/s. Start with the weights alone:
+
+$$
+\begin{aligned}
+\frac{2 P n}{C} &= \frac{2P}{\beta} && \text{2 FLOPs per weight per token; each weight read once} \\
+n^\star &= \frac{C}{\beta} = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} = 295 && \text{multiply by } C / 2P
+\end{aligned}
+$$
+
+The model's size cancels. The cache adds $K = 8.6$ GB of reading, and so more free time:
+
+$$
+\begin{aligned}
+\frac{2 P n}{C} &= \frac{2P + K}{\beta} && \text{weights and cache} \\
+n^\star &= \frac{C}{\beta} \left(1 + \frac{K}{2P}\right) = 295 \times \left(1 + \frac{8.6}{15.0}\right) = 464 && \text{multiply by } C/2P
+\end{aligned}
+$$
+
+This leaves out the arithmetic of attention, and counts the output head for every token. With both done properly, the
+model behind the figure puts the balance at 491 tokens for the first chunk. So a budget of 512 is just past it, and each
+step is nearly full in both senses. At 256, every step still takes the 7 ms that reading needs, but carries only half the
+tokens it could.<Sidenote>Real hardware needs more tokens to fill a step. The Sarathi-Serve authors expected
+about 200 on an A100 and saw 500 to 600 when the model was split over several GPUs, because of fixed overheads.</Sidenote>
+
+#### What chunking costs
+
+Chunking is not free. At a budget of 512, TTFT rises by 15 ms. About 9 ms of that is the decoding
+done in the 17 extra steps, which is useful work. The other 6 ms come from the last step: only 32 prompt tokens are left
+for it, and it still has to read everything.
+
+Each chunk also rereads the keys and values of all the chunks before it. With $k$ chunks of $c$ tokens, chunk $i$
+reads $(i-1)c$ cached tokens:
+
+$$
+\begin{aligned}
+\sum_{i=1}^{k} (i-1)\,c &= c\,\bigl(0 + 1 + \dots + (k-1)\bigr) && \text{take out } c \\
+&= \frac{c\,k(k-1)}{2} && \text{sum of the first } k-1 \text{ integers}
+\end{aligned}
+$$
+
+Here $c = 512 - 32 = 480$ and $k = 18$, which gives 73,440 tokens, or 9.6 GB. That is 2.9 ms of reading over the
+whole prefill, and in most steps it hides behind the arithmetic. On real hardware, Sarathi-Serve measured at
+most about 25% extra prefill time at chunks of 512 tokens, and almost none at 2,048.
+
+So the budget is a dial between the two latencies.
+[vLLM's guide](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/docs/configuration/optimization.md#chunked-prefill)
+says the same of its `max_num_batched_tokens`: smaller values, such as 2,048, for better ITL, and larger ones for better TTFT. A good
+rule is to choose the largest budget whose step time still meets your ITL target.
+
+Engines differ in how they fill the budget. vLLM schedules
+[running requests first](/blog/vllm-internals/#the-scheduler-one-token-budget), which protects ITL. SGLang by default runs
+[prefill first](/blog/sglang-internals/#picking-the-next-batch-prefill-first), in steps without decodes, which
+favours TTFT. And if neither latency may suffer, prefill and decode can run
+[on different GPUs](/blog/vllm-internals/#prefilldecode-disaggregation), at the price of moving the cache between them.
 
 ## Summary
 
@@ -367,3 +550,16 @@ scheduler make that decision every step.
 - **PagedAttention stores the cache in fixed-size blocks** through a per-request block table. Only
   the last block of each request is partly empty, blocks are taken as needed, and blocks can be
   shared, with copy-on-write, across samples and across requests with the same prefix.
+- **A scheduler trades two latencies.** Continuous batching refills slots at every step, which helps
+  throughput and TTFT. Chunked prefill stops a long prompt from stalling the running requests. In the best case, a
+  few hundred prompt tokens per step ride almost for free, because decoding leaves the arithmetic units idle.
+
+## References
+
+- Kwon et al., [Efficient Memory Management for Large Language Model Serving with
+  PagedAttention](https://arxiv.org/abs/2309.06180), 2023.
+- Agrawal et al., [Taming Throughput-Latency Tradeoff in LLM Inference with
+  Sarathi-Serve](https://arxiv.org/abs/2403.02310), 2024. Source of the measured stalls and chunking overheads.
+- Yu et al., [Orca: A Distributed Serving System for Transformer-Based Generative
+  Models](https://www.usenix.org/conference/osdi22/presentation/yu), 2022. I describe it as the two papers
+  above do.
