@@ -54,7 +54,7 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`), app. B (`calculus-of-variations`).
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`), app. B (`calculus-of-variations`), app. C (`lagrange-multipliers`).
 - Partly covered, write a full chapter post: ch. 20 (diffusion). The existing posts
   `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
   link to them and do not repeat them.
@@ -205,6 +205,6 @@ equation number.
 - [x] **App. B. Calculus of variations** — slug `calculus-of-variations` (done: `/blog/calculus-of-variations/`)
   *Depends on: none.*
 
-- [ ] **App. C. Lagrange multipliers** — slug `lagrange-multipliers`
+- [x] **App. C. Lagrange multipliers** — slug `lagrange-multipliers` (done: `/blog/lagrange-multipliers/`)
   *Depends on: none.*
   Related: `convex-optimization-and-duality` (already on the blog; link to it).

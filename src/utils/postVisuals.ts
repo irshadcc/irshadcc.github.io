@@ -47,6 +47,7 @@ export type DiagramKind =
 	| "bent-grid"
 	| "bottleneck"
 	| "curve-bundle"
+	| "touching-contour"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -190,6 +191,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"normalizing-flows": { mode: "diagram", kind: "bent-grid" },
 	autoencoders: { mode: "diagram", kind: "bottleneck" },
 	"calculus-of-variations": { mode: "diagram", kind: "curve-bundle" },
+	"lagrange-multipliers": { mode: "diagram", kind: "touching-contour" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {
