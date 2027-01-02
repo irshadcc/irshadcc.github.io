@@ -84,7 +84,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   - Derive: training FLOPs ≈ 6 × parameters × tokens, and the intensity of $Y = XW$.
   - Worked example: one H100, one decoder block, every operation's compute and memory time.
   - Figure: new interactive roofline (batch, length, dimension sliders move each operation).
-- [~] **E1. `nsight-compute-guide`** (claimed 2027-01-02 01:27 UTC) (L3). Add Nsight Systems and when to use which tool, occupancy
+- [x] **E1. `nsight-compute-guide`** (done: `/blog/nsight-compute-guide/`) (L3). Add Nsight Systems and when to use which tool, occupancy
   and its two failure modes, the Nsight Compute roofline view, and going from a profile to a
   bottleneck hypothesis. Link N2.
 - [ ] **N1. Scaling laws and the modern AI stack** — slug `scaling-laws` (L1, L8, L9). *Machine learning.*
