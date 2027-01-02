@@ -107,7 +107,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   accumulation, a DP / FSDP / HSDP decision table, and what goes wrong in profiles.
 - [x] **E5. `tensor-parallelism`** (done: `/blog/tensor-parallelism/`) (L5). Add splitting SwiGLU's two "up" matrices, all-gather against
   reduce-scatter, TP group size in training against serving, and 2D TP as a sidenote.
-- [ ] **E6. `pipeline-parallelism`** (L5). Add uneven stages and their bubble, composing PP with TP and
+- [~] **E6. `pipeline-parallelism`** (claimed 2027-01-02 09:27 UTC) (L5). Add uneven stages and their bubble, composing PP with TP and
   DP, and PP in inference (helps throughput, risks latency).
 - [ ] **E7. `flash-attention`** (L6). Work through the backward pass (recompute instead of save) and
   expand "Newer GPUs" with what FlashAttention-2 and -3 changed.
