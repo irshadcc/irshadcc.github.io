@@ -190,7 +190,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 
 ## 6. Inference
 
-- [~] **N21. Speculative decoding** — slug `speculative-decoding` (claimed 2027-01-02 17:21 UTC) (L18). *Inference.* Depends on: E11.
+- [x] **N21. Speculative decoding** — slug `speculative-decoding` (done: `/blog/speculative-decoding/`) (L18). *Inference.* Depends on: E11.
   - Derive: accepted tokens follow the target distribution exactly, and expected tokens per step.
   - Figure: step-through of draft, verify, accept or resample.
 - [ ] **N23. Constrained decoding** — slug `constrained-decoding` (L13, L20). *Inference.* Depends on: none.

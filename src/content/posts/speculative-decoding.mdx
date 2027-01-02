@@ -1,0 +1,593 @@
+---
+title: "Speculative Decoding: Several Tokens per Pass, Same Distribution"
+description: "A small model guesses the next few tokens and the large model checks them all in one pass. This post proves that the output still follows the large model exactly, derives how many tokens a pass yields and how many to guess, and shows where the guesses come from and why the gain shrinks in large batches."
+date: 2027-01-03
+tags: [Inference, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import AcceptanceLab from "../../utils/inference/AcceptanceLab.astro";
+import SpecRoundSteps from "../../utils/inference/SpecRoundSteps.astro";
+import SpeculationLab from "../../utils/inference/SpeculationLab.astro";
+import { measuredGain, treeFigure } from "../../utils/inference/specFigures";
+
+## Background
+
+A language model writes one token per pass. Each pass reads all of the model's weights from memory, does a
+little arithmetic on them, and produces a single token. Most of the time the GPU is waiting for memory.
+
+Many tokens are easy to guess, though. After "the cat sat on", a tiny model will often say the same as a
+huge one. **Speculative decoding** uses this. A cheap **draft model** writes the next few tokens. The large
+model, called the **target**, then checks all of them in one pass. Right guesses are kept, and
+the first wrong one is replaced. One pass can now yield several tokens.
+
+The surprising part is that this costs no quality. The text follows the target model's
+probabilities exactly, however bad the draft model is. A bad draft model only makes it slower.
+
+This post covers why checking is cheap, how one round works, the proof, how many tokens to expect and how
+many to guess, where good guesses come from, and why the gain shrinks when a server is busy.
+
+## Checking costs about as much as writing
+
+Take Llama 3 8B on one H100, one sequence with 2,048 tokens in its
+[KV cache](/blog/kv-cache-and-paged-attention/). A pass has two jobs: read the weights and the cache from
+memory, and do the arithmetic. They overlap in time, so the slower one decides. With the numbers from the
+[roofline post](/blog/transformer-roofline/):
+
+| One pass | Reading (ms) | Arithmetic (ms) |
+| --- | ---: | ---: |
+| 1 new token | 4.56 | 0.016 |
+| 6 new tokens | 4.56 | 0.098 |
+
+Six tokens take six times the arithmetic, but they share one read of the weights and the cache. The pass is
+just as long. In this best case it would take about 280 tokens before the arithmetic caught up.<Sidenote>Peak numbers:
+989 TFLOP/s and 3.35 TB/s, with 16.1 GFLOP per token. Real kernels reach neither peak, so this
+is a rough number.</Sidenote>
+
+So why not simply write six tokens per pass? Because the second token depends on the first. You cannot
+compute what comes after a word you do not have yet. But if somebody hands you a *guess* of the next five
+words, you can run all of them at once. At every position the target returns the distribution of the
+word that should follow. Then you can look back and see which guesses were fine. This is the same kind of pass that reads a prompt.
+
+## One round
+
+Write $p$ for the target's probabilities of the next word and $q$ for the draft model's, both given the text so
+far.<Sidenote>As in Leviathan et al. (2023). Chen et al. (2023), who found the same method independently, use the two letters the
+other way round.</Sidenote> With $k$ drafts, a round goes like this:
+
+1. **Draft.** The draft model samples $k$ words $x_1, \dots, x_k$ from $q$, one after the other.
+2. **Check.** The target runs once over the last word and the $k$ drafts. It returns $k + 1$ distributions.
+3. **Test** each draft in order. Keep $x$ with probability $\min\!\big(1, \tfrac{p(x)}{q(x)}\big)$.
+4. **At the first failure, replace.** Drop this draft and all after it. Sample a new word from the
+   **residual**: $\max(0,\, p - q)$, scaled to add up to 1.
+5. **If all pass, take a bonus.** The last distribution has not been used yet, so sample one more word from it.
+
+Every round adds at least one word, so it never needs more target passes than ordinary decoding. At best it adds
+$k + 1$.
+
+The figure plays one round with $k = 3$ on a vocabulary of five words. Both models are small tables that
+I made up. Watch the third draft: the target gives "the" a chance of 0.15, the draft model 0.20, so it
+passes with probability 0.75. The random number is 0.90, so it fails. Then try a random round.
+
+<SpecRoundSteps
+	title="One round after “on the”"
+	caption="Two toy models in which the next word depends only on the previous one. The random numbers of the three named rounds were chosen to show three different endings. Random rounds use real ones."
+/>
+
+Press "Run 1,000 rounds" a few times. The first words come out in the target's proportions, although most of them were
+written by the draft model. That is what we have to prove.
+
+## Why the output is exact
+
+### A simple version first
+
+There is an easier rule that is obviously right. Let the target sample its own word at each position,
+ignoring the drafts. As long as its word equals the draft, move on to the next position. At the first
+difference, keep the target's word and stop. I call this the **match test**.
+
+Every word in the output was sampled by the target, so the distribution is right. But it wastes good
+drafts. Draft and target sample independently, and both must land on the same word:
+
+$$
+\Pr(\text{match}) = \sum_x p(x)\,q(x).
+$$
+
+Suppose the draft model is perfect, $q = p$, and ten words are equally likely. The two agree only
+$10 \times 0.1 \times 0.1 = 10\%$ of the time. A perfect helper, and nine of ten drafts are thrown away.
+
+The **ratio test** from step 3 does better: with $q = p$ the ratio is 1 and every draft is kept. The
+price is that we need a replacement rule that puts the balance right.
+
+### One word
+
+Look at a single position. How can word $x$ come out? Either it was drafted and kept, or the draft was rejected
+and $x$ was the replacement.
+
+**Drafted and kept:**
+
+$$
+\begin{aligned}
+\Pr(\text{draft } x \text{ and keep it}) &= q(x)\,\min\!\Big(1, \frac{p(x)}{q(x)}\Big)
+  && \text{draft it, then pass the test} \\
+&= \min\big(q(x),\, p(x)\big)
+  && \text{multiply } q(x) \text{ in}
+\end{aligned}
+$$
+
+**Any draft kept.** Call this the **acceptance rate** $\alpha$. It is the sum over all words:
+
+$$
+\alpha = \sum_x \min\big(p(x), q(x)\big).
+$$
+
+**The residual.** It has to be scaled by its own total $Z$:
+
+$$
+\begin{aligned}
+\max\big(0, p(x) - q(x)\big) &= p(x) - \min\big(p(x), q(x)\big)
+  && \text{check both cases } p \ge q \text{ and } p \lt q \\
+Z = \sum_x \max\big(0, p(x) - q(x)\big) &= \sum_x p(x) - \sum_x \min\big(p(x), q(x)\big)
+  && \text{sum over } x \\
+&= 1 - \alpha
+  && p \text{ adds up to } 1
+\end{aligned}
+$$
+
+So the total of the residual is exactly the probability of a rejection. This is why the two parts fit:
+
+$$
+\begin{aligned}
+\Pr(\text{reject, then } x) &= (1 - \alpha) \cdot \frac{\max\big(0, p(x) - q(x)\big)}{1 - \alpha}
+  && \text{reject, then sample the residual} \\
+&= p(x) - \min\big(p(x), q(x)\big)
+  && \text{cancel } 1 - \alpha\text{, use the first line above} \\[4pt]
+\Pr(x) &= \min\big(p(x), q(x)\big) + p(x) - \min\big(p(x), q(x)\big)
+  && \text{add the two ways} \\
+&= p(x)
+\end{aligned}
+$$
+
+The draft model has dropped out. Any $q$ gives the right answer. (If $\alpha = 1$ there are no rejections, and the residual is never
+needed.)
+
+Here are the numbers after "the" in the figure. "Kept" is $\min(p, q)$, and "Added" is what the replacement brings, $p - \min(p, q)$:
+
+| Word | $p$ | $q$ | Kept | Added | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| the | 0.05 | 0.05 | 0.05 | 0 | 0.05 |
+| cat | 0.45 | 0.60 | 0.45 | 0 | 0.45 |
+| dog | 0.35 | 0.20 | 0.20 | 0.15 | 0.35 |
+| sat | 0.10 | 0.05 | 0.05 | 0.05 | 0.10 |
+| on | 0.05 | 0.10 | 0.05 | 0 | 0.05 |
+| **Sum** | 1 | 1 | **0.80** | **0.20** | 1 |
+
+The draft model says "cat" too often and "dog" too rarely. The test removes the extra "cat", and the
+replacement adds the missing "dog" and "sat", in the ratio 3 to 1.
+
+A tempting mistake is to sample the replacement from $p$ itself. "Dog" would then come out with probability
+$0.20 + 0.20 \times 0.35 = 0.27$ instead of 0.35, and "cat" with $0.45 + 0.20 \times 0.45 = 0.54$. The draft model's
+taste would leak into the text.
+
+### A whole text
+
+The proof for one word carries over, position by position.
+
+- A draft at position $i$ is used only if all drafts before it were kept. So it was sampled from
+  $q$ given exactly the text that ends up in front of it, and $p$ was computed for that same text.
+- Its test uses a fresh random number. So by the one-word proof, the word that comes out at position $i$ has distribution
+  $p$ given the text before it.
+- The drafts after a failure are dropped without looking at what they were, so dropping them tilts nothing. The bonus word
+  is sampled from $p$ directly.
+
+Every word therefore has the right distribution given the words before it. The probability of a text is the product of these,
+so whole texts have the right distribution too.<Sidenote>I checked this in exact fractions: for the
+toy models, every one of the 625 four-word texts, all five starting words and $k = 1, 2, 3$, the
+probability under speculative decoding equals the target's.</Sidenote>
+
+Two limits of the word "exact". It is about the distribution, not about getting the same text for the same random seed.
+And it assumes exact arithmetic. A pass with six tokens can round differently from a pass with one,
+so real systems match only up to rounding.
+
+## How often a draft survives
+
+The acceptance rate has a picture: draw $p$ and $q$ on top of each other, and $\alpha$ is the area they share.
+It is also a well-known distance in disguise. The **total variation distance** is half the summed
+difference, $\text{TV}(p, q) = \tfrac12 \sum_x |p(x) - q(x)|$.
+
+$$
+\begin{aligned}
+\sum_x \max(0, p - q) &= 1 - \alpha
+  && \text{shown above} \\
+\sum_x \max(0, q - p) &= 1 - \alpha
+  && \text{the same steps with } p \text{ and } q \text{ swapped} \\
+\sum_x |p - q| &= 2(1 - \alpha)
+  && \text{add: } |p - q| = \max(0, p-q) + \max(0, q-p) \\
+\alpha &= 1 - \text{TV}(p, q)
+  && \text{halve and rearrange}
+\end{aligned}
+$$
+
+For one word, no exact rule can keep more drafts. Whatever the rule, "the draft is $x$ and the output is $x$" cannot be
+more likely than "the draft is $x$", which is $q(x)$, nor than "the output is $x$", which is
+$p(x)$. So it is at most $\min(p(x), q(x))$, and the sum is at most $\alpha$.
+
+### Temperature and greedy decoding
+
+Temperature and top-p just change $p$ and $q$ before the test. The proof does not care how they were made.
+
+With **greedy decoding** the target always takes its most likely word, so $p$ is 1 for that word and 0 for all
+others. The test becomes simple: keep the draft if it is the target's top word. Otherwise the
+residual is $p$ itself, and the replacement is the top word. So the output is the same text as ordinary greedy
+decoding, again up to rounding.
+
+Move the temperature slider below and watch the shared area.
+
+<AcceptanceLab
+	title="The word after “The sky is”"
+	caption="Six candidate words with made-up scores. “Always draft the favourite” means that the draft model proposes its most likely word instead of sampling one."
+/>
+
+- **High temperature** flattens both models, and two flat distributions overlap a lot. Yet the match test gets worse, because
+  two random picks rarely agree.
+- **At temperature 0**, only the favourite counts. With the same favourite every draft is kept. With a different one, none is.
+  So whether greedy decoding has a higher acceptance rate depends on how often the favourites agree. In the experiments of Leviathan
+  et al. it was usually higher: with a 77M draft model for the 11B T5, 0.75 against 0.62 on translation.
+- **Always drafting the favourite** $\hat{x}$ makes $q$ a single spike, and the draft is kept with probability
+  $p(\hat{x})$. With the first draft model that is worse than sampling at temperature 1 (46% against 82%), but better at 0.3 (88% against 85%). It also saves memory, since nobody has to store $q$.
+
+## Tokens per round
+
+Let $N$ be the number of tokens a round adds. Assume for now that every draft passes with the same
+probability $\alpha$, **independently** of the others.
+
+$$
+\begin{aligned}
+\mathbb{E}[N] &= \sum_{j=1}^{k+1} \Pr(N \ge j)
+  && \text{true for any count from 1 to } k+1 \\
+&= \sum_{j=1}^{k+1} \alpha^{\,j-1}
+  && N \ge j \text{ needs the first } j-1 \text{ drafts to pass} \\
+&= 1 + \alpha + \alpha^2 + \dots + \alpha^k
+  && \text{write it out} \\
+&= \frac{1 - \alpha^{k+1}}{1 - \alpha}
+  && \text{geometric sum}
+\end{aligned}
+$$
+
+| $\alpha$ | $k = 1$ | $k = 2$ | $k = 3$ | $k = 5$ | $k = 8$ | limit $\tfrac{1}{1-\alpha}$ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.5 | 1.50 | 1.75 | 1.88 | 1.97 | 2.00 | 2 |
+| 0.7 | 1.70 | 2.19 | 2.53 | 2.94 | 3.20 | 3.33 |
+| 0.9 | 1.90 | 2.71 | 3.44 | 4.69 | 6.13 | 10 |
+
+The limit in the last column matters most. At $\alpha = 0.5$ no number of drafts gets you past 2 tokens per round. Better drafts
+beat more drafts.
+
+Real drafts are not independent. Some stretches of text are easy and others hard. Say half of
+all rounds have $\alpha = 0.95$ and the other half $0.45$. The average is 0.7, and for $k = 5$ the formula says
+2.94. The true mean is $(5.30 + 1.80)/2 = 3.55$. When whole rounds are easy or hard like this, the formula is always too low: $\alpha^j$
+curves upward, so its average is at least the power of the average. There is an opposite effect too: drafts
+further out tend to be worse, because the draft model builds on its own guesses.
+
+## How many drafts?
+
+More drafts give more tokens per round, but each costs time. Let one draft step take a fraction $c$ of a
+normal target step, and let the check take one normal step. A round then takes $1 + ck$ steps, and the
+speed-up is
+
+$$
+S(k) = \frac{\mathbb{E}[N]}{1 + ck} = \frac{1 - \alpha^{k+1}}{(1 - \alpha)(1 + ck)} .
+$$
+
+When is one more draft worth it? It adds $\alpha^{k+1}$ tokens and $c$ time:
+
+$$
+\begin{aligned}
+S(k+1) &\gt S(k) \\
+\frac{\mathbb{E}[N] + \alpha^{k+1}}{1 + ck + c} &\gt \frac{\mathbb{E}[N]}{1 + ck}
+  && \text{insert both} \\
+\big(\mathbb{E}[N] + \alpha^{k+1}\big)(1 + ck) &\gt \mathbb{E}[N]\,(1 + ck + c)
+  && \text{multiply out, both are positive} \\
+\alpha^{k+1}(1 + ck) &\gt c\,\mathbb{E}[N]
+  && \text{subtract } \mathbb{E}[N](1 + ck) \\
+\alpha^{k+1} &\gt c\,S(k)
+  && \text{divide by } 1 + ck
+\end{aligned}
+$$
+
+**Draft another token as long as its chance of being used exceeds its cost times the speed-up you already have.**
+For the first draft, $S(0) = 1$, so drafting helps at all only if $\alpha \gt c$. Once a draft does not pay, no
+later one does, so there is a single peak.<Sidenote>$S(k+1)$ adds the tops and the bottoms of two fractions, $S(k)$ and $\alpha^{k+1}/c$,
+so it lies between them. If $\alpha^{k+1}/c \le S(k)$, then $S(k+1) \ge \alpha^{k+1}/c \ge \alpha^{k+2}/c$, and the next
+draft does not pay either. I also checked the peak on a grid of 1,900 pairs of $\alpha$ and $c$.</Sidenote>
+
+Try it with $\alpha = 0.7$ and $c = 0.1$:
+
+- At $k = 3$: $0.7^4 = 0.240$ against $0.1 \times 1.95 = 0.195$. Worth it.
+- At $k = 4$: $0.7^5 = 0.168$ against $0.1 \times 1.98 = 0.198$. Not worth it.
+
+So the best is $k = 4$, with a speed-up of 1.98. Other settings:
+
+| | $c = 0.02$ | $c = 0.05$ | $c = 0.1$ |
+| --- | ---: | ---: | ---: |
+| $\alpha = 0.5$ | 1.79× at $k = 4$ | 1.63× at $k = 3$ | 1.46× at $k = 2$ |
+| $\alpha = 0.7$ | 2.76× at $k = 8$ | 2.35× at $k = 6$ | 1.98× at $k = 4$ |
+| $\alpha = 0.9$ | 6.37× at $k = 19$ | 4.67× at $k = 13$ | 3.43× at $k = 10$ |
+
+The peak is flat: with $\alpha = 0.7$ and $c = 0.05$, anything from 4 to 8 drafts is within 3% of the best. You don't
+have to hit it exactly. And since drafts far out tend to be worse in practice, take the large values of $k$ as optimistic.
+
+How good is the formula? Leviathan et al. compared it with measured times for the 11B T5, one sequence at a
+time, on translation with sampling:
+
+| Draft model | $k$ | $\alpha$ | $c$ | Formula | Measured |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| T5-small, 77M | 7 | 0.62 | 0.02 | 2.3× | 2.6× |
+| T5-base, 250M | 5 | 0.68 | 0.04 | 2.4× | 2.4× |
+| T5-large, 800M | 3 | 0.71 | 0.11 | 2.0× | 1.4× |
+
+The smallest draft model won. The larger ones guess better, but not by enough to pay for their time.
+
+## Busy servers gain less
+
+So far the check was free, because one sequence leaves the arithmetic units idle. A server runs many
+sequences in one batch. They share the read of the weights, and together they fill the idle time. Drafts
+then compete with real work.
+
+Let $B$ sequences each have $L$ tokens cached. The weights take $W$ bytes, the cache $\kappa$ bytes per token, one token needs $F$
+FLOPs, and the GPU does $C$ FLOP/s and reads $\beta$ bytes/s. A check with $k$ drafts takes
+
+$$
+T_{\text{check}} = \max\Big(
+\underbrace{\frac{F\,B\,(k+1)}{C}}_{\text{arithmetic}},\;
+\underbrace{\frac{W + \kappa B L}{\beta}}_{\text{reading}}
+\Big) .
+$$
+
+Only the left term grows with $k$. The drafts are free while it is the smaller one. Once it is the larger one even without drafts, a check
+takes $k + 1$ times as long as a normal step. Even with a draft model that costs nothing, the "speed-up" is then
+
+$$
+\begin{aligned}
+S(k) &= \frac{1 + \alpha + \dots + \alpha^k}{k + 1}
+  && \text{tokens gained over time spent} \\
+&\le 1
+  && \text{each of the } k+1 \text{ terms on top is at most } 1
+\end{aligned}
+$$
+
+So on a GPU that is already full of work, guessing makes things slower. Slide the batch size up to see it
+happen.
+
+<SpeculationLab
+	batch={128}
+	title="Speed-up for Llama 3 8B on one H100, best case"
+	caption="Roofline model at peak rates, with independent drafts. A draft step costs its size share of a normal step. Real kernels reach neither peak, so the turning points are rough."
+/>
+
+At 128 sequences with 512 cached tokens, the best is two drafts and 2.0×. At 256 it is two drafts and 1.64×, and a fifth draft
+brings the gain down to almost nothing. Now raise the cached tokens to 2,048. Every step has to read more, the
+arithmetic has spare time again, and the gain comes back.
+
+Measurements show the same trend. These are from the EAGLE-3 paper, for two kinds of draft model explained below:
+
+<DataPlot
+	{...measuredGain}
+	title="Measured throughput, Llama 3.1 8B on one H100 with SGLang"
+	caption="Table 3 of the EAGLE-3 paper, measured by the SGLang team on MT-Bench with chains of 3 drafts. The vertical axis starts at 0.5."
+/>
+
+Both lose ground as the batch grows. EAGLE falls below 1: above a batch of 16 the server was better off without
+it. EAGLE-3 guesses better, so less checking is wasted, and it still gains 1.38× at 64.
+
+## Cleaning up the cache
+
+The check wrote keys and values for all the drafts into the KV cache. Some of these words are now gone.
+
+For a chain of drafts the clean-up is trivial. The engine keeps a count of valid positions. After a round that
+started with $n$ valid positions and kept $a$ drafts:
+
+- The pass wrote $1 + k$ entries: the last word and the $k$ drafts.
+- The first $1 + a$ are valid, so the count becomes $n + 1 + a$.
+- The next round starts at that position and writes over the stale ones. Nothing is erased.
+
+The replacement or bonus word has no entry yet. It was sampled after the pass, and becomes the first input of the next one. You can see
+this in the cache row of the first figure.
+
+Three details are easy to miss:
+
+- **The draft model has a cache too,** and it has to roll back in the same way. If all drafts were kept, it is
+  even one behind: it never read its own last draft.
+- **Memory is reserved ahead.** The engine must have room for all $k$ drafts before it knows how many
+  survive. vLLM calls these extra slots
+  [lookahead tokens](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/config/vllm.py#L630).
+- **A Mamba state cannot roll back.** It is one summary that has already absorbed the wrong words. vLLM
+  keeps [extra copies of the state](/blog/vllm-internals/#when-layers-need-different-block-sizes) for this case.
+
+## Where drafts come from
+
+Everything above works with any source of guesses. A good one has a high $\alpha$ and a low $c$, and the two
+pull against each other.
+
+### A smaller model
+
+The original recipe takes a smaller model with the same vocabulary. Chen et al. trained a 4B draft model for the 70B
+Chinchilla. It had only 8 layers and took 1.8 ms per token against 14.1 ms, and the pair ran 1.9 to 2.5 times
+faster than Chinchilla alone. It is simple, but somebody has to have trained a suitable small model, and you serve two models instead of one.
+
+### Copying
+
+Often the answer repeats the prompt: summaries, code edits, quotes. **Prompt lookup** takes the last few
+words, finds the same words earlier in the text, and proposes what followed them then.
+
+```text
+text so far:  def area(w, h): return w * h  [more]  def area(w, h):
+last words:                                                 (w, h):
+found before:         (w, h):
+draft:                        return w * h
+```
+
+There is no model at all, so $c$ is about 0. When nothing matches, there is simply no draft for this round.
+vLLM's [`NgramProposer`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/spec_decode/ngram_proposer.py#L210)
+looks for the longest match and, among equally long ones, takes the earliest.
+
+**SuffixDecoding** extends this to everything the server has written before. It keeps past outputs in a suffix
+tree with counts, and drafts more when the match is longer. This suits agents, which send
+similar requests again and again.
+
+### Extra heads on the target
+
+The target has already worked out a rich internal state for the last word. Why start from scratch in
+another model?
+
+- **Medusa** adds a few small heads to the last hidden state. Head $j$ guesses the word $j$ places further on. All
+  heads run at once, so drafting is one cheap step. The weakness is that head 2 does not know which
+  word head 1 picked.
+- **EAGLE** fixes that. A small transformer layer runs word by word. Its input is the target's last hidden state *and* the word just
+  drafted. For a 70B target it has 0.99B parameters.
+- **EAGLE-3** feeds it states from low, middle and high layers of the target, and trains it on its own multi-step output, so
+  that it learns to continue from its own guesses.
+- **Multi-token prediction** (MTP) trains such a module together with the model itself. DeepSeek-V3 has one MTP
+  module. Its authors did this mainly to train a better model, but it also serves as a draft model with $k = 1$. They report
+  that 85–90% of its drafts are accepted. Our formula gives $1 + \alpha = 1.85$ to $1.90$ tokens per round, and they measured 1.8 times the tokens per second.
+
+Reusing one MTP module for several steps works badly unless it was trained for that. FastMTP
+measured 70%, 11% and 2% acceptance for the first three drafts, and 81%, 56% and 36% after fine-tuning the module on
+several steps.
+
+The newest idea is to stop drafting word by word. **DFlash** uses a small diffusion model that fills in the whole
+block of drafts in one pass, so the drafting time hardly depends on $k$. **TiDAR** goes one step further and puts drafting and
+checking into one pass of one model.
+
+### Trees instead of chains
+
+A chain dies at its first wrong word. What if we draft two candidates for the same position? Then the draft becomes
+a **tree**: each path from the root is one possible continuation. The target can still check it in a single pass.
+Each word may attend only to its own ancestors, which takes nothing more than a different attention mask.
+
+How many tokens does a tree give? Use the match test: the target samples its own words, and we walk down
+the tree as long as they are in it. Let $P(v)$ be the product of the target's probabilities along the path to
+node $v$. Then
+
+$$
+\begin{aligned}
+N &= 1 + \sum_{v} [\,\text{the walk passes } v\,]
+  && \text{plus the word that leaves the tree} \\
+\mathbb{E}[N] &= 1 + \sum_{v} \Pr(\text{the walk passes } v)
+  && \text{linearity of expectation} \\
+&= 1 + \sum_{v} P(v)
+  && \text{the walk passes } v \text{ if it samples each word on the path}
+\end{aligned}
+$$
+
+Each node adds its own $P(v)$, no matter what else is in the tree. So the best tree of $n$ nodes consists of the $n$ nodes
+with the largest $P(v)$. That is always a proper tree, since a parent is at least as likely as its children. We do not know $P$ before the check, but the draft
+model's probabilities are a good stand-in. EAGLE-2 grows its tree this way, after finding that drafts above 0.95 confidence are
+accepted about 98% of the time and those below 0.05 about 4%. SuffixDecoding uses its counts.
+
+<AlgoSteps figure={treeFigure()} />
+
+With the same six drafts to check, the tree gives 2.58 words per round and the chain 2.30.<Sidenote>Both agree with a simulation of
+400,000 rounds: 2.57 and 2.30.</Sidenote> It is also quicker to draft, since words at the same depth can be
+computed together: four steps instead of six.
+
+There are two costs. The survivors are scattered over the cache and must be
+[moved together](https://github.com/sgl-project/sglang/blob/00bcc25f6c857dc7cfb9e624ee38269d4c3735f6/python/sglang/srt/speculative/spec_utils.py#L774).
+And most of a tree is wrong by design, which hurts on a busy GPU. The throughput test shown above used chains.
+
+## What production engines do
+
+I read the code of vLLM and SGLang at fixed commits from early October 2026. I had no GPU to run them on.
+
+### The test
+
+vLLM's
+[acceptance kernel](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L662)
+is the ratio test in logarithms, with `u` a uniform random number:
+
+```python
+# Probability ratio test: p(x) > u * q(x)
+accepted = target_logprob > tl.log(u) + draft_logprob
+```
+
+By default, however, the draft model always proposes its favourite word
+([`draft_sample_method = "greedy"`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/config/speculative.py#L601)).
+Then $q$ is 1 for that word, it is kept with probability $p(\hat{x})$, and the residual is $p$ with that word removed. The
+option `"probabilistic"` samples the drafts and keeps their full distributions, which takes more GPU memory.
+
+SGLang's default is the match test for trees. Walking over sibling drafts, it
+[adds up their target probabilities](https://github.com/sgl-project/sglang/blob/00bcc25f6c857dc7cfb9e624ee38269d4c3735f6/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh#L81)
+and accepts the first one where the sum passes a random number. The ratio test is an
+[option](https://github.com/sgl-project/sglang/blob/00bcc25f6c857dc7cfb9e624ee38269d4c3735f6/python/sglang/srt/arg_groups/fields/spec.py#L116)
+and works for chains only.
+
+vLLM also offers **block verification**. Earlier I said that no rule keeps more drafts *for one word*. Sun et
+al. showed that a rule which looks at all drafts of a round together can. In their example with two words and $k = 2$, testing word by word
+keeps $10/9$ drafts on average and the joint rule $11/9$, with the same output distribution.<Sidenote>I
+enumerated their example: both averages are right, and the joint rule's output is exact. They measured 5–8%
+less running time on real models.</Sidenote>
+
+### Choosing k on the fly
+
+Both engines can change $k$ with the load, and both leave this off by default.
+
+- **vLLM** accepts a table from batch size to $k$
+  ([`num_speculative_tokens_per_batch_size`](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/config/speculative.py#L492)).
+- **SGLang** follows a running average of accepted drafts, within limits per batch size. The
+  [built-in limits](https://github.com/sgl-project/sglang/blob/00bcc25f6c857dc7cfb9e624ee38269d4c3735f6/python/sglang/srt/speculative/adaptive_spec_params.py#L27)
+  are up to 7 drafts below 8 requests, 3 below 32, 1 below 64, and none from 64 on.
+- **vLLM's adaptive mode**, for one kind of draft model (DSpark), measures how long passes of each size take. In each step it
+  [maximises](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py#L344)
+  expected tokens over time. It ranks the drafts of all requests by their chance of survival and checks only the best ones. That is the rule from
+  the tree section, applied to a whole batch.
+
+There is one more problem. A scheduler likes to plan the next step before the current one is done, but it does not know how many
+drafts will survive. How vLLM deals with that is in
+[its own section](/blog/vllm-internals/#async-scheduling-with-speculative-decoding) of the vLLM post.
+
+### Reading the numbers
+
+"Acceptance rate" means different things in different places. With $\alpha = 0.7$ and $k = 5$:
+
+| Number | Formula | Value |
+| --- | --- | ---: |
+| Chance that a tested draft passes | $\alpha$ | 70% |
+| Accepted / drafted tokens (vLLM's [log](https://github.com/vllm-project/vllm/blob/b0e21b308352587a6fd02f72722a2e815bfd62f0/vllm/v1/spec_decode/metrics.py#L107)) | $(\mathbb{E}[N] - 1)/k$ | 39% |
+| Mean acceptance length, bonus included (vLLM's log) | $\mathbb{E}[N]$ | 2.94 |
+
+The second number counts drafts that were dropped without a test. It falls as you raise $k$, even if the
+draft model stays equally good. So compare draft models at the same $k$, or use the mean length. And what counts in
+the end is tokens per second at your own load.
+
+## Summary
+
+- **Checking is cheap because reading is slow.** One pass over several drafted tokens reads the weights once, just
+  like a pass over one. On an idle GPU the extra arithmetic is free.
+- **The output is exact.** Keep a draft with probability $\min(1, p/q)$ and replace a rejected one from what $q$ missed. The
+  two parts add up to $p$, whatever $q$ is.
+- **The acceptance rate is the overlap** of the two distributions, $\alpha = 1 - \text{TV}(p, q)$. With independent drafts a round
+  gives $(1 - \alpha^{k+1})/(1 - \alpha)$ tokens, never more than $1/(1-\alpha)$.
+- **Draft one more token while its chance of being used exceeds its cost times the current speed-up.** The peak is flat,
+  so a handful of drafts is usually fine.
+- **Busy GPUs gain less.** Once arithmetic is the limit, wrong guesses cost real time. Engines can lower $k$ or switch
+  drafting off as the batch grows.
+
+## References
+
+- Leviathan, Kalman, Matias, [Fast Inference from Transformers via Speculative
+  Decoding](https://arxiv.org/abs/2211.17192), 2023. The algorithm, the proof and the tokens-per-round formula.
+- Chen et al., [Accelerating Large Language Model Decoding with Speculative
+  Sampling](https://arxiv.org/abs/2302.01318), 2023.
+- Sun et al., [Block Verification Accelerates Speculative Decoding](https://arxiv.org/abs/2403.10444), 2024.
+- Miao et al., [SpecInfer](https://arxiv.org/abs/2305.09781), 2023. Checking a tree of drafts in one pass.
+- Cai et al., [Medusa](https://arxiv.org/abs/2401.10774), 2024.
+- Li et al., [EAGLE](https://arxiv.org/abs/2401.15077), 2024, [EAGLE-2](https://arxiv.org/abs/2406.16858), 2024, and
+  [EAGLE-3](https://arxiv.org/abs/2503.01840), 2025.
+- DeepSeek-AI, [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437), 2024. Sections 2.2 and 5.4.3.
+- Cai et al., [FastMTP](https://arxiv.org/abs/2509.18362), 2025.
+- Oliaro et al., [SuffixDecoding](https://arxiv.org/abs/2411.04975), 2025.
+- Saxena, [Prompt Lookup Decoding](https://github.com/apoorvumang/prompt-lookup-decoding/tree/cada4fe6ec7368d41c386ec3fb94fa11268971eb), 2023.
+- Chen et al., [DFlash](https://arxiv.org/abs/2602.06036), 2026, and Liu et al., [TiDAR](https://arxiv.org/abs/2511.08923), 2025.
+- Code: [vLLM at `b0e21b3`](https://github.com/vllm-project/vllm/tree/b0e21b308352587a6fd02f72722a2e815bfd62f0) and
+  [SGLang at `00bcc25`](https://github.com/sgl-project/sglang/tree/00bcc25f6c857dc7cfb9e624ee38269d4c3735f6).

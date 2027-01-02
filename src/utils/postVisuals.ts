@@ -97,6 +97,7 @@ export type DiagramKind =
 	| "jaxpr-trace"
 	| "systolic-grid"
 	| "paged-kv"
+	| "draft-verify"
 	| "radix-tree"
 	| "bpe-merge"
 	| "token-stream"
@@ -281,6 +282,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"kv-cache-and-paged-attention": { mode: "diagram", kind: "paged-kv" },
 	"sglang-internals": { mode: "diagram", kind: "radix-tree" },
 	tokenisation: { mode: "diagram", kind: "bpe-merge" },
+	"speculative-decoding": { mode: "diagram", kind: "draft-verify" },
 	"vllm-internals": { mode: "diagram", kind: "token-stream" },
 	"vllm-sglang-model-integration": {
 		mode: "diagram",
