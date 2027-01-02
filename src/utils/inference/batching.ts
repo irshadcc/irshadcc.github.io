@@ -12,9 +12,13 @@
 // prefill-only batch of at most `budget` tokens (the chunked request first, then waiting
 // requests in arrival order, at most one of them cut into a chunk); otherwise it is a decode
 // batch of every running request.
-// Memory limits, preemption and retraction are left out.
+// "static" is request-level batching: wait until the batch is empty, prefill up to `maxSeqs` waiting
+// requests in one step (ignoring the budget), then decode until the last of them has finished.
+// Requests that stop early keep their slot until then ("held").
+// Memory limits, preemption and retraction are left out. `maxSeqs` caps the running requests of
+// "static" and "vllm" (vLLM's max_num_seqs).
 
-export type BatchPolicy = "vllm" | "sglang";
+export type BatchPolicy = "vllm" | "sglang" | "static";
 
 export interface BatchRequest {
 	id: string;
@@ -32,7 +36,7 @@ export interface CellWork {
 	emits: boolean;
 }
 
-export type CellState = "absent" | "waiting" | "idle" | "done";
+export type CellState = "absent" | "waiting" | "idle" | "held" | "done";
 
 export interface BatchStep {
 	/** Work done per request id in this step (missing = no work). */
@@ -62,7 +66,9 @@ export function simulateBatching(
 	reqs: readonly BatchRequest[],
 	budget: number,
 	maxSteps = 64,
+	maxSeqs = Number.POSITIVE_INFINITY,
 ): BatchResult {
+	if (maxSeqs < 1) throw new Error("maxSeqs must be at least 1");
 	if (budget < 1) throw new Error("budget must be at least 1");
 	for (const r of reqs)
 		if (r.prompt < 1 || r.output < 1)
@@ -100,7 +106,17 @@ export function simulateBatching(
 		let left = budget;
 		let kind: BatchStep["kind"];
 
-		if (policy === "vllm") {
+		if (policy === "static") {
+			if (!running.length) {
+				running.push(...waiting.splice(0, maxSeqs));
+				for (const l of running) run(l, l.req.prompt, t, work);
+				kind = "prefill";
+			} else {
+				for (const l of running)
+					if (l.emitted < l.req.output) run(l, 1, t, work);
+				kind = "decode";
+			}
+		} else if (policy === "vllm") {
 			for (const l of running) {
 				if (left === 0) break;
 				const need = l.computed < l.req.prompt ? l.req.prompt - l.computed : 1;
@@ -108,7 +124,7 @@ export function simulateBatching(
 				run(l, n, t, work);
 				left -= n;
 			}
-			while (left > 0 && waiting.length) {
+			while (left > 0 && waiting.length && running.length < maxSeqs) {
 				const l = waiting.shift() as Live;
 				const n = Math.min(l.req.prompt, left);
 				running.push(l);
@@ -151,17 +167,21 @@ export function simulateBatching(
 		const state: BatchStep["state"] = {};
 		for (const r of reqs) {
 			if (work[r.id]) continue;
-			if (done.has(r.id)) state[r.id] = "done";
+			if (policy === "static" && running.some((l) => l.req.id === r.id))
+				state[r.id] = "held";
+			else if (done.has(r.id)) state[r.id] = "done";
 			else if (r.arrival > t) state[r.id] = "absent";
 			else if (waiting.some((l) => l.req.id === r.id)) state[r.id] = "waiting";
 			else state[r.id] = "idle";
 		}
 		for (const l of [...running])
 			if (l.emitted >= l.req.output) {
-				running.splice(running.indexOf(l), 1);
+				if (policy !== "static") running.splice(running.indexOf(l), 1);
 				done.add(l.req.id);
-				finish[l.req.id] = t;
+				finish[l.req.id] ??= t;
 			}
+		if (policy === "static" && running.every((l) => done.has(l.req.id)))
+			running.length = 0;
 		const total = Object.values(work).reduce((s, w) => s + w.tokens, 0);
 		steps.push({ work, state, total, kind });
 		if (!waiting.length && !running.length && !pending.length) break;
@@ -188,6 +208,18 @@ export const BATCH_WORKLOAD: BatchRequest[] = [
 	{ id: "D", prompt: 4, output: 3, arrival: 3 },
 ];
 export const BATCH_BUDGET = 8;
+
+/** Mixed output lengths for static against continuous batching, with 3 slots and a budget that
+ * never binds (KV cache post). */
+export const SLOT_WORKLOAD: BatchRequest[] = [
+	{ id: "A", prompt: 4, output: 8, arrival: 0 },
+	{ id: "B", prompt: 3, output: 2, arrival: 0 },
+	{ id: "C", prompt: 5, output: 3, arrival: 0 },
+	{ id: "D", prompt: 4, output: 4, arrival: 1 },
+	{ id: "E", prompt: 3, output: 2, arrival: 1 },
+	{ id: "F", prompt: 5, output: 3, arrival: 2 },
+];
+export const SLOT_BUDGET = 32;
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 
@@ -232,11 +264,13 @@ export function drawBatching(
 				return;
 			}
 			const st = s.state[r.id];
-			if (st === "waiting" || st === "idle") {
+			if (st === "waiting" || st === "idle" || st === "held") {
 				const tip =
 					st === "waiting"
 						? `Step ${t}, request ${r.id}: waiting to be admitted`
-						: `Step ${t}, request ${r.id}: running but not in this batch`;
+						: st === "held"
+							? `Step ${t}, request ${r.id}: finished, but its slot is held until the batch ends`
+							: `Step ${t}, request ${r.id}: running but not in this batch`;
 				out.push(
 					`<rect class="bt-${st}" x="${x + 0.5}" y="${y + 0.5}" width="${cw - 1}" height="${ch - 1}" rx="3"><title>${esc(tip)}</title></rect>`,
 				);
