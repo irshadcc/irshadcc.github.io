@@ -142,7 +142,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   Base-model and post-training benchmarks, error bars, pass@1 against majority vote against pass@k,
   judge bias, contamination.
   - Derive: the standard error of an accuracy, and the unbiased pass@k estimator (link `statistical-estimation`).
-- [ ] **N13. Running a GPU cluster** — slug `gpu-cluster-operations` (L11). *Distributed training.* Depends on: none.
+- [~] **N13. Running a GPU cluster** (claimed 2027-01-02 16:56 UTC) — slug `gpu-cluster-operations` (L11). *Distributed training.* Depends on: none.
   Fat-tree and dragonfly networks, storage, bring-up tests, DCGM metrics, failure attribution, and
   goodput as a product of scheduling, runtime and program goodput.
 
@@ -153,10 +153,10 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   the transports compared in L7 (DeepEP v1, HybridEP, DeepEP v2). Compare the DeepGEMM megakernel
   already covered with Mixture of Kittens. The post is already about 15,000 words, so consider
   moving "The MoE megakernel" into its own post first.
-- [ ] **N6. Context parallelism: ring attention and Ulysses** — slug `context-parallelism` (L5, L6, L7). *Distributed training.* Depends on: E7.
+- [~] **N6. Context parallelism: ring attention and Ulysses** (claimed 2027-01-02 16:56 UTC) — slug `context-parallelism` (L5, L6, L7). *Distributed training.* Depends on: E7.
   Rotating keys and values, trading sequence shards for head shards, balancing a causal mask, and a
   sharded KV cache in decode.
-- [ ] **N5. Choosing a parallelism strategy** — slug `choosing-a-parallelism-strategy` (L5). *Distributed training.* Depends on: E4–E6.
+- [~] **N5. Choosing a parallelism strategy** (claimed 2027-01-02 16:56 UTC) — slug `choosing-a-parallelism-strategy` (L5). *Distributed training.* Depends on: E4–E6.
   One page that joins the existing posts: what each cut buys and costs, memory budgeting, mapping the
   mesh to the cluster, and recipes for training and for serving.
 - [ ] **N7. SonicMoE: kernels for fine-grained experts** — slug `sonic-moe` (L6). *CUDA.* Depends on: E3.
@@ -164,7 +164,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 - [ ] **N3. Fused Triton kernels: RMSNorm, SwiGLU and cross-entropy** — slug `fused-triton-kernels` (L3, A1). *CUDA.* Depends on: N2.
   Blocks, warps and occupancy, fusion counted in bytes, forward and backward of each kernel. Write our
   own kernels, and do not publish A1 notebook solutions as such.
-- [ ] **N4. Long-context architectures: sparse attention, hybrids and YaRN** — slug `long-context-architectures` (L4, L12). *Machine learning.* Depends on: E2.
+- [~] **N4. Long-context architectures: sparse attention, hybrids and YaRN** (claimed 2027-01-02 16:56 UTC) — slug `long-context-architectures` (L4, L12). *Machine learning.* Depends on: E2.
   Three ways out of the quadratic term: DeepSeek sparse attention, NSA, and Mamba–attention hybrids.
   Then how YaRN stretches rotary positions.
 - [ ] **N12. Lookup memories and hyper-connections** — slug `memory-layers-and-hyper-connections` (L10). *Machine learning.* Depends on: N2.
