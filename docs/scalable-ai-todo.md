@@ -121,16 +121,16 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 
 ## 3. Pre-training, evaluation and clusters
 
-- [ ] **N10. Data for pre-training** — slug `pretraining-data` (L9). *Machine learning.* Depends on: N1.
+- [x] **N10. Data for pre-training** — slug `pretraining-data` (done: `/blog/pretraining-data/`) (L9). *Machine learning.* Depends on: N1.
   Filtering, exact and fuzzy deduplication, repeated data, synthetic data and model collapse,
   mixtures, and a balanced curation pipeline.
   - Derive: MinHash collision probability equals Jaccard similarity, then the LSH threshold curve.
   - Figure: step-through MinHash on four short documents.
-- [ ] **N9. The pre-training loop: throughput, failures and loss spikes** — slug `pretraining-loop` (L8). *Machine learning.* Depends on: N2, E8, E9.
+- [x] **N9. The pre-training loop: throughput, failures and loss spikes** — slug `pretraining-loop` (done: `/blog/pretraining-loop/`) (L8). *Machine learning.* Depends on: N2, E8, E9.
   Causal language modelling and perplexity, sequence packing, from MFU to tokens per day, checkpoint
   interval, divergence against data spikes, planning with small runs.
   - Derive: the best checkpoint interval, $\sqrt{2 \times \text{save time} \times \text{time between failures}}$.
-- [ ] **N11. Muon and other matrix optimizers** — slug `muon-optimizer` (L10). *Machine learning.* Depends on: E9.
+- [x] **N11. Muon and other matrix optimizers** — slug `muon-optimizer` (done: `/blog/muon-optimizer/`) (L10). *Machine learning.* Depends on: E9.
   Newton–Schulz, Polar Express, Shampoo and SOAP, Muon across ranks, MuonClip and norm control, and how
   to read an optimizer benchmark.
   - Derive: Newton–Schulz acts on each singular value separately and drives it to 1.

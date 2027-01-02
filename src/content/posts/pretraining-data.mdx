@@ -1,0 +1,383 @@
+---
+title: "Data for Pre-Training: Filtering, Deduplication, Repetition and Mixtures"
+description: "A pre-training corpus is the result of a pipeline of choices: which pages to keep, which near-duplicates to remove, how often to repeat what is left, and how much of each source to mix in. This post derives why MinHash estimates Jaccard similarity, steps through it on four documents, and computes what repeated epochs are worth."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import { minhashFigure } from "../../utils/curation/minhashFigures";
+import {
+	effectiveCurve,
+	epochX,
+	fineWebCandidate,
+	leeCandidate,
+	lshX,
+	noDecayCurve,
+	pipelineEdges,
+	pipelineNodes,
+} from "../../utils/curation/curationFigures";
+
+## Background
+
+A language model learns only from the text it is shown, and most of that text comes from the web. A crawl of
+the web is large but messy. It holds menus, cookie notices, spam, the same article copied to a hundred sites,
+and code that does not belong in a chat model. **Pre-training data** is what remains after a long series of
+choices: which pages to keep, which near-duplicates to remove, how many times to show each page, and how much
+of each source to include.
+
+These choices matter because a run has a fixed number of training tokens. A duplicate page spends a token on
+something the model has already seen. A low-quality page spends one on noise. The [scaling laws post](/blog/scaling-laws/)
+says how many tokens a run of a given size wants. This post asks where those tokens come from and what they
+are worth.
+
+The post follows the data through the pipeline in order. First, the rules and learned classifiers that decide
+what is kept. Second, deduplication, where MinHash is derived and then worked through on four short documents.
+Third, repeated data, which is worth less than fresh data and can hurt when it is repeated often enough.
+Fourth, synthetic data, where a model trains on text that other models wrote. Last, mixtures, the sampling
+weights that decide how often each source is seen.
+
+## The curation pipeline
+
+The stages run from cheap to expensive. Boxes in the top row are per-document rules that cost a few operations
+each. Boxes in the bottom row need a model or a comparison across the whole corpus. Click a box to read what
+it does.
+
+<BoxDiagram
+	nodes={pipelineNodes}
+	edges={pipelineEdges}
+	grid={{ cellW: 150, cellH: 60, gapX: 30, gapY: 40 }}
+	title="From a crawl to a training mix"
+/>
+
+The order is a cost decision. A rule runs once per document on a CPU. A classifier runs a neural network over
+every document that reaches it, so it should see as few documents as possible. DCLM starts from a pool of
+240T tokens and keeps a 3.8T-token baseline, which is $3.8 / 240 \approx 0.016$: about 1.6% of the pool survives.
+Each stage removes most of what reaches it, so the expensive stages see a small fraction of the crawl.
+
+Every stage is a design decision that has to be measured. The usual test is an **ablation**: fix the model
+and the training recipe, change only the data, and compare benchmark scores. FineWeb does this with 1.71B
+parameter models trained on 28B tokens.<Sidenote>Penedo et al. (2024) describe 1.71B-parameter ablation models trained on 28B-token subsets.</Sidenote>
+
+## Filtering: rules and learned classifiers
+
+### Rules
+
+The oldest filters are rules. The C4 corpus, built for T5, kept only lines that end in a terminal punctuation
+mark, kept lines of at least five words, discarded any page with fewer than three sentences, and removed pages
+that contained a word from a bad-word list, the phrase "lorem ipsum", or a curly bracket, since brackets
+suggest code. It also removed lines that mention JavaScript or cookie and privacy policies, and it kept only
+pages that a language detector scored as English with probability 0.99 or more.<Sidenote>Raffel et al. (2020), section 2.2. The dedup step of C4 is different: it keeps one copy of every three-sentence span that occurs more than once.</Sidenote>
+
+Each rule encodes a judgement, and some judgements are biased. Dodge et al. (2021) found that the bad-word
+filter removes a disproportionate share of documents written in African American English and documents that
+discuss LGBTQ+ identities. A rule that looks neutral can change which communities a model speaks for, so a
+rule should be tested on its effect on each group of documents, not only on the average benchmark score.
+
+### Learned classifiers
+
+A learned filter defines quality by example. A model is trained to tell a positive set, such as pages an LLM
+rated as educational, from random web pages, and then scores every document. The decision that matters is
+the choice of positive examples, because the classifier can only imitate them.
+
+FineWeb-Edu is one example. Llama-3-70B scored 460,000 sampled pages from 0 to 5 for educational value. A
+linear regressor on the embeddings of a small embedding model was trained on 410,000 of those labels and checked on
+the other 50,000. Rounding its output to integers and keeping pages with a score of at least 3 gave an F1 of
+82% on the held-out labels. The authors compared thresholds 2 to 4 and chose 3 for the best trade-off between
+knowledge benchmarks and the rest.<Sidenote>Penedo et al. (2024), the FineWeb-Edu section and its threshold ablation.</Sidenote>
+
+DCLM compared several filters on the same pool with the same recipe. A fastText classifier trained to separate
+instruction-formatted data (OpenHermes 2.5) and high-scoring answers from r/ExplainLikeImFive from random web
+pages gave a 3.5 point lift on CORE over the more conventional choices, in their 1B-model experiments.<Sidenote>Li et al. (2024), the DCLM paper's filtering experiments.</Sidenote>
+
+Classifiers also disagree about what is good. Nemotron-CC builds three classifiers, each with different
+preferences for high-quality text, ensembles them, and sorts documents into five quality levels. It also
+measured that its heuristic rules removed 18.1% of the tokens that the FineWeb-Edu classifier rated high
+quality. Its answer was to skip those rules on the high-quality buckets and apply them only to the rest.<Sidenote>Su et al. (2024), Table 1 and the filtering discussion.</Sidenote>
+
+## Deduplication
+
+Duplicates cost more than tokens. Lee et al. (2022) found that over 1% of the unprompted output of a model
+trained on the original data was part of a memorized sequence, and that deduplication made the model emit
+memorized text about ten times less often. Duplicates also leak into evaluation data: 4.6% of the C4 validation
+examples had an approximate duplicate in the training set.
+
+Deduplication comes in two kinds. **Exact** methods find spans that repeat verbatim. **Fuzzy** methods find
+documents that are nearly the same, such as one article with a different header or footer. Web data needs
+both, because most copies are not byte-identical. Nemotron-CC reports that DCLM and FineWeb-Edu each contain
+around 80% near-duplicates, which leaves about 1T and 0.2T unique tokens.
+
+### Exact substring matching
+
+Lee et al. concatenate the corpus into one long sequence, build a suffix array over it, and scan the array. Two
+occurrences of the same span sit next to each other in the array, so any span longer than a threshold can be
+found in one linear pass. They use a threshold of 50 BPE tokens. On C4 this removes 7.18% of the tokens, and
+no documents are removed outright, because the span is usually a small part of each document.
+
+### MinHash: estimating overlap from a few numbers
+
+Fuzzy deduplication needs a similarity between two documents. Represent each document as its **shingles**,
+the set of its word $n$-grams, and compare the sets with the **Jaccard index**
+
+$$
+J(A, B) = \frac{|A \cap B|}{|A \cup B|}, \qquad 0 \le J \le 1.
+$$
+
+Computing $J$ for every pair of documents in a corpus of billions is impossible, so **MinHash** replaces each
+set by a short signature. Let $h$ give distinct values to distinct shingles (a random permutation of them), let $m(S) = \min_{x \in S} h(x)$,
+and derive the collision probability:
+
+Let $x^\ast$ be the element of $A \cup B$ with the smallest hash. The two minima agree exactly when
+$x^\ast \in A \cap B$. If $x^\ast$ were in $A$ but not in $B$, then $m(A) = h(x^\ast)$ and $m(B)$ would be a
+larger value, because $B$'s minimum is taken over a set that does not contain $x^\ast$. Therefore
+
+$$
+\begin{aligned}
+\Pr[m(A) = m(B)] &= \Pr[x^\ast \in A \cap B]
+  && \text{the two minima agree exactly when } x^\ast \in A \cap B \\
+&= \frac{|A \cap B|}{|A \cup B|} = J(A, B)
+  && \text{for a random permutation, each element of } A \cup B \text{ is equally likely to be } x^\ast
+\end{aligned}
+$$
+
+So two minima agree with probability exactly $J$. Use $k$ independent hash functions $h_1, \dots, h_k$ and
+define $\hat J = \frac{1}{k} \sum_{i=1}^{k} \mathbf{1}[m_i(A) = m_i(B)]$. Each indicator is a Bernoulli variable
+with mean $J$, so $\mathbb{E}[\hat J] = J$. The indicators are independent across $i$, so
+$\mathrm{Var}[\hat J] = J(1 - J)/k$. For $J = 0.714$ and $k = 8$ the standard deviation is $0.16$. With FineWeb's
+$k = 112$ it falls to $0.043$.<Sidenote>Lee et al. (2022) hash 5-grams of words with a signature of 9,000 hashes; Penedo et al. (2024) use 5-grams with 112 hash functions. The construction is the one Lee et al. describe, which cites Broder (1997); we did not read Broder's paper.</Sidenote>
+
+The figure steps through the method on four short documents. A and B differ by one word, C shares a clause
+with A, and D is unrelated. The signature uses $k = 8$ hash functions, which is far too few for a real
+corpus, but it is enough to see each step. Every number in the figure is computed by the code that draws it.
+
+<AlgoSteps figure={minhashFigure(8, 2)} title="MinHash on four short documents" />
+
+Work one entry by hand. A and B have 12 and 12 shingles; 10 of them are shared, so $|A \cap B| = 10$ and
+$|A \cup B| = 10 + 2 + 2 = 14$. Then $J(A, B) = 10/14 = 0.714$. The signatures agree on five of the eight rows,
+so $\hat J = 5/8 = 0.625$. That is $0.56$ standard deviations from the true value, which is within the noise
+the formula predicts for $k = 8$. Pairs C and D have small Jaccard indices, and their signatures agree on none
+or a single row.
+
+### Banding: from signatures to candidate pairs
+
+Comparing signatures still compares all pairs. **Banding** avoids that. Split the $k$ rows into $r$ **bands**
+of $b$ rows each, and give every document one key per band, a hash of its $b$ values. Two documents are a
+**candidate pair** when they share a key in at least one band, and only candidates are compared exactly.
+
+The probability that a pair with Jaccard index $s$ becomes a candidate follows from the row independence:
+
+$$
+\begin{aligned}
+\Pr[\text{all } b \text{ rows of one band agree}] &= s^b
+  && \text{each row agrees with probability } s \\
+\Pr[\text{this band does not match}] &= 1 - s^b \\
+\Pr[\text{no band matches}] &= (1 - s^b)^r
+  && \text{bands use disjoint rows, so they are independent} \\
+\Pr[\text{candidate}] &= 1 - (1 - s^b)^r
+\end{aligned}
+$$
+
+Check one value with FineWeb's setting, $b = 8$ and $r = 14$. At $s = 0.5$, $s^8 = 1/256 = 0.0039$, so
+$(1 - 0.0039)^{14} = 0.9467$ and the candidate probability is $0.0533$: a pair with half its shingles in common
+is caught about 5% of the time. At $s = 0.8$, $s^8 = 0.1678$, $(1 - 0.1678)^{14} = 0.0765$, and the
+probability is $0.9235$.
+
+The curve is a sigmoid that rises steeply near $s^\ast = (1/r)^{1/b}$. For FineWeb that is
+$0.72$; for the setting Lee et al. use, $b = 20$ and $r = 450$, it is $0.74$. Lee et al. say their choice was designed for
+very high recall, and FineWeb targets pairs that are at least 75% similar. Lee et al. then compute the edit
+similarity of each candidate and keep pairs above 0.8.
+
+<LineChart
+	x={lshX}
+	series={[
+		{ name: "8 rows per band, 14 bands (FineWeb)", fn: fineWebCandidate },
+		{ name: "20 rows per band, 450 bands (Lee et al.)", fn: leeCandidate },
+	]}
+	xLabel="Jaccard index s"
+	yLabel="probability of a candidate pair"
+	title="Probability that a pair becomes a candidate"
+	height={300}
+/>
+
+FineWeb chooses its parameters to catch pairs of about 75% similarity: at $s = 0.75$ its curve gives $0.77$.
+The two curves show the trade-off. More rows per band make the curve sharper, and more bands raise the
+probability at every $s$. Neither changes the estimate itself, which depends only on $k$.
+
+### Dedup across the whole crawl
+
+Where the deduplication runs matters as much as its parameters. FineWeb first ran MinHash globally, snapshot
+after snapshot from the newest to the oldest. On the oldest snapshots this removed up to 90% of the data, and
+a model trained on the result did no better than one trained on undeduplicated text. A check on one old snapshot
+showed why: the 10% that survived the global pass had more ads, keyword lists and badly formatted text than the
+90% that was removed. Deduplicating each snapshot on its own, without the others, kept 20 trillion tokens and
+matched RefinedWeb's results. Lighter global variants did not beat that.<Sidenote>Penedo et al. (2024). The authors suggest that most of the gain comes from removing large clusters that appear in every crawl, and that further removal of small clusters adds little.</Sidenote>
+
+The lesson is to check what a filter removes as well as how much. Global deduplication tends to keep what is
+left over after everything else has been removed, and that remainder can be the worst part of the data.
+
+## Repeated data
+
+Sometimes there is not enough unique text for the run. Repeating data is the usual answer, and the question is
+what each repeat is worth. Muennighoff et al. (2023) train more than 400 models and define:
+
+- $U$, the number of unique tokens;
+- $R_D$, the number of repetitions, so the run sees $R_D + 1$ epochs and $D = (R_D + 1) U$ tokens;
+- $D'$, the **effective data**: the number of fresh unique tokens that would give the same loss.
+
+If each repeat keeps a fraction $1 - \delta$ of the value of the previous pass, the value of the repeats is a
+geometric series. Derive it:
+
+$$
+\begin{aligned}
+D' &= U + (1 - \delta) U + (1 - \delta)^2 U + \dots + (1 - \delta)^{R_D} U
+  && \text{each pass keeps } 1 - \delta \text{ of the previous one} \\
+&= U + U \sum_{k=1}^{R_D} (1 - \delta)^k
+  && \text{the first pass is fresh} \\
+&= U + U \cdot \frac{(1 - \delta)\,\bigl(1 - (1 - \delta)^{R_D}\bigr)}{\delta}
+  && \text{sum of a geometric series with ratio } 1 - \delta
+\end{aligned}
+$$
+
+This is exact for whole numbers of repeats. Muennighoff et al. then replace the geometric sum by an exponential
+with a fitted half-life $R_D^\ast$, which is easier to fit and interpret:
+
+$$
+D' = U + U\, R_D^\ast \left(1 - e^{-R_D / R_D^\ast}\right), \qquad R_D^\ast \approx 15.4.
+$$
+
+Three features follow from this form. For $R_D \ll R_D^\ast$ the exponential is close to $1 - R_D / R_D^\ast$,
+so $D' \approx U(1 + R_D) = D$: early repeats are almost as good as fresh tokens. As $R_D$ grows, $D'$ flattens
+out at $U(1 + R_D^\ast) = 16.4\,U$, no matter how many more repeats are added. And the half-life $R_D^\ast$
+is the number of repeats at which the repeated tokens have lost $1 - 1/e$ of their value.
+
+The figure plots $D'/U$ against the number of epochs, with the fitted $R_D^\ast = 15.4$, and compares it with
+the line that assumes no decay.
+
+<LineChart
+	x={epochX}
+	series={[
+		{ name: "D′ / U, with decay (R* = 15.4)", fn: effectiveCurve },
+		{ name: "no decay: one unit per epoch", fn: noDecayCurve },
+	]}
+	xLabel="epochs"
+	yLabel="effective unique tokens per U"
+	title="What repeated epochs are worth"
+	height={300}
+/>
+
+Check the geometric form on a small case. Take $U = 1$, $\delta = 0.25$ and $R_D = 4$, so five epochs. Then
+$(1 - \delta)^{R_D} = 0.75^4 = 0.3164$ and
+
+$$
+D' = 1 + \frac{0.75 \times (1 - 0.3164)}{0.25} = 1 + 2.051 = 3.05.
+$$
+
+Five passes over the data are worth 3.05 fresh units. The exponential form with $R_D^\ast = (1 - \delta)/\delta = 3$
+gives $1 + 3\,(1 - e^{-4/3}) = 1 + 3 \times 0.7364 = 3.21$. The two differ by about 5%. In the loss, $D'$ enters
+raised to the power $\beta = 0.353$, which shrinks the difference to 1.8%, so the fit is a good stand-in.<Sidenote>Muennighoff et al. (2023), equation 7 and appendix B, give β = 0.353 and the fitted parameters. We recomputed both forms with a separate script.</Sidenote>
+
+Muennighoff et al. report that up to about four epochs, repeated runs reach almost the same loss per compute as
+one epoch of fresh data, and that the returns keep falling up to about 16 epochs.
+
+### When repetition hurts
+
+The formula says that a repeat is worth something, never less than zero. Hernandez et al. (2022) show that a
+small repeated set can hurt more than that. They trained models where most of the data is unique but a small
+fraction is repeated many times. Repeating 0.1% of the training tokens 100 times, with the other 90% unique,
+degraded an 800M-parameter model to the performance of a 400M-parameter model. The authors suspect the worst
+damage comes from a middle range of repetition, where the repeated text is memorized and takes a large share
+of the model's capacity. Repetition also damaged induction heads, the circuit behind copying.
+
+## Synthetic data and model collapse
+
+When the web runs short, the next source is text written by models. Two things can go wrong, and they are
+different.
+
+The first is **model collapse**. Shumailov et al. (2023) train a model on text generated by a previous model,
+then train the next one on that output, and repeat. In their experiments, the tails of the original
+distribution disappear over generations: rare words and rare ideas vanish first, and the model converges on a
+narrow set of outputs. The effect appears in Gaussian mixtures, variational autoencoders and language models.
+The loss of tails is the main point: a model cannot learn what its predecessor never produced.
+
+The second is the way the synthetic data enters the corpus. Gerstgrasser et al. (2024) contrast two schedules.
+If each generation **replaces** the real data with its own output, test error grows with the number of
+generations, which is collapse. If the synthetic output **accumulates** alongside the original real data, the
+test error stays bounded. They prove the bound for a sequence of linear models and show it empirically for
+language models, diffusion models and variational autoencoders.
+
+Rewriting real documents is a different case. Nemotron-CC rewrites pages with a model. It reports that rephrasing reduces noise and errors in low-quality
+data, and that it produces diverse variants of high-quality pages with fresh tokens.<Sidenote>Su et al. (2024), the rephrasing section. The variants are built from real pages, which is what separates this case from a model training on its own unconstrained output.</Sidenote> The rule that
+follows is simple to state and hard to check: keep the real data, and let synthetic data add to it.
+
+## Mixtures: how often each source is seen
+
+A **mixture** is a set of sampling weights $w_d$ over domains $d$ (web, code, math, papers), with $\sum_d w_d = 1$.
+The weights decide how many tokens each domain contributes to a run. Two ways of choosing them are in the
+literature.
+
+**DoReMi** (Xie et al., 2023) trains a small proxy model of 280M parameters with group distributionally robust
+optimisation over the domains, which finds weights that improve the worst domain. It then trains an 8B model
+on data resampled with those weights. Its reported results on The Pile are a 6.5 point gain in average
+few-shot accuracy and the baseline accuracy reached with 2.6 times fewer training steps.
+
+**RegMix** (Liu et al., 2025) treats the choice as regression. It trains 512 models of 1M parameters on 1B tokens
+each, fits a regression from mixture weights to downstream performance, and predicts the best mixture. A 1B
+model trained on that mixture for 25B tokens beat 64 candidates, and RegMix matches DoReMi with about 10% of
+its compute. They also find that web corpora correlate most strongly with downstream performance, more than
+data labelled high quality such as Wikipedia.
+
+Weights and repetition interact, because a domain's epochs are its tokens divided by its unique size. A worked
+example with a 1T-token run and three hypothetical domains makes this concrete. Each domain's tokens are $w_d
+\times 1\text{T}$, its epochs are that divided by $U_d$, and its effective size follows from the repetition
+formula above with $R_D^\ast = 15.4$:
+
+| Domain | Unique $U_d$ | Weight $w_d$ | Tokens in run | Epochs | Effective $D'$ | $D' / $ tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Web | 800B | 0.5 | 500B | 0.63 | 500B | 1.00 |
+| Code | 60B | 0.3 | 300B | 5 | 271B | 0.90 |
+| Math | 10B | 0.2 | 200B | 20 | 119B | 0.60 |
+
+Check the code row. Five epochs give $R_D = 4$, and $D' = 60\text{B} \times (1 + 15.4 (1 - e^{-4/15.4})) =
+60\text{B} \times 4.525 = 271\text{B}$. The web row is below one epoch, so nothing is repeated. The math row is
+the dangerous one: twenty epochs of a 10B set keep only 60% of their tokens' value, and the remaining 40% is
+spent on repeats that add little. Raising the math weight would not help; the math set needs more unique math.
+
+## Curation at a budget
+
+The pieces combine into one question: for a target of $T$ tokens, which pool, filters and mixture give the best
+model? The costs point one way. Each stage must remove enough low-quality text that the survivors are worth
+more than their repeats cost, and the survivors must be large enough that repetition stays in the flat part of
+the curve. DCLM's 240T pool shrinks to 3.8T, so a 15T-token run would take 3.95 epochs of DCLM-Baseline. The curve above
+gives $D'/U \approx 3.69$ at 3.95 epochs, so the repeats keep about 93% of their value. Filtering harder pays only while the
+text that is removed was worth less than what is repeated in its place.
+
+This is a measurement problem, not a formula. Keep each stage, measure it with an ablation at small scale,
+check the removed documents as well as the kept ones, and report the mixture weights with the data.
+
+## Summary
+
+- Pre-training data is a pipeline ordered from cheap to expensive. Rules run first, learned classifiers see the fewest documents, and each filter defines quality by what it imitates.
+- MinHash estimates the Jaccard index because two minima agree with probability exactly $J$. Banding turns signatures into candidate pairs with $\Pr = 1 - (1 - s^b)^r$, whose steep part sits near $(1/r)^{1/b}$.
+- Repeated data is worth less each time, with an effective size $D' = U + U R^\ast(1 - e^{-R_D/R^\ast})$ that flattens near $16\,U$; a small repeated set can also harm the model through memorization.
+- Synthetic data is safe when it accumulates alongside real data and is rewritten from real pages. Replacing real data with model output loses the tails of the distribution.
+- A mixture sets how many epochs each domain gets, so weights and repetition must be chosen together. DoReMi and RegMix choose weights from small runs.
+
+## References
+
+- Broder, A. Z. (1997). On the resemblance and containment of documents. Cited through Lee et al. (2022); not read directly.
+- Dodge, J. et al. (2021). Documenting Large Webtext Corpora: A Case Study on the Colossal Clean Crawled Corpus. [arXiv:2104.08758](https://arxiv.org/abs/2104.08758)
+- Hernandez, D. et al. (2022). Scaling Laws and Interpretability of Learning from Repeated Data. [arXiv:2205.10487](https://arxiv.org/abs/2205.10487)
+- Gerstgrasser, M. et al. (2024). Is Model Collapse Inevitable? Breaking the Curse of Recursion by Accumulating Real and Synthetic Data. [arXiv:2404.01413](https://arxiv.org/abs/2404.01413)
+- Lee, K. et al. (2022). Deduplicating Training Data Makes Language Models Better. [arXiv:2107.06499](https://arxiv.org/abs/2107.06499)
+- Li, J. et al. (2024). DataComp-LM: In search of the next generation of training sets for language models. [arXiv:2406.11794](https://arxiv.org/abs/2406.11794)
+- Liu, Q. et al. (2025). RegMix: Data Mixture as Regression for Language Model Pre-training. [arXiv:2407.01492](https://arxiv.org/abs/2407.01492)
+- Muennighoff, N. et al. (2023). Scaling Data-Constrained Language Models. [arXiv:2305.16264](https://arxiv.org/abs/2305.16264)
+- Penedo, G. et al. (2024). The FineWeb Datasets: Decanting the Web for the Finest Text Data at Scale. [arXiv:2406.17557](https://arxiv.org/abs/2406.17557)
+- Raffel, C. et al. (2020). Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer. [arXiv:1910.10683](https://arxiv.org/abs/1910.10683)
+- Shumailov, I. et al. (2023). The Curse of Recursion: Training on Generated Data Makes Models Forget. [arXiv:2305.17493](https://arxiv.org/abs/2305.17493)
+- Su, D. et al. (2024). Nemotron-CC: Transforming Common Crawl into a Refined Long-Horizon Pretraining Dataset. [arXiv:2412.02595](https://arxiv.org/abs/2412.02595)
+- Xie, S. M. et al. (2023). DoReMi: Optimizing Data Mixtures Speeds Up Language Model Pretraining. [arXiv:2305.10429](https://arxiv.org/abs/2305.10429)
+- Course: Berkeley, *Scalable AI* (Fall 2026), lecture 9, used to choose the scope of this post; no figure or number was taken from it.
