@@ -54,10 +54,9 @@ equation number.
 ## Status
 
 - Done: ch. 1 (`deep-learning-introduction`), ch. 2 (`probability-foundations`), ch. 3 (`standard-distributions`),
-  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`).
-- Partly covered, write a full chapter post: ch. 20 (diffusion). The existing posts
-  `latent-variable-models` and `information-theory-for-deep-learning` cover parts of these;
-  link to them and do not repeat them.
+  ch. 4 (`single-layer-regression`), ch. 5 (`single-layer-classification`), ch. 6 (`deep-neural-networks`), ch. 7 (`gradient-descent`), ch. 8 (`backpropagation`), ch. 9 (`regularization`), ch. 10 (`convolutional-networks`), ch. 11 (`structured-distributions`), ch. 12 (`transformers-attention`), ch. 13 (`graph-neural-networks`), ch. 14 (`sampling-methods`), ch. 15 (`discrete-latent-variables`), ch. 16 (`continuous-latent-variables`), ch. 17 (`generative-adversarial-networks`), ch. 18 (`normalizing-flows`), ch. 19 (`autoencoders`), ch. 20 (`diffusion-models`), app. A (`linear-algebra-for-deep-learning`), app. B (`calculus-of-variations`), app. C (`lagrange-multipliers`), extra (`deep-reinforcement-learning`).
+- The older posts `latent-variable-models` and `information-theory-for-deep-learning` cover parts
+  of chapters 15 to 20; link to them and do not repeat them.
 
 ## Part 1: foundations
 
@@ -180,7 +179,7 @@ equation number.
   - Worked example: a 2-D to 1-D linear autoencoder on 4 points.
   - Exercise: show that a linear autoencoder with tied weights is PCA for 1 component.
 
-- [ ] **Ch. 20. Diffusion models** — slug `diffusion-models`
+- [x] **Ch. 20. Diffusion models** — slug `diffusion-models` (done: `/blog/diffusion-models/`)
   *Depends on: Ch. 16, Ch. 19.*
   Forward noising, the reverse denoising step, the training objective as a weighted denoising loss.
   - Proof: the closed form of the noised sample $x_t$ after $t$ steps of a Gaussian forward process.
@@ -188,7 +187,7 @@ equation number.
   - Exercise: show that predicting the noise is equivalent to predicting the mean of the reverse step.
   - Related: the DDPM/DDIM material already on the blog (link to it).
 
-- [ ] **Extra (not in the book). Deep reinforcement learning** — slug `deep-reinforcement-learning`
+- [x] **Extra (not in the book). Deep reinforcement learning** — slug `deep-reinforcement-learning` (done: `/blog/deep-reinforcement-learning/`)
   *Depends on: Ch. 6, Ch. 8.*
   Policy gradients, the REINFORCE estimator, value functions, actor–critic.
   - Proof: the REINFORCE identity $\nabla_\theta \mathbb{E}[R] = \mathbb{E}[R \nabla_\theta \log \pi_\theta]$.
@@ -198,13 +197,13 @@ equation number.
 
 ## Appendices
 
-- [ ] **App. A. Linear algebra** — slug `linear-algebra-for-deep-learning`
+- [x] **App. A. Linear algebra** — slug `linear-algebra-for-deep-learning` (done: `/blog/linear-algebra-for-deep-learning/`)
   *Depends on: none.*
   Related: `matrix-decompositions` and `matrix-calculus` (already on the blog; link to them).
 
-- [ ] **App. B. Calculus of variations** — slug `calculus-of-variations`
+- [x] **App. B. Calculus of variations** — slug `calculus-of-variations` (done: `/blog/calculus-of-variations/`)
   *Depends on: none.*
 
-- [ ] **App. C. Lagrange multipliers** — slug `lagrange-multipliers`
+- [x] **App. C. Lagrange multipliers** — slug `lagrange-multipliers` (done: `/blog/lagrange-multipliers/`)
   *Depends on: none.*
   Related: `convex-optimization-and-duality` (already on the blog; link to it).

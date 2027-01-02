@@ -1,0 +1,204 @@
+---
+// Lagrange multipliers on a contour map. mode="path": walk along a circle (the constraint g = 0) and
+// watch the gradient of f, the multiple λ∇g that cancels its part across the path, and what is left
+// along it; beside it the value of f against the position. mode="fence": the best point inside the
+// circle (g ≥ 0) for a given size η, where λ falls to 0 once the fence holds the top; beside it the
+// best value against η, whose slope is λ. Logic in lagrange.ts.
+// Usage in .mdx:
+//   <LagrangeLab mode="path" scene="hill" start={130} title="..." caption="..." />
+//   <LagrangeLab mode="path" scene="variance" start={100} />
+//   <LagrangeLab mode="fence" start={5} />
+import "../sampling/sampling.css";
+import type { SceneName } from "./lagrange";
+
+interface Props {
+	mode?: "path" | "fence";
+	/** "hill" (top at (4, 1.5), path x₁² + x₂² = 5) or "variance" (uᵀSu on the unit circle). */
+	scene?: SceneName;
+	/** Angle in degrees (path) or η (fence) at the start. */
+	start?: number;
+	title?: string;
+	caption?: string;
+}
+
+const {
+	mode = "path",
+	scene = "hill",
+	start = mode === "path" ? 130 : 5,
+	title,
+	caption,
+} = Astro.props;
+const fence = mode === "fence";
+const letter = scene === "variance" ? "u" : "x";
+---
+
+<figure class="smp-fig lag-fig" data-mode={mode} data-scene={scene}>
+	{title && <div class="smp-title">{title}</div>}
+	<div class="smp-legend">
+		<span><i class="k-p"></i>∇f, steepest way up</span>
+		<span><i class="k-q"></i>λ∇g, push of the {fence ? "fence" : "path"}</span>
+		{!fence && <span><i class="lag-k-rest"></i>their sum, along the path</span>}
+	</div>
+	<div class="smp-row">
+		<svg class="smp-svg lag-map" viewBox="0 0 330 330" role="img" aria-label={`Contour map of f with the ${fence ? "fence" : "path"}, the current point and its arrows`}></svg>
+		<svg class="smp-svg lag-side" viewBox="0 0 330 330" role="img" aria-label={fence ? "Best value of f against η" : "Value of f against the position on the path"}></svg>
+	</div>
+	<div class="smp-controls">
+		<label class="smp-slider">{fence ? "fence size η" : "position"} = <strong class="t-at"></strong>
+			<input type="range" class="i-at" min={fence ? 0.5 : -180} max={fence ? 22 : 180} step="any" value={start} aria-label={fence ? "Size of the fence" : "Position on the path in degrees"} />
+		</label>
+		{!fence && <button type="button" class="smp-btn" data-act="climb">Walk uphill</button>}
+		<button type="button" class="smp-btn" data-act="reset">Reset</button>
+	</div>
+	<div class="smp-metrics">
+		<div><span>{fence ? "best point" : `point ${letter}`}</span><strong class="m-x"></strong></div>
+		<div><span>{scene === "variance" ? "variance f" : "height f"}</span><strong class="m-f"></strong></div>
+		<div><span>multiplier λ</span><strong class="m-l"></strong></div>
+		{fence
+			? <div><span>room left, g = η − |x|²</span><strong class="m-g"></strong></div>
+			: <div><span>slope along the path</span><strong class="m-s"></strong></div>}
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style is:global>
+	.lag-fig .lag-contour { stroke: var(--muted); stroke-width: 0.9; opacity: 0.55; fill: none; }
+	.lag-fig .lag-path { stroke: var(--text); stroke-width: 2; fill: none; }
+	.lag-fig .lag-inside { fill: var(--smp-hist); }
+	.lag-fig .lag-df { stroke: var(--smp-p); fill: var(--smp-p); }
+	.lag-fig .lag-push { stroke: var(--smp-q); fill: var(--smp-q); }
+	.lag-fig .lag-rest { stroke: var(--smp-ok); fill: var(--smp-ok); }
+	.lag-fig .lag-arrow { stroke-width: 2.4; stroke-linejoin: round; }
+	.lag-fig .lag-k-rest { border-color: var(--smp-ok); }
+	.lag-fig .lag-name { fill: var(--text); font-size: 12px; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; }
+	.lag-fig .lag-map { cursor: pointer; }
+	.lag-fig .smp-controls .smp-slider { white-space: nowrap; min-width: min(100%, 17rem); }
+	.lag-fig .smp-controls .t-at { min-width: 3.2rem; }
+</style>
+
+<script>
+	import { axes, curve, el, fmt } from "../sampling/plot";
+	import { type SceneName, type Vec, balance, bestInside, climb, onPath, scenes } from "./lagrange";
+	import { zeroLine } from "./regionPlot";
+
+	const minus = (v: number, d = 2) => fmt(v, d).replace("-", "−");
+	const BOX = { x: 48, y: 10, w: 272, h: 272 };
+	let count = 0;
+
+	document.querySelectorAll<HTMLElement>(".lag-fig").forEach((fig) => {
+		const s = scenes[fig.dataset.scene as SceneName];
+		const fence = fig.dataset.mode === "fence";
+		const u = fig.dataset.scene === "variance" ? "u" : "x";
+		const map = fig.querySelector<SVGSVGElement>(".lag-map")!;
+		const side = fig.querySelector<SVGSVGElement>(".lag-side")!;
+		const input = fig.querySelector<HTMLInputElement>(".i-at")!;
+		const start = Number(input.getAttribute("value"));
+		const set = (c: string, t: string) => { fig.querySelector(c)!.textContent = t; };
+		let at = start;
+		let timer: number | undefined;
+
+		// The parts that never move: contours and axes.
+		const xr: [number, number] = [s.centre[0] - s.half, s.centre[0] + s.half];
+		const yr: [number, number] = [s.centre[1] - s.half, s.centre[1] + s.half];
+		const m = axes(map, BOX, xr, yr, { xLabel: `${u}₁`, yLabel: `${u}₂`, xTicks: 5, yTicks: 5 });
+		const id = `lag-${count++}`;
+		el("rect", { x: BOX.x, y: BOX.y, width: BOX.w, height: BOX.h }, el("clipPath", { id }, el("defs", {}, map)));
+		const still = el("g", { "clip-path": `url(#${id})` }, map);
+		for (const level of s.levels) {
+			const d = zeroLine((x, y) => s.f([x, y]) - level, xr, yr, 70)
+				.map(([a, b, c, e]) => `M${m.sx(a).toFixed(1)} ${m.sy(b).toFixed(1)}L${m.sx(c).toFixed(1)} ${m.sy(e).toFixed(1)}`)
+				.join("");
+			el("path", { d, class: "lag-contour" }, still);
+		}
+		if (fig.dataset.scene === "hill") {
+			el("circle", { cx: m.sx(4), cy: m.sy(1.5), r: 3, class: "smp-dot-model" }, still);
+			el("text", { x: m.sx(4) - 9, y: m.sy(1.5) - 8, class: "lag-name" }, still, "top");
+		}
+		const moving = el("g", { "clip-path": `url(#${id})` }, map);
+
+		// The plot beside the map: f along the path, or the best value against η.
+		const best = (eta: number) => bestInside(eta).f;
+		const along = (deg: number) => s.f(onPath(s.eta, deg));
+		const values = Array.from({ length: 361 }, (_, i) => along(i - 180));
+		const top = Math.max(...values);
+		const low = Math.min(...values);
+		const p = fence
+			? axes(side, BOX, [0, 22], [-5, 12], { xLabel: "size of the fence, η", yLabel: "best height", xTicks: 5, yTicks: 5 })
+			: axes(side, BOX, [-180, 180], [low - 0.08 * (top - low), top + 0.08 * (top - low)], { xLabel: "position on the path (degrees)", yLabel: "f", xTicks: 7, yTicks: 5 });
+		const pid = `${id}-side`;
+		el("rect", { x: BOX.x, y: BOX.y, width: BOX.w, height: BOX.h }, el("clipPath", { id: pid }, el("defs", {}, side)));
+		el("path", { d: fence ? curve(p, best, 200, 0.5, 22) : curve(p, along, 360), class: "smp-p" }, side);
+		const marker = el("g", { "clip-path": `url(#${pid})` }, side);
+
+		function arrow(from: Vec, v: Vec, cls: string) {
+			const [x, y] = [m.sx(from[0]), m.sy(from[1])];
+			const k = (s.arrow * BOX.w) / (2 * s.half);
+			const [dx, dy] = [v[0] * k, -v[1] * k];
+			const len = Math.hypot(dx, dy);
+			if (len < 2) return;
+			const head = Math.min(8, len * 0.6);
+			const [ux, uy] = [dx / len, dy / len];
+			const [bx, by] = [x + dx - ux * head, y + dy - uy * head];
+			const w = head * 0.42;
+			el("path", { d: `M${x} ${y}L${bx} ${by}M${x + dx} ${y + dy}L${bx - uy * w} ${by + ux * w}L${bx + uy * w} ${by - ux * w}Z`, class: `lag-arrow ${cls}` }, moving);
+		}
+
+		function draw() {
+			moving.replaceChildren();
+			marker.replaceChildren();
+			const eta = fence ? at : s.eta;
+			const r = (Math.sqrt(eta) * BOX.w) / (2 * s.half);
+			el("circle", { cx: m.sx(0), cy: m.sy(0), r, class: fence ? "lag-path lag-inside" : "lag-path" }, moving);
+			const found = fence ? bestInside(eta) : undefined;
+			const x = found ? found.x : onPath(s.eta, at);
+			const b = balance(s, x);
+			const lambda = found ? found.lambda : b.lambda;
+			arrow(x, b.df, "lag-df");
+			// Inside the fence there is no push, and ∇f is zero there as well.
+			arrow(x, found ? [-2 * lambda * x[0], -2 * lambda * x[1]] : b.push, "lag-push");
+			if (!found) arrow(x, b.rest, "lag-rest");
+			el("circle", { cx: m.sx(x[0]), cy: m.sy(x[1]), r: 4.5, class: "smp-current" }, moving);
+
+			const f = s.f(x);
+			// Tangent: its slope is λ against η, or the slope per degree along the path.
+			const slope = found ? lambda : (b.slope * Math.sqrt(s.eta) * Math.PI) / 180;
+			const reach = found ? 4 : 40;
+			el("line", { x1: p.sx(at - reach), y1: p.sy(f - slope * reach), x2: p.sx(at + reach), y2: p.sy(f + slope * reach), class: found ? "smp-q" : "lag-rest lag-arrow" }, marker);
+			el("circle", { cx: p.sx(at), cy: p.sy(f), r: 4.5, class: "smp-current" }, marker);
+
+			input.value = String(at);
+			set(".t-at", fence ? minus(at, 2) : `${minus(at, 0)}°`);
+			set(".m-x", `(${minus(x[0])}, ${minus(x[1])})`);
+			set(".m-f", minus(f));
+			set(".m-l", minus(lambda));
+			if (found) set(".m-g", minus(found.slack));
+			else set(".m-s", minus(b.slope));
+		}
+
+		const stop = () => { window.clearInterval(timer); timer = undefined; };
+		const wrap = (d: number) => ((((d + 180) % 360) + 360) % 360) - 180;
+		fig.querySelector("[data-act=climb]")?.addEventListener("click", () => {
+			stop();
+			timer = window.setInterval(() => {
+				const next = climb(s, at, 2.5);
+				if (Math.abs(next - at) < 1e-4) stop();
+				at = wrap(next);
+				draw();
+			}, 30);
+		});
+		fig.querySelector("[data-act=reset]")!.addEventListener("click", () => { stop(); at = start; draw(); });
+		input.addEventListener("input", () => { stop(); at = Number(input.value); draw(); });
+		const point = (e: PointerEvent) => {
+			const box = map.getBoundingClientRect();
+			const k = 330 / box.width;
+			const x = xr[0] + (((e.clientX - box.left) * k - BOX.x) / BOX.w) * 2 * s.half;
+			const y = yr[1] - (((e.clientY - box.top) * k - BOX.y) / BOX.h) * 2 * s.half;
+			stop();
+			at = fence ? Math.max(0.5, Math.min(22, x * x + y * y)) : (Math.atan2(y, x) * 180) / Math.PI;
+			draw();
+		};
+		map.addEventListener("pointerdown", point);
+		map.addEventListener("pointermove", (e) => { if (e.buttons === 1) point(e); });
+		draw();
+	});
+</script>

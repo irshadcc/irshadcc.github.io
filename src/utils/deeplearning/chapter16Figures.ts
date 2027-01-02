@@ -75,6 +75,68 @@ export const cloudPlot: PlotSpec = {
 	],
 };
 
+// ---- EM for probabilistic PCA with one hidden number ----
+
+/** Average log likelihood per point before and after each round of EM, and the last parameters. */
+export function emTrace(
+	points: [number, number][],
+	rounds: number,
+	start: [number, number] = [0, 1],
+) {
+	const n = points.length;
+	const mean = [0, 1].map((i) => points.reduce((s, p) => s + p[i], 0) / n);
+	const d = points.map((p) => [p[0] - mean[0], p[1] - mean[1]]);
+	const total = d.reduce((s, [a, b]) => s + a * a + b * b, 0);
+	let w: [number, number] = start;
+	let s2 = 1;
+	const score = () => {
+		// C = w wT + s2 I has the eigenvalues m = |w|^2 + s2 (along w) and s2.
+		const m = w[0] ** 2 + w[1] ** 2 + s2;
+		const proj = d.reduce((s, [a, b]) => s + (a * w[0] + b * w[1]) ** 2, 0);
+		const quad = (total - proj / m) / s2 / n;
+		return -0.5 * (2 * Math.log(2 * Math.PI) + Math.log(m * s2) + quad);
+	};
+	const trace: [number, number][] = [[0, score()]];
+	for (let k = 1; k <= rounds; k++) {
+		const m = w[0] ** 2 + w[1] ** 2 + s2;
+		const z = d.map(([a, b]) => (a * w[0] + b * w[1]) / m);
+		const zz = (n * s2) / m + z.reduce((s, v) => s + v * v, 0);
+		const dz = [0, 1].map((i) => d.reduce((s, p, j) => s + p[i] * z[j], 0));
+		w = [dz[0] / zz, dz[1] / zz];
+		s2 =
+			(total -
+				2 * (w[0] * dz[0] + w[1] * dz[1]) +
+				zz * (w[0] ** 2 + w[1] ** 2)) /
+			(2 * n);
+		trace.push([k, score()]);
+	}
+	return { trace, w, s2 };
+}
+
+const emBest =
+	-0.5 *
+	(2 * Math.log(2 * Math.PI) + Math.log(fit.large) + Math.log(fit.small) + 2);
+
+export const emPlot: PlotSpec = {
+	height: 260,
+	x: { min: 0, max: 20, ticks: [0, 5, 10, 15, 20], label: "round of EM" },
+	y: {
+		min: -3.8,
+		max: -2.2,
+		ticks: [-3.8, -3.4, -3, -2.6, -2.2],
+		label: "log likelihood per point",
+	},
+	series: [
+		{
+			name: "EM",
+			tone: 1,
+			points: emTrace(cloud, 20).trace,
+			dots: true,
+		},
+	],
+	refs: [{ y: emBest, text: "exact maximum" }],
+};
+
 // ---- Two gradient estimates ----
 
 export const averagePlot: PlotSpec = {

@@ -248,6 +248,28 @@ export const scalingPlot: PlotSpec = {
 	refs: [{ y: 1 / 16, text: "all 16 weights equal" }],
 };
 
+// ---- Recurrent networks ----
+
+/** Size of the error signal of a recurrent network after k steps back, for a factor g per step. */
+const decay = (g: number): [number, number][] =>
+	[0, 10, 20, 30, 40, 50].map((k) => [k, g ** k]);
+export const recurrentPlot: PlotSpec = {
+	height: 260,
+	x: { min: 0, max: 50, ticks: [0, 10, 20, 30, 40, 50], label: "steps back" },
+	y: {
+		min: 0.001,
+		max: 1000,
+		log: true,
+		ticks: [0.001, 0.01, 0.1, 1, 10, 100, 1000],
+		label: "size of the signal",
+	},
+	series: [
+		{ name: "g = 1.1", tone: 2, points: decay(1.1) },
+		{ name: "g = 1", tone: "muted", points: decay(1), dashed: true },
+		{ name: "g = 0.9", tone: 1, points: decay(0.9) },
+	],
+};
+
 // ---- Masks and positions ----
 
 const triangle = (n: number) =>

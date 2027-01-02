@@ -13,6 +13,7 @@ export type DiagramKind =
 	| "modular-clock"
 	| "s-z-plane"
 	| "taylor-curve"
+	| "eigen-stretch"
 	| "jacobian-grid"
 	| "svd-factors"
 	| "tensor-cube"
@@ -46,6 +47,9 @@ export type DiagramKind =
 	| "adversarial-pair"
 	| "bent-grid"
 	| "bottleneck"
+	| "curve-bundle"
+	| "touching-contour"
+	| "cart-pole"
 	| "bayes-tree"
 	| "rank-collapse"
 	| "l1-l2-ball"
@@ -125,6 +129,10 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"taylor-series": { mode: "diagram", kind: "taylor-curve" },
 	"number-theory": { mode: "diagram", kind: "modular-clock" },
 	"matrix-calculus": { mode: "diagram", kind: "jacobian-grid" },
+	"linear-algebra-for-deep-learning": {
+		mode: "diagram",
+		kind: "eigen-stretch",
+	},
 	"matrix-decompositions": { mode: "diagram", kind: "svd-factors" },
 	"tensor-decompositions": { mode: "diagram", kind: "tensor-cube" },
 	"importance-sampling": { mode: "diagram", kind: "two-curves" },
@@ -188,6 +196,9 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	},
 	"normalizing-flows": { mode: "diagram", kind: "bent-grid" },
 	autoencoders: { mode: "diagram", kind: "bottleneck" },
+	"calculus-of-variations": { mode: "diagram", kind: "curve-bundle" },
+	"lagrange-multipliers": { mode: "diagram", kind: "touching-contour" },
+	"deep-reinforcement-learning": { mode: "diagram", kind: "cart-pole" },
 	"rank-collapse": { mode: "diagram", kind: "rank-collapse" },
 	regularization: { mode: "diagram", kind: "l1-l2-ball" },
 	"reinforcement-learning-and-llm-alignment": {

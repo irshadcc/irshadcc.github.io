@@ -1,16 +1,21 @@
 ---
 title: "Diffusion Models: The Math, Step by Step"
-description: "How denoising diffusion models work: the forward noising process and its closed form, the reverse process, the evidence lower bound and why it becomes a simple noise-prediction loss, the optimal denoiser and the score, and the DDPM and DDIM samplers, each worked on small examples with interactive figures."
-date: 2026-10-22
+description: "A diffusion model makes a picture out of pure noise by removing a little of it, many times. This post follows chapter 20 of Bishop and Bishop's Deep Learning: the noising process, the denoising loss, score matching, fast samplers, continuous time and guidance, each worked on examples small enough to solve exactly."
+date: 2027-01-02
 tags: [Machine learning, Draft]
 ---
 
 import Sidenote from "../../components/Sidenote.astro";
 import LineChart from "../../utils/charts/LineChart.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import GraphRow from "../../utils/deeplearning/GraphRow.astro";
 import DiffusionStrip from "../../utils/diffusion/DiffusionStrip.astro";
 import DiffusionTimeline from "../../utils/diffusion/DiffusionTimeline.astro";
 import Diffusion2D from "../../utils/diffusion/Diffusion2D.astro";
+import GuidanceLab from "../../utils/diffusion/GuidanceLab.astro";
+import ReverseStepLab from "../../utils/diffusion/ReverseStepLab.astro";
 import { schedules } from "../../utils/diffusion/diffusion";
+import { chainPanels, langevinPlot } from "../../utils/diffusion/diffusionFigures";
 
 export const lin = schedules.linear.alphaBar;
 export const cos = schedules.cosine.alphaBar;
@@ -30,7 +35,12 @@ the noise, with a mean squared error. Second, sampling is slow, because it takes
 calls, and most of the engineering since the first papers has been about cutting that number.
 Both facts fall out of the math, so it pays to see where they come from.
 
-This post builds the model from scratch, in order:
+This post builds the model from scratch. It follows chapter 20 of Bishop and Bishop's *Deep
+Learning: Foundations and Concepts*, and adds the samplers used in practice.<Sidenote>We use the
+notation of the research papers. The book writes $\mathbf{x}$ for our clean point $\mathbf{x}_0$,
+$\mathbf{z}_t$ for our noisy point $\mathbf{x}_t$, and $\alpha_t$ for the product that we call
+$\bar\alpha_t$. Its network $\mathbf{g}(\mathbf{z}_t, \mathbf{w}, t)$ is our
+$\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$.</Sidenote> In order:
 
 1. **The forward process**: how noise is added, and the closed form that lets us jump to any
    step.
@@ -40,17 +50,20 @@ This post builds the model from scratch, in order:
    noise".
 4. **What the network learns**: the optimal denoiser, worked out exactly for a tiny dataset,
    and its link to the **score** $\nabla \log q$.
-5. **Sampling**: the DDPM and DDIM samplers, and what happens with fewer steps.
+5. **Sampling**: the DDPM and DDIM samplers, what happens with fewer steps, and what happens
+   with infinitely many.
+6. **Guidance**: how to ask for a particular kind of picture.
 
 Every figure runs on data small enough to solve exactly: a mixture of a few Gaussians in one
 or two dimensions. For such data the ideal network has a closed form, so the figures use it in
 place of a trained network, and what you see is the algorithm itself rather than the quality
-of a fit.<Sidenote>Every number in this post was computed by a script, from the same
-TypeScript module the figures run (`src/utils/diffusion/diffusion.ts`). The closed forms were
+of a fit.<Sidenote>Every number in this post was computed by a script, where possible
+with the TypeScript module that the figures run (`src/utils/diffusion/diffusion.ts`). The closed forms were
 cross-checked by Monte Carlo in NumPy, and the optimal denoiser against a small network trained
 with PyTorch 2.9.1 (see [A trained network](#a-trained-network-against-the-exact-answer)).</Sidenote>
-The post leans on Langevin sampling from the [sampling post](/blog/sampling-methods/) for one
-connection, but does not need it.
+Two earlier posts help, but are not required: the
+[evidence lower bound](/blog/continuous-latent-variables/#the-evidence-lower-bound) and
+[Langevin sampling](/blog/sampling-methods/#langevin-sampling).
 
 ## The forward process
 
@@ -72,12 +85,19 @@ steps with $\beta_t$ rising linearly from $10^{-4}$ to $0.02$.<Sidenote>J. Ho, A
 Abbeel, "Denoising Diffusion Probabilistic Models", NeurIPS 2020,
 [arXiv:2006.11239](https://arxiv.org/abs/2006.11239). The model goes back to Sohl-Dickstein et
 al., 2015, [arXiv:1503.03585](https://arxiv.org/abs/1503.03585).</Sidenote> The forward process
-has no parameters. Nothing in it is learned.
+has no parameters. Nothing in it is learned. All the learning goes into the way back:
+
+<GraphRow panels={chainPanels} title="Two chains through the same variables" caption="The clean point x₀ is observed (shaded). The noisy versions x₁, …, x_T are hidden variables of the same size as x₀." />
+
+So a diffusion model is a relative of the
+[variational autoencoder](/blog/continuous-latent-variables/#the-variational-autoencoder). It has
+many layers of hidden variables instead of one, and its encoder is not a network but fixed noise.
 
 Why shrink by $\sqrt{1-\beta_t}$ rather than just add noise? Because it keeps the variance in
 check. If $\mathbf{x}_{t-1}$ has unit variance, then $\mathbf{x}_t$ has variance
 $(1 - \beta_t) + \beta_t = 1$. Data scaled to unit variance stay at unit variance, and the
-chain heads for $\mathcal{N}(\mathbf{0}, \mathbf{I})$ instead of blowing up. The strip below
+chain heads for $\mathcal{N}(\mathbf{0}, \mathbf{I})$ instead of blowing up
+([Exercise 1](#exercises)). The strip below
 shows the chain on 400 points from a ring of eight small clusters: the forward arrow (orange)
 destroys the structure, and the job of the model is the reverse arrow (purple).
 
@@ -103,20 +123,47 @@ q(\mathbf{x}_t \mid \mathbf{x}_0) = \mathcal{N}\!\left(\mathbf{x}_t;\ \sqrt{\bar
 \mathbf{x}_t = \sqrt{\bar\alpha_t}\,\mathbf{x}_0 + \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon}.
 $$
 
-**Why it holds.** Unroll two steps:
+In words: noise added in many small portions is the same as noise added in one large portion.
+
+**Proof by induction.** We show that the formula holds for $t = 1$, and that if it holds for
+$t - 1$, it also holds for $t$. Then it holds for every $t$.
+
+*Start.* For $t = 1$, $\bar\alpha_1 = \alpha_1 = 1 - \beta_1$, and the formula is the definition of
+the first step.
+
+*Step.* Assume $\mathbf{x}_{t-1} = \sqrt{\bar\alpha_{t-1}}\,\mathbf{x}_0 +
+\sqrt{1-\bar\alpha_{t-1}}\,\bar{\boldsymbol{\epsilon}}$ with
+$\bar{\boldsymbol{\epsilon}} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$. Insert this into the next
+noising step:
 
 $$
 \begin{aligned}
-\mathbf{x}_t &= \sqrt{\alpha_t}\big(\sqrt{\alpha_{t-1}}\,\mathbf{x}_{t-2} + \sqrt{1-\alpha_{t-1}}\,\boldsymbol{\epsilon}_{t-1}\big) + \sqrt{1-\alpha_t}\,\boldsymbol{\epsilon}_t \\
-&= \sqrt{\alpha_t\alpha_{t-1}}\,\mathbf{x}_{t-2} + \underbrace{\sqrt{\alpha_t(1-\alpha_{t-1})}\,\boldsymbol{\epsilon}_{t-1} + \sqrt{1-\alpha_t}\,\boldsymbol{\epsilon}_t}_{\text{sum of independent Gaussians}} .
+\mathbf{x}_t &= \sqrt{\alpha_t}\,\mathbf{x}_{t-1} + \sqrt{1-\alpha_t}\,\boldsymbol{\epsilon}_t
+  && \text{definition, } \beta_t = 1 - \alpha_t \\
+&= \sqrt{\alpha_t\bar\alpha_{t-1}}\,\mathbf{x}_0 + \underbrace{\sqrt{\alpha_t(1-\bar\alpha_{t-1})}\,\bar{\boldsymbol{\epsilon}} + \sqrt{1-\alpha_t}\,\boldsymbol{\epsilon}_t}_{\text{noise}}
+  && \text{assumption for } t - 1.
 \end{aligned}
 $$
 
-A sum of independent zero-mean Gaussians is a Gaussian whose variance is the sum of the
-variances: $\alpha_t - \alpha_t\alpha_{t-1} + 1 - \alpha_t = 1 - \alpha_t\alpha_{t-1}$. So two
-steps are one step with signal $\sqrt{\alpha_t\alpha_{t-1}}$ and noise variance
-$1 - \alpha_t\alpha_{t-1}$. Repeat down to $\mathbf{x}_0$ and the products become
-$\bar\alpha_t$.
+The first factor is $\sqrt{\bar\alpha_t}$, because $\alpha_t\bar\alpha_{t-1} = \bar\alpha_t$ by
+definition of the product. The noise is a sum of two independent Gaussians with mean zero. Such a
+sum is again [a Gaussian](/blog/standard-distributions/#bayes-theorem-for-gaussians), and its variance is the sum of the two
+variances:
+
+$$
+\begin{aligned}
+\alpha_t(1-\bar\alpha_{t-1}) + (1 - \alpha_t) &= \alpha_t - \alpha_t\bar\alpha_{t-1} + 1 - \alpha_t && \text{multiply out} \\
+&= 1 - \bar\alpha_t && \alpha_t \text{ cancels.}
+\end{aligned}
+$$
+
+So the noise can be written as $\sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon}$ with a single
+$\boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$. That is the formula for $t$.
+$\blacksquare$
+
+Note the two kinds of noise. $\boldsymbol{\epsilon}_t$ is what one step adds.
+$\boldsymbol{\epsilon}$ is the *total* noise since $\mathbf{x}_0$, and it is the one that the network
+will learn to predict. The book calls this formula the **diffusion kernel** (eq. 20.6).
 
 The number $\bar\alpha_t$ is the whole story of the schedule. The point $\mathbf{x}_t$ is a
 blend of $\sqrt{\bar\alpha_t}$ parts signal and $\sqrt{1-\bar\alpha_t}$ parts noise, and the
@@ -145,6 +192,8 @@ Probabilistic Models", ICML 2021, [arXiv:2102.09672](https://arxiv.org/abs/2102.
 eq. 17. The $\beta_t$ it implies are clipped at $0.999$ so the last step stays
 finite.</Sidenote>
 
+<div style="overflow-x: auto">
+
 | $t$ | $\beta_t$ (linear) | $\bar\alpha_t$ (linear) | SNR (linear) | $\bar\alpha_t$ (cosine) | SNR (cosine) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 0.000100 | 0.9999 | 9999 | 1.0000 | 24220 |
@@ -153,6 +202,8 @@ finite.</Sidenote>
 | 500 | 0.010040 | 0.0786 | 0.0853 | 0.4938 | 0.976 |
 | 750 | 0.015020 | 0.003351 | 0.00336 | 0.1443 | 0.169 |
 | 1000 | 0.020000 | 0.0000404 | 0.0000404 | ≈ 0 | ≈ 0 |
+
+</div>
 
 The linear schedule has destroyed almost everything by the middle: $\bar\alpha_t$ falls below
 $0.01$ at $t = 674$, so the last 327 of its 1000 steps operate on nearly pure noise. The cosine
@@ -207,12 +258,45 @@ reverse conditional is close to a Gaussian.** The likelihood term
 $q(\mathbf{x}_t \mid \mathbf{x}_{t-1})$ is a narrow Gaussian of width $\sqrt{\beta_t}$ in
 $\mathbf{x}_{t-1}$, and over such a short distance the smooth function $q(\mathbf{x}_{t-1})$
 looks like $\exp$ of a straight line. A Gaussian times $\exp$ of a linear function is a
-Gaussian with a shifted mean.<Sidenote>Precisely: expand $\log q(\mathbf{x}_{t-1})$ to first
-order around $\mathbf{x}_t$. The product is then a Gaussian of variance about $\beta_t$ whose
-mean is moved by about $\beta_t \nabla \log q(\mathbf{x}_t)$, which is where the score enters
-later. The error is of order $\beta_t^2$, so it vanishes as steps get small. Feller (1949)
-proved the continuous-time version; Sohl-Dickstein et al. cite it as the reason the reverse
-process can share the forward process's functional form.</Sidenote>
+Gaussian with a shifted mean.
+
+You can watch this happen. The data are two bumps, slightly noised, and we arrive at the noisy value
+$x_t$. Start with the large step, then make $\beta$ smaller:
+
+<ReverseStepLab beta={0.5} xt={0.2} title="A large step back is complicated, a small one is not" caption="Top: where points are before the step (dashed), and which of them could have been noised into x_t (purple). Bottom: the product of the two, normalized, is the true reverse step (blue). Orange is the Gaussian with the same mean and variance β. Data: two bumps at signal level ᾱ = 0.9." />
+
+With $\beta = 0.5$ the value could have come from either bump, and the true step has two peaks.
+One Gaussian cannot follow: it puts 32% of its probability in the wrong place. At $\beta = 0.1$
+this falls to 9%, and at $\beta = 0.01$ to 0.7%. This is why diffusion models need many steps.
+Also note that the two *means* agree at every $\beta$. That is no accident: for the right network
+the mean is always exact, and only the shape is approximated.<Sidenote>In one dimension, with the
+slope $s(x_t) = \frac{d}{dx_t}\ln q(x_t)$, the exact mean is
+$(x_t + \beta_t\, s)/\sqrt{1-\beta_t}$ and the exact variance is
+$\frac{\beta_t}{1-\beta_t}(1 + \beta_t\, s')$. The mean follows from the calculation in
+[The score](#the-score), applied to a single step, and the variance from differentiating once more.
+So the variance is $\beta_t$ plus a correction of order $\beta_t^2$. We checked both against
+numerical integration.</Sidenote>
+
+<details>
+<summary>The same argument in formulas</summary>
+
+Take one dimension. Near $x_t$, replace $\ln q(x_{t-1})$ by its tangent, with slope $s$. This drops
+terms of order $(x_{t-1} - x_t)^2$, which are small because $x_{t-1}$ is only about $\sqrt{\beta_t}$
+away from $x_t$. Everything that does not contain $x_{t-1}$ goes into the constant:
+
+$$
+\begin{aligned}
+\ln q(x_{t-1} \mid x_t) &= -\frac{(x_t - \sqrt{\alpha_t}\,x_{t-1})^2}{2\beta_t} + \ln q(x_{t-1}) + \text{const} && \text{Bayes' rule, take logs} \\
+&\approx -\frac{\alpha_t x_{t-1}^2 - 2\sqrt{\alpha_t}\,x_t x_{t-1}}{2\beta_t} + s\,x_{t-1} + \text{const} && \text{expand; tangent} \\
+&= -\frac{\alpha_t}{2\beta_t}\bigg[x_{t-1}^2 - 2x_{t-1}\Big(\frac{x_t}{\sqrt{\alpha_t}} + \frac{\beta_t s}{\alpha_t}\Big)\bigg] + \text{const} && \text{factor out } \tfrac{\alpha_t}{2\beta_t} \\
+&= -\frac{\alpha_t}{2\beta_t}\bigg[x_{t-1} - \Big(\frac{x_t}{\sqrt{\alpha_t}} + \frac{\beta_t s}{\alpha_t}\Big)\bigg]^2 + \text{const} && \text{complete the square.}
+\end{aligned}
+$$
+
+This is a Gaussian with variance $\beta_t/\alpha_t$, which is $\beta_t$ up to terms of order
+$\beta_t^2$, and with a mean that is moved from $x_t/\sqrt{\alpha_t}$ by about $\beta_t$ times the
+slope of $\ln q$.
+</details>
 
 So the model is a chain of Gaussians running backwards:
 
@@ -240,9 +324,21 @@ q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) \propto
 \underbrace{q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)}_{\mathcal{N}(\sqrt{\bar\alpha_{t-1}}\mathbf{x}_0,\ 1-\bar\alpha_{t-1})} .
 $$
 
-Both factors are Gaussian in $\mathbf{x}_{t-1}$, so the product is too. Collect the terms of
-the exponent that are quadratic in $\mathbf{x}_{t-1}$ to get the precision, and the linear ones
-to get the mean:
+Both factors are Gaussian in $\mathbf{x}_{t-1}$, so the product is too. Multiplying them adds the
+exponents. Sort the sum by powers of $\mathbf{x}_{t-1}$:
+
+$$
+\begin{aligned}
+&-\frac{\|\mathbf{x}_t - \sqrt{\alpha_t}\,\mathbf{x}_{t-1}\|^2}{2\beta_t} - \frac{\|\mathbf{x}_{t-1} - \sqrt{\bar\alpha_{t-1}}\,\mathbf{x}_0\|^2}{2(1-\bar\alpha_{t-1})} \\
+&\quad = -\frac12\underbrace{\bigg(\frac{\alpha_t}{\beta_t} + \frac{1}{1-\bar\alpha_{t-1}}\bigg)}_{1/\tilde\beta_t}\|\mathbf{x}_{t-1}\|^2 + \mathbf{x}_{t-1}^{\mathsf T}\underbrace{\bigg(\frac{\sqrt{\alpha_t}}{\beta_t}\mathbf{x}_t + \frac{\sqrt{\bar\alpha_{t-1}}}{1-\bar\alpha_{t-1}}\mathbf{x}_0\bigg)}_{\tilde{\boldsymbol{\mu}}_t/\tilde\beta_t} + \text{const}.
+\end{aligned}
+$$
+
+The names under the braces come from comparing with a Gaussian of mean
+$\tilde{\boldsymbol{\mu}}_t$ and variance $\tilde\beta_t$, whose exponent is
+$-\frac{1}{2\tilde\beta_t}\|\mathbf{x}_{t-1}\|^2 +
+\frac{1}{\tilde\beta_t}\mathbf{x}_{t-1}^{\mathsf T}\tilde{\boldsymbol{\mu}}_t + \text{const}$.
+First the variance:
 
 $$
 \frac{1}{\tilde\beta_t} = \frac{\alpha_t}{\beta_t} + \frac{1}{1-\bar\alpha_{t-1}}
@@ -250,7 +346,8 @@ $$
 = \frac{1-\bar\alpha_t}{\beta_t(1-\bar\alpha_{t-1})},
 $$
 
-using $\alpha_t - \alpha_t\bar\alpha_{t-1} + 1 - \alpha_t = 1 - \bar\alpha_t$. Then
+using $\alpha_t - \alpha_t\bar\alpha_{t-1} + 1 - \alpha_t = 1 - \bar\alpha_t$. Turn it over, and
+multiply the second brace by it to get the mean:
 
 $$
 \tilde\beta_t = \frac{1-\bar\alpha_{t-1}}{1-\bar\alpha_t}\,\beta_t,
@@ -259,12 +356,13 @@ $$
 $$
 \begin{aligned}
 \tilde{\boldsymbol{\mu}}_t(\mathbf{x}_t, \mathbf{x}_0) &= \tilde\beta_t\left(\frac{\sqrt{\alpha_t}}{\beta_t}\mathbf{x}_t + \frac{\sqrt{\bar\alpha_{t-1}}}{1-\bar\alpha_{t-1}}\mathbf{x}_0\right) \\
-&= \frac{\sqrt{\bar\alpha_{t-1}}\,\beta_t}{1-\bar\alpha_t}\,\mathbf{x}_0 + \frac{\sqrt{\alpha_t}\,(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\,\mathbf{x}_t .
+&= \frac{\sqrt{\bar\alpha_{t-1}}\,\beta_t}{1-\bar\alpha_t}\,\mathbf{x}_0 + \frac{\sqrt{\alpha_t}\,(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\,\mathbf{x}_t && \text{insert } \tilde\beta_t.
 \end{aligned}
 $$
 
 The mean is a weighted blend of where we are, $\mathbf{x}_t$, and where we came from,
-$\mathbf{x}_0$.<Sidenote>These are eqs. 6–7 of Ho et al.</Sidenote>
+$\mathbf{x}_0$.<Sidenote>These are eqs. 6–7 of Ho et al., and eqs. 20.15–20.17 of
+the book.</Sidenote>
 
 **Worked example.** Continue with $x_0 = 1$ and $x_{250} = 1.2758$. The script gives
 $\beta_{250} = 0.005060$, $\bar\alpha_{249} = 0.5268$ and $\bar\alpha_{250} = 0.5241$, so
@@ -280,12 +378,23 @@ $\tilde\beta = 0.005032$ is just below $\beta = 0.005060$. A Monte Carlo check a
 million forward pairs $(x_{249}, x_{250})$ started from $x_0 = 1$, the 6685 with $x_{250}$
 within $0.002$ of $1.2758$ have $x_{249}$ with mean $1.2733$ and variance $0.005040$.
 
-### Writing the mean in terms of the noise
+#### Writing the mean in terms of the noise
 
 During training we make $\mathbf{x}_t$ from $\mathbf{x}_0$ and a noise draw
 $\boldsymbol{\epsilon}$, so we can swap $\mathbf{x}_0$ for
-$(\mathbf{x}_t - \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon})/\sqrt{\bar\alpha_t}$. After
-simplifying, the posterior mean depends on $\mathbf{x}_t$ and the noise only:
+$(\mathbf{x}_t - \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon})/\sqrt{\bar\alpha_t}$. Since
+$\sqrt{\bar\alpha_t} = \sqrt{\alpha_t}\sqrt{\bar\alpha_{t-1}}$, the factor in front of
+$\mathbf{x}_0$ becomes $\frac{\beta_t}{\sqrt{\alpha_t}\,(1-\bar\alpha_t)}$:
+
+$$
+\begin{aligned}
+\tilde{\boldsymbol{\mu}}_t &= \frac{\beta_t\big(\mathbf{x}_t - \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon}\big)}{\sqrt{\alpha_t}\,(1-\bar\alpha_t)} + \frac{\sqrt{\alpha_t}\,(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\,\mathbf{x}_t && \text{insert } \mathbf{x}_0 \\
+&= \frac{\beta_t + \alpha_t(1-\bar\alpha_{t-1})}{\sqrt{\alpha_t}\,(1-\bar\alpha_t)}\,\mathbf{x}_t - \frac{\beta_t}{\sqrt{\alpha_t}\sqrt{1-\bar\alpha_t}}\,\boldsymbol{\epsilon} && \text{collect } \mathbf{x}_t \text{ and } \boldsymbol{\epsilon}.
+\end{aligned}
+$$
+
+The numerator of the first fraction is $1-\bar\alpha_t$ again, as in the variance above. It cancels,
+and the mean depends on $\mathbf{x}_t$ and the noise only:
 
 $$
 \tilde{\boldsymbol{\mu}}_t = \frac{1}{\sqrt{\alpha_t}}\left(\mathbf{x}_t - \frac{\beta_t}{\sqrt{1-\bar\alpha_t}}\,\boldsymbol{\epsilon}\right).
@@ -310,13 +419,19 @@ the same $\tilde\mu$ as before.
 We want parameters $\theta$ that make the data likely under the model, that is, large
 $\log p_\theta(\mathbf{x}_0)$. But $p_\theta(\mathbf{x}_0) = \int p_\theta(\mathbf{x}_{0:T})\,
 d\mathbf{x}_{1:T}$ integrates over every path, which we cannot compute. The standard fix, as in
-a variational autoencoder, is a lower bound. The forward process is a natural choice of
-"encoder" $q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)$, and Jensen's inequality gives the
-**evidence lower bound** (ELBO):
+a variational autoencoder, is a lower bound. For *any* distribution $q$ over the hidden variables,
 
 $$
-\log p_\theta(\mathbf{x}_0) \ \ge\ \mathbb{E}_{q}\!\left[\log \frac{p_\theta(\mathbf{x}_{0:T})}{q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)}\right]
-= \mathbb{E}_q\!\left[\log p(\mathbf{x}_T) + \sum_{t=1}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{q(\mathbf{x}_t \mid \mathbf{x}_{t-1})}\right].
+\log p_\theta(\mathbf{x}_0) = \mathbb{E}_{q}\!\left[\log \frac{p_\theta(\mathbf{x}_{0:T})}{q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)}\right] + D_{\mathrm{KL}}\big(q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)\,\|\,p_\theta(\mathbf{x}_{1:T} \mid \mathbf{x}_0)\big),
+$$
+
+which is proved [in an earlier post](/blog/continuous-latent-variables/#add-a-guess). A KL divergence
+is never negative, so the first term is at most $\log p_\theta(\mathbf{x}_0)$. It is the **evidence
+lower bound** (ELBO). A variational autoencoder trains $q$ as well. Here $q$ is simply the forward
+process, and only $p_\theta$ is trained. Insert both chains, which are products of their steps:
+
+$$
+\log p_\theta(\mathbf{x}_0) \ \ge\ \mathbb{E}_q\!\left[\log p(\mathbf{x}_T) + \sum_{t=1}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{q(\mathbf{x}_t \mid \mathbf{x}_{t-1})}\right].
 $$
 
 As written, every term involves a random $\mathbf{x}_t$ and $\mathbf{x}_{t-1}$, so a Monte Carlo
@@ -328,9 +443,22 @@ q(\mathbf{x}_t \mid \mathbf{x}_{t-1}) = q(\mathbf{x}_t \mid \mathbf{x}_{t-1}, \m
 = \frac{q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)\, q(\mathbf{x}_t \mid \mathbf{x}_0)}{q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)} .
 $$
 
-Substitute this for $t \ge 2$. The ratios $q(\mathbf{x}_t \mid \mathbf{x}_0) / q(\mathbf{x}_{t-1}
-\mid \mathbf{x}_0)$ telescope to $q(\mathbf{x}_T \mid \mathbf{x}_0) / q(\mathbf{x}_1 \mid
-\mathbf{x}_0)$, and the negative ELBO splits into three kinds of term:
+Substitute this for $t \ge 2$. Then the sum becomes
+
+$$
+\begin{aligned}
+\sum_{t=2}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{q(\mathbf{x}_t \mid \mathbf{x}_{t-1})}
+&= \sum_{t=2}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)} + \sum_{t=2}^{T} \log\frac{q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)}{q(\mathbf{x}_t \mid \mathbf{x}_0)} && \text{log of a product} \\
+&= \sum_{t=2}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)} + \log\frac{q(\mathbf{x}_1 \mid \mathbf{x}_0)}{q(\mathbf{x}_T \mid \mathbf{x}_0)} && \text{neighbours cancel.}
+\end{aligned}
+$$
+
+The $t = 1$ term of the ELBO was $\log p_\theta(\mathbf{x}_0 \mid \mathbf{x}_1) - \log
+q(\mathbf{x}_1 \mid \mathbf{x}_0)$, and its second part cancels too. What is left of
+$q(\mathbf{x}_T \mid \mathbf{x}_0)$ joins $\log p(\mathbf{x}_T)$. The expected logarithm of a ratio
+is a KL divergence, so the negative ELBO splits into three kinds of
+term:<Sidenote>The book (eq. 20.32) leaves out $L_T$, because it does not depend on the network. It
+calls the sum the consistency terms.</Sidenote>
 
 $$
 \begin{aligned}
@@ -342,11 +470,15 @@ $$
 
 Each term has a plain meaning.
 
+<div style="overflow-x: auto">
+
 | Term | What it measures | Depends on $\theta$? | Size here |
 | --- | --- | :---: | ---: |
 | $L_T$ | how far the fully noised data are from $\mathcal{N}(\mathbf{0}, \mathbf{I})$ | no | $2.0\times10^{-5}$ nats for $x_0 = 1$ |
 | $L_{t-1}$ | how well one model step matches the exact posterior step | yes | trained |
 | $L_0$ | how well the last step reconstructs the data | yes | trained (DDPM uses a discrete decoder for 8-bit pixels) |
+
+</div>
 
 The prior term is a constant: with $\bar\alpha_T = 4.04\times10^{-5}$, the KL between
 $\mathcal{N}(\sqrt{\bar\alpha_T}x_0, 1-\bar\alpha_T)$ and $\mathcal{N}(0,1)$ is
@@ -356,9 +488,16 @@ the exact step from the previous section and the model's step, which has a close
 
 ### From KL divergence to noise prediction
 
-Two Gaussians with the same covariance $\sigma_t^2\mathbf{I}$ (taking the model's variance as
-fixed) have KL divergence $\tfrac{1}{2\sigma_t^2}\|\tilde{\boldsymbol{\mu}} -
-\boldsymbol{\mu}_\theta\|^2$ plus a constant. Both means are written in the noise form of the
+The KL divergence between two Gaussians is derived in
+[Exercise 1 of the post on continuous latent variables](/blog/continuous-latent-variables/#exercises).
+For $D$ dimensions, means $\tilde{\boldsymbol{\mu}}_t$ and $\boldsymbol{\mu}_\theta$, and variances
+$\tilde\beta_t$ and $\sigma_t^2$ in every direction, it is
+
+$$
+\frac{\|\tilde{\boldsymbol{\mu}}_t - \boldsymbol{\mu}_\theta\|^2}{2\sigma_t^2} + \underbrace{\frac{D}{2}\bigg(\log\frac{\sigma_t^2}{\tilde\beta_t} + \frac{\tilde\beta_t}{\sigma_t^2} - 1\bigg)}_{\text{fixed by the schedule}} .
+$$
+
+Only the first part depends on the network. Both means are written in the noise form of the
 last section, so their difference is just the difference of the two noises:
 
 $$
@@ -373,18 +512,22 @@ $$
 
 The likelihood bound has turned into a regression: noise a data point, ask the network for
 the noise, and score it with a squared error. This is **denoising score matching** in
-disguise, as we will see shortly.<Sidenote>P. Vincent, "A Connection Between Score Matching
-and Denoising Autoencoders", *Neural Computation* 23(7), 2011, showed that this squared error
-on the noise is, up to scaling, score matching on the noised data.</Sidenote>
+disguise, as [we will see](#score-matching). The reconstruction term $L_0$ has the same form. With a
+Gaussian last step, it is the term for $t = 1$ ([Exercise 3](#exercises)), so one formula covers all
+steps.
 
-### The simple loss
+#### The simple loss
 
 The weights $\lambda_t$ vary a lot. With $\sigma_t^2 = \beta_t$,
 $\lambda_t = \beta_t / (2\alpha_t(1-\bar\alpha_t))$:
 
+<div style="overflow-x: auto">
+
 | $t$ | 1 | 2 | 10 | 250 | 500 | 1000 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | $\lambda_t$ | 0.500 | 0.273 | 0.0737 | 0.0053 | 0.0055 | 0.0102 |
+
+</div>
 
 The bound puts almost all its weight on the first few steps, where the noise is tiny and
 predicting it is hard but matters little for how a sample looks. Ho et al. dropped the weights
@@ -401,10 +544,11 @@ Table 2. Nichol and Dhariwal later learned $\sigma_t^2$ with a hybrid of $L_{\te
 and a small weight on the true bound, which improves likelihood without hurting
 samples.</Sidenote>
 
-### Training and sampling in code
+#### Training and sampling in code
 
 The whole method fits in a few lines. Training picks a random step, noises a batch in one
-jump with the closed form, and regresses the noise:
+jump with the closed form, and regresses the noise. Each time a data point comes up, it gets a new
+step and new noise, so the network never sees the same input twice:
 
 ```python
 def train_step(model, x0, alpha_bar, opt):
@@ -438,7 +582,8 @@ sequence. That asymmetry is the main practical weakness of diffusion models.
 
 ### The optimal denoiser
 
-A squared-error regression has a well-known minimiser: the conditional mean. For every
+A squared-error regression has a well-known minimiser: the conditional mean
+([proof](/blog/autoencoders/#what-does-the-best-network-compute)). For every
 $\mathbf{x}_t$ and $t$, the best possible network outputs
 
 $$
@@ -454,7 +599,7 @@ $\mathbf{x}_0$, and the best network can only predict their average. The leftove
 $\mathbb{E}\,\mathrm{Var}(\boldsymbol{\epsilon} \mid \mathbf{x}_t)$; for the 1-D bump data,
 averaged over $t$, it is about $0.226$.
 
-### Worked example: two points
+#### Example: two points
 
 Let the data be two equally likely points, $x_0 = +1$ or $x_0 = -1$. Given $x_t$, the
 posterior probability of each is proportional to its likelihood
@@ -494,15 +639,23 @@ curve to the steep one, committing to a point gradually.
 
 There is a second way to read the optimal network. The **score** of a distribution is the
 gradient of its log density, $\nabla_{\mathbf{x}} \log q(\mathbf{x})$: a vector field that
-points toward higher density. Differentiate
-$q(\mathbf{x}_t) = \int q(\mathbf{x}_t \mid \mathbf{x}_0)\, q(\mathbf{x}_0)\, d\mathbf{x}_0$
-and divide by $q(\mathbf{x}_t)$:
+points toward higher density. Think of arrows on a hiking map that always point uphill. The gradient
+is taken with respect to the *data*, not the network's weights. The score says everything about the
+shape of a density: if two densities have the same score everywhere, their logarithms differ by a
+constant, and since both integrate to 1, they are equal.
+
+To find the score of the noised data, differentiate
+$q(\mathbf{x}_t) = \int q(\mathbf{x}_t \mid \mathbf{x}_0)\, q(\mathbf{x}_0)\, d\mathbf{x}_0$:
 
 $$
-\nabla \log q(\mathbf{x}_t)
-= \mathbb{E}\big[\nabla_{\mathbf{x}_t} \log q(\mathbf{x}_t \mid \mathbf{x}_0) \,\big|\, \mathbf{x}_t\big]
-= \mathbb{E}\!\left[-\frac{\mathbf{x}_t - \sqrt{\bar\alpha_t}\,\mathbf{x}_0}{1-\bar\alpha_t} \,\middle|\, \mathbf{x}_t\right]
-= -\frac{\boldsymbol{\epsilon}^\star(\mathbf{x}_t, t)}{\sqrt{1-\bar\alpha_t}} .
+\begin{aligned}
+\nabla \log q(\mathbf{x}_t) &= \frac{\nabla q(\mathbf{x}_t)}{q(\mathbf{x}_t)}
+= \int \frac{\nabla_{\mathbf{x}_t} q(\mathbf{x}_t \mid \mathbf{x}_0)\, q(\mathbf{x}_0)}{q(\mathbf{x}_t)}\, d\mathbf{x}_0 && \text{chain rule for } \log \\
+&= \int \nabla_{\mathbf{x}_t} \log q(\mathbf{x}_t \mid \mathbf{x}_0)\, \frac{q(\mathbf{x}_t \mid \mathbf{x}_0)\, q(\mathbf{x}_0)}{q(\mathbf{x}_t)}\, d\mathbf{x}_0 && \nabla q = q\, \nabla \log q \\
+&= \mathbb{E}\big[\nabla_{\mathbf{x}_t} \log q(\mathbf{x}_t \mid \mathbf{x}_0) \,\big|\, \mathbf{x}_t\big] && \text{Bayes: the fraction is } q(\mathbf{x}_0 \mid \mathbf{x}_t) \\
+&= \mathbb{E}\!\left[-\frac{\mathbf{x}_t - \sqrt{\bar\alpha_t}\,\mathbf{x}_0}{1-\bar\alpha_t} \,\middle|\, \mathbf{x}_t\right] && \text{derivative of a Gaussian's exponent} \\
+&= -\frac{\boldsymbol{\epsilon}^\star(\mathbf{x}_t, t)}{\sqrt{1-\bar\alpha_t}} && \mathbf{x}_t - \sqrt{\bar\alpha_t}\,\mathbf{x}_0 = \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon}.
+\end{aligned}
 $$
 
 So the optimal noise prediction is the score of the noised data, scaled by
@@ -518,17 +671,20 @@ $t = 250$, $x_t = 0.3$, the score is $0.0133/0.6899 = 0.0193$.
 This explains the reverse step. Plug $\boldsymbol{\epsilon}^\star = -\sqrt{1-\bar\alpha_t}\,
 \nabla\log q$ into the DDPM mean: $\boldsymbol{\mu} = (\mathbf{x}_t + \beta_t \nabla \log
 q(\mathbf{x}_t))/\sqrt{\alpha_t}$. Each step climbs the score by $\beta_t$, undoes the shrink
-and adds noise of variance $\beta_t$: it is a step of Langevin dynamics, the sampler of the
-[sampling post](/blog/sampling-methods/), on a target that changes slowly from
-$\mathcal{N}(\mathbf{0}, \mathbf{I})$ to the data.
+and adds noise of variance $\beta_t$. So it goes uphill, but not straight to the top. This is close to
+Langevin dynamics, the sampler of the [sampling post](/blog/sampling-methods/#langevin-dynamics), on
+a target that changes slowly from $\mathcal{N}(\mathbf{0}, \mathbf{I})$ to the data. We will see the
+exact relation in [continuous time](#from-steps-to-continuous-time).
 
-### A trained network against the exact answer
+#### A trained network against the exact answer
 
 Does a real network learn this? A small multilayer perceptron (input $(x_t, t/T)$, three hidden
 layers of 128 SiLU units) was trained on the 1-D bump data with $L_{\text{simple}}$: 20,000 Adam
 steps with batch 512 and a cosine-decayed learning rate from $10^{-3}$. Its final loss is
 $0.2257$, against $0.2266$ for the exact denoiser (both Monte Carlo estimates, so the gap is
 noise). Converting its noise output to $\hat x_0$:
+
+<div style="overflow-x: auto">
 
 | $t$ | $x_t$ | network $\hat x_0$ | exact $\hat x_0$ |
 | ---: | ---: | ---: | ---: |
@@ -542,10 +698,107 @@ noise). Converting its noise output to $\hat x_0$:
 | 500 | 0.0 | 0.126 | 0.127 |
 | 500 | 1.0 | 0.486 | 0.467 |
 
+</div>
+
 The network matches the exact denoiser to about $0.02$ everywhere except at $t = 50$,
 $x_t = 0$. That point lies between the two bumps at low noise, a place training examples
 almost never land, so the network has little data there. This is a general pattern: a
 diffusion model is accurate where the noised data are dense and guesses elsewhere.
+
+### Score matching
+
+The same models were found a second time, on a different road (Song and Ermon, 2019). It starts from
+the score alone. Suppose a network $\mathbf{s}_\theta(\mathbf{x})$ should learn the score of the data
+density $p(\mathbf{x})$. The obvious loss is
+
+$$
+J(\theta) = \tfrac12\,\mathbb{E}_{p(\mathbf{x})}\big\|\mathbf{s}_\theta(\mathbf{x}) - \nabla\log p(\mathbf{x})\big\|^2 .
+$$
+
+This is called **score matching** (Hyvärinen, 2005).<Sidenote>A network with $D$ inputs and $D$
+outputs need not be the gradient of anything. One could instead let it output one number
+$\phi(\mathbf{x})$ and use $\nabla\phi$ as the score. That needs a backward pass for each score, and
+a second one to train, so most models take the direct way.</Sidenote> It has a great advantage: the
+score does not change if we multiply the density by a constant, so the network never has to care about
+normalization. But we do not know $\nabla\log p$. We only have samples, and a finite set of points has
+no slope.
+
+**Add noise, and the problem goes away.** Smear out every data point with Gaussian noise,
+$q_\sigma(\mathbf{z}) = \int q_\sigma(\mathbf{z} \mid \mathbf{x})\,p(\mathbf{x})\,d\mathbf{x}$ with
+$q_\sigma(\mathbf{z} \mid \mathbf{x}) = \mathcal{N}(\mathbf{z};\, \mathbf{x}, \sigma^2\mathbf{I})$, and learn
+the score of $q_\sigma$ instead. We still do not know it. But Vincent (2011) showed that we may
+replace it by the score of the noise, which we do know:
+
+$$
+\tfrac12\,\mathbb{E}_{\mathbf{z}}\big\|\mathbf{s}_\theta(\mathbf{z}) - \nabla\log q_\sigma(\mathbf{z})\big\|^2
+= \tfrac12\,\mathbb{E}_{\mathbf{x}, \mathbf{z}}\big\|\mathbf{s}_\theta(\mathbf{z}) - \nabla_{\mathbf{z}}\log q_\sigma(\mathbf{z} \mid \mathbf{x})\big\|^2 + \text{const}.
+$$
+
+**Proof.** Expand both squares. The terms $\|\mathbf{s}_\theta(\mathbf{z})\|^2$ have the same average,
+because $\mathbf{z}$ has the same distribution on both sides. The terms without $\mathbf{s}_\theta$ go
+into the constant. Only the cross terms remain:
+
+$$
+\begin{aligned}
+\mathbb{E}_{\mathbf{z}}\big[\mathbf{s}_\theta(\mathbf{z})^{\mathsf T}\nabla\log q_\sigma(\mathbf{z})\big]
+&= \int \mathbf{s}_\theta(\mathbf{z})^{\mathsf T}\,\nabla q_\sigma(\mathbf{z})\,d\mathbf{z} && q\,\nabla\log q = \nabla q \\
+&= \iint \mathbf{s}_\theta(\mathbf{z})^{\mathsf T}\,\nabla_{\mathbf{z}} q_\sigma(\mathbf{z} \mid \mathbf{x})\,p(\mathbf{x})\,d\mathbf{x}\,d\mathbf{z} && \text{definition of } q_\sigma(\mathbf{z}) \\
+&= \mathbb{E}_{\mathbf{x}, \mathbf{z}}\big[\mathbf{s}_\theta(\mathbf{z})^{\mathsf T}\nabla_{\mathbf{z}}\log q_\sigma(\mathbf{z} \mid \mathbf{x})\big] && \nabla q = q\,\nabla\log q \text{ again.} \quad \blacksquare
+\end{aligned}
+$$
+
+With $\mathbf{z} = \mathbf{x} + \sigma\boldsymbol{\epsilon}$, the known score is
+$-(\mathbf{z} - \mathbf{x})/\sigma^2 = -\boldsymbol{\epsilon}/\sigma$. So the network must predict the
+noise, up to a factor. This **denoising score matching** is the loss of the previous section. The two
+roads have met.
+
+<details>
+<summary>Another way out: integrate by parts</summary>
+
+Hyvärinen's own solution adds no noise. In one dimension, expand the square in $J$. The term without
+$s_\theta$ is constant, and $p\,\frac{d}{dx}\log p = p'$:
+
+$$
+\begin{aligned}
+J(\theta) &= \tfrac12\int s_\theta(x)^2\,p(x)\,dx - \int s_\theta(x)\,p'(x)\,dx + \text{const} && \text{expand} \\
+&= \tfrac12\int s_\theta(x)^2\,p(x)\,dx + \int s_\theta'(x)\,p(x)\,dx + \text{const} && \text{by parts; } s_\theta\,p \to 0 \text{ for } x \to \pm\infty \\
+&= \mathbb{E}_{p(x)}\big[\tfrac12 s_\theta(x)^2 + s_\theta'(x)\big] + \text{const}.
+\end{aligned}
+$$
+
+The unknown score is gone, and the average can be taken over data. In $D$ dimensions, $s_\theta'$
+becomes the sum of the $D$ derivatives $\partial s_i/\partial x_i$. Each needs its own backward pass,
+which is too slow for pictures.
+</details>
+
+#### Why one noise level is not enough
+
+Which $\sigma$ should we choose? With a tiny $\sigma$, we stay close to the data, but sampling along the
+learned score fails for three reasons:
+
+- **Thin data.** Pictures fill only a thin sheet in the space of all pixel values. Off the sheet the
+  density is zero, and its logarithm has no gradient.
+- **Empty regions.** The loss is an average over data. Where data are rare, the network is not
+  corrected, and its arrows are wrong. But a sampler starts exactly there.
+- **Lost proportions.** Even the exact score does not know how much probability each separate cluster has
+  ([Exercise 4](#exercises)).
+
+The third one is easy to see. Put 20% of the probability near $-2$ and 80% near $+2$. Start 20,000
+Langevin chains in the middle and give them the exact score:
+
+<DataPlot {...langevinPlot} hover={false} title="The right places, the wrong amounts" caption="Plain Langevin sampling puts half of the chains into each bump. With a noise level that falls in 12 stages from 4 to 0.05, 22% arrive on the left. Both use 1,200 steps and exact scores." />
+
+Each chain runs to the nearest bump and never leaves it. With a *large* $\sigma$ all three problems
+disappear, because the noise fills the gaps. But then we sample blurred data. The solution is to use both:
+train one network $\mathbf{s}_\theta(\mathbf{z}, \sigma)$ for a whole ladder of noise levels, $\sigma_1 <
+\dots < \sigma_L$. The network is told the level, and the loss is a weighted sum over all levels. To
+sample, take some Langevin steps at the largest noise, then at the next smaller one, and so on. This is
+**annealed Langevin dynamics**. While the noise is large, chains can still cross from side to side, so
+the amounts come out nearly right.<Sidenote>With more steps per level, the share on the left approaches
+20%. The book covers this in Section 20.3.3.</Sidenote>
+
+This is a diffusion model in all but name: many noise levels, one network that is told the level, and a
+sampler that goes from noise to data.
 
 ## Sampling
 
@@ -588,6 +841,11 @@ Ermon, "Denoising Diffusion Implicit Models", ICLR 2021,
 predict the clean point, then re-noise it to level $s$, reusing the predicted noise direction
 for most of the noise and fresh noise $\mathbf{z}$ for the rest.
 
+Why are the marginals unchanged? Suppose the predictions were the true $\mathbf{x}_0$ and
+$\boldsymbol{\epsilon}$. Given $\mathbf{x}_0$, the last two terms are independent Gaussians, so their
+variances add up to $(1-\bar\alpha_s-\sigma^2) + \sigma^2 = 1-\bar\alpha_s$. That is
+$q(\mathbf{x}_s \mid \mathbf{x}_0)$, whatever $\sigma$ is.
+
 - **$\eta = 1$** with $s = t - 1$ gives $\sigma^2 = \tilde\beta_t$ and exactly the DDPM step with
   variance $\tilde\beta_t$ (the script checks the means agree to $10^{-14}$ at $t = 2$, $250$
   and $999$).
@@ -610,7 +868,7 @@ data mean); as $t$ falls they spread to the moons and the particles follow.
 	caption="800 particles from N(0, I) (seed 7), 100 sampling steps by default. Arrows: 0.4 (√ᾱ_t E[x₀ | x_t] − x_t) = 0.4 (1 − ᾱ_t) ∇ log q(x_t), capped in length. Switch to forward to see the data noised with the closed form, or cut the steps to 5 or 1 to see the sampler fail."
 />
 
-### How many steps?
+#### How many steps?
 
 Cutting the steps makes each jump large, and large jumps break the assumption the reverse step
 rests on. Each step replaces "all clean points that could have produced $\mathbf{x}_t$" by
@@ -622,6 +880,8 @@ is $\hat{\mathbf{x}}_0(\mathbf{x}_T)$, which is about the data mean: the blurry 
 
 The table gives the final samples of the two figures for several step counts.
 
+<div style="overflow-x: auto">
+
 | Steps | DDPM sd (1-D) | DDIM sd (1-D) | DDPM on the moons | DDIM on the moons |
 | ---: | ---: | ---: | ---: | ---: |
 | 1000 | 1.106 | 1.120 | 99.3% | 99.5% |
@@ -631,6 +891,8 @@ The table gives the final samples of the two figures for several step counts.
 | 1 | 0.008 | 0.008 | 0.0% | 0.0% |
 | data | 1.114 | 1.114 | 99.1% | 99.1% |
 
+</div>
+
 "On the moons" is the fraction of 800 samples within three standard deviations of a mixture
 centre; 1-D runs use 2000 samples. At 100 steps both samplers are as good as at 1000, a
 tenfold saving. At 20 steps the moons are still recognisable; at 5 they are not.
@@ -639,6 +901,172 @@ DDIM is only slightly better than DDPM here, because the figures use the exact d
 a trained network, the deterministic sampler is reported to hold quality far better at 10 to
 50 steps (DDIM's Table 1 on CIFAR-10 and CelebA), and later ODE solvers and distillation push
 the count lower still.
+
+### From steps to continuous time
+
+We can also go the other way: more and smaller steps, until time is continuous. Let a step take the time
+$\Delta$ and write $\beta_t = \beta(t)\,\Delta$, so that smaller steps add less noise. For small $u$,
+$\sqrt{1-u} = 1 - \tfrac12u + O(u^2)$. Then one forward step is
+
+$$
+\begin{aligned}
+\mathbf{x}(t + \Delta) &= \sqrt{1-\beta(t)\Delta}\;\mathbf{x}(t) + \sqrt{\beta(t)\Delta}\;\boldsymbol{\epsilon} && \text{one noising step} \\
+&\approx \mathbf{x}(t) - \tfrac12\beta(t)\,\mathbf{x}(t)\,\Delta + \sqrt{\beta(t)}\,\sqrt\Delta\;\boldsymbol{\epsilon} && \text{drop } O(\Delta^2).
+\end{aligned}
+$$
+
+There are $1/\Delta$ steps per unit of time, so the dropped parts add up to $O(\Delta)$ and vanish in the
+limit. What remains is a **stochastic differential equation** (SDE), a rule for motion with a steady push
+and a random shake:
+
+$$
+d\mathbf{x} = \underbrace{\mathbf{f}(\mathbf{x}, t)\,dt}_{\text{push: drift}} + \underbrace{g(t)\,d\mathbf{w}}_{\text{shake: diffusion}}, \qquad \mathbf{f} = -\tfrac12\beta(t)\,\mathbf{x}, \quad g = \sqrt{\beta(t)},
+$$
+
+where $d\mathbf{w}$ stands for independent Gaussian noise of variance $dt$. Do the same with the reverse
+step, written with the score $\mathbf{s} = \nabla\log q(\mathbf{x}, t)$:
+
+$$
+\begin{aligned}
+\mathbf{x}(t - \Delta) &= \frac{\mathbf{x}(t) + \beta(t)\Delta\,\mathbf{s}}{\sqrt{1-\beta(t)\Delta}} + \sqrt{\beta(t)\Delta}\;\mathbf{z} && \text{DDPM step} \\
+&\approx \mathbf{x}(t) + \big[\tfrac12\beta(t)\,\mathbf{x}(t) + \beta(t)\,\mathbf{s}\big]\Delta + \sqrt{\beta(t)\Delta}\;\mathbf{z} && \tfrac{1}{\sqrt{1-u}} = 1 + \tfrac12u + O(u^2) .
+\end{aligned}
+$$
+
+In terms of $\mathbf{f}$ and $g$, the bracket is $-\mathbf{f} + g^2\mathbf{s}$. This is the **reverse SDE**
+$d\mathbf{x} = [\mathbf{f} - g^2\,\mathbf{s}]\,dt + g\,d\mathbf{w}$, solved with time running backwards. It holds for
+other choices of $\mathbf{f}$ and $g$ too (Anderson, 1982; Song and others, 2021). Annealed Langevin
+sampling belongs to a model with $\mathbf{f} = \mathbf{0}$, which only adds noise and never shrinks.
+
+**Take out the shake.** Is the randomness needed at all? Surprisingly, no. The densities
+$q(\mathbf{x}, t)$ are exactly the same if every point follows the ordinary differential equation
+
+$$
+\frac{d\mathbf{x}}{dt} = \mathbf{f}(\mathbf{x}, t) - \tfrac12 g(t)^2\,\nabla\log q(\mathbf{x}, t).
+$$
+
+This is the **probability-flow ODE**. To see why it works in one dimension, start from the
+**Fokker–Planck equation**, the standard rule for how a density moves under an SDE:<Sidenote>The first term
+moves probability along with the push. The second spreads it out like heat. The equation follows from
+expanding one small step to first order in $\Delta$; see Song and others (2021), appendix
+D.1.</Sidenote>
+
+$$
+\begin{aligned}
+\frac{\partial q}{\partial t} &= -\frac{\partial}{\partial x}\big[f q\big] + \frac{g^2}{2}\,\frac{\partial^2 q}{\partial x^2} && \text{Fokker–Planck} \\
+&= -\frac{\partial}{\partial x}\bigg[f q - \frac{g^2}{2}\,\frac{\partial q}{\partial x}\bigg] && g \text{ does not depend on } x \\
+&= -\frac{\partial}{\partial x}\bigg[\Big(f - \frac{g^2}{2}\,\frac{\partial \log q}{\partial x}\Big)\,q\bigg] && \frac{\partial q}{\partial x} = q\,\frac{\partial\log q}{\partial x} .
+\end{aligned}
+$$
+
+The last line is the Fokker–Planck equation of a motion *without* shake, and with the push of the ODE. So both
+motions carry the same density. Compare the paths with those of the figure above:
+
+<DiffusionTimeline
+	mode="reverse"
+	eta={0}
+	steps={100}
+	title="The same densities without randomness"
+	caption="DDIM with 100 steps, which follows the probability-flow ODE. Time runs from right to left. The paths are smooth and do not cross, but the histogram agrees with the exact density at every step. Switch to DDPM to see the jagged paths of the SDE."
+/>
+
+DDIM with $\eta = 0$ is a way to solve this ODE in steps.<Sidenote>Replace $\bar\alpha_s$ in the DDIM update
+by $\bar\alpha(t - \Delta)$, with $\bar\alpha' = -\beta\bar\alpha$. To first order, $\mathbf{x}$ changes by
+$\tfrac12\beta\big(\mathbf{x} - \hat{\boldsymbol{\epsilon}}/\sqrt{1-\bar\alpha}\big)\Delta = \tfrac12\beta(\mathbf{x} +
+\mathbf{s})\Delta$. This is the ODE, run backwards.</Sidenote> Three things follow:
+
+- **Fewer steps.** Smooth paths can be followed with long steps, and there are good solvers that choose the
+  step size themselves.
+- **Exact likelihoods.** The ODE is a [continuous normalizing flow](/blog/normalizing-flows/#continuous-flows), so
+  the density can be [computed along the way](/blog/normalizing-flows/#the-density-along-the-way). For our two
+  bumps at $x_0 = 1$, the ODE gives $\ln p = -0.2262$, and the exact value is
+  $-0.2258$.<Sidenote>Solved with SciPy's adaptive solver for $\beta(t) = 0.1 + 19.9\,t$ on $0 \le t \le 1$, the
+  continuous version of the linear schedule. The small difference remains because the density at $t = 1$ is not
+  exactly $\mathcal{N}(0, 1)$.</Sidenote>
+- **The role of Langevin.** A DDPM step is the ODE step $\tfrac12\beta(\mathbf{x} + \mathbf{s})\Delta$ plus
+  $\tfrac12\beta\,\mathbf{s}\,\Delta + \sqrt{\beta\Delta}\,\mathbf{z}$. The second part is exactly a Langevin step
+  with step size $\eta = \tfrac12\beta\Delta$. The ODE follows the moving density, and the Langevin part keeps
+  correcting small errors.
+
+## Guidance
+
+#### Steering with a classifier
+
+So far the model makes *some* picture. Usually we want a particular kind: a cat, or whatever a sentence
+describes. Call this condition $c$. The simplest way is to give $c$ to the network as an extra input, and to
+train on pairs $(\mathbf{x}_0, c)$. This works, but the network may pay too little attention to $c$. We want a
+knob that says how strictly $c$ must be obeyed. Turning it is called **guidance**.
+
+Take logarithms in Bayes' rule, $q(\mathbf{x} \mid c) = q(c \mid \mathbf{x})\,q(\mathbf{x})/q(c)$, and then the
+gradient with respect to $\mathbf{x}$. The term $\log q(c)$ does not contain $\mathbf{x}$, so it drops out:
+
+$$
+\nabla\log q(\mathbf{x} \mid c) = \nabla\log q(\mathbf{x}) + \nabla\log q(c \mid \mathbf{x}).
+$$
+
+The first arrow points to realistic pictures, and the second to pictures that a classifier recognizes as $c$.
+**Classifier guidance** (Dhariwal and Nichol, 2021) multiplies the second arrow by a **guidance scale**
+$\lambda$:
+
+$$
+\mathbf{s}_\lambda = \nabla\log q(\mathbf{x}) + \lambda\,\nabla\log q(c \mid \mathbf{x}).
+$$
+
+With $\lambda = 0$ the condition is ignored, $\lambda = 1$ is the plain conditional model, and $\lambda > 1$
+exaggerates. The drawback is that it needs a classifier that also works on very noisy pictures. Ordinary
+classifiers do not, so an extra one must be trained.
+
+#### Steering without a classifier
+
+Solve Bayes' rule for the classifier's arrow and insert it. This removes the classifier:
+
+$$
+\begin{aligned}
+\mathbf{s}_\lambda &= \nabla\log q(\mathbf{x}) + \lambda\big[\nabla\log q(\mathbf{x} \mid c) - \nabla\log q(\mathbf{x})\big] && \text{insert } \nabla\log q(c \mid \mathbf{x}) \\
+&= \lambda\,\nabla\log q(\mathbf{x} \mid c) + (1-\lambda)\,\nabla\log q(\mathbf{x}) && \text{collect.}
+\end{aligned}
+$$
+
+For $\lambda > 1$ the second weight is negative: go towards pictures with $c$, and *away* from pictures in
+general. Since the score is the noise prediction times $-1/\sqrt{1-\bar\alpha_t}$, the same formula holds for
+noise predictions. We need two of them, but one network is enough. During training, replace $c$ by an empty
+condition in 10 to 20% of the cases. This is **classifier-free guidance** (Ho and Salimans, 2022), used by
+nearly all text-to-image models.<Sidenote>Conventions differ. Ho and Salimans write
+$(1+w)\,\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, c) - w\,\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$, so
+$w = \lambda - 1$.</Sidenote>
+
+Here is a toy case with exact scores. The wanted class has two blobs. One stands alone, the other overlaps
+the other class. Turn the knob:
+
+<GuidanceLab scale={1} title="Turning up the guidance" caption="Circles: one and two standard deviations of each blob of data. 600 samples from DDIM with 60 steps, always from the same starting noise, so you can follow how each sample moves with λ." />
+
+<div style="overflow-x: auto">
+
+| $\lambda$ | classifier's $p(c \mid \mathbf{x})$ | samples in the overlapping blob | spread |
+| ---: | ---: | ---: | ---: |
+| 0 | 0.49 | 78% | 1.10 |
+| 1 | 0.87 | 50% | 1.01 |
+| 2 | 0.97 | 31% | 0.90 |
+| 3 | 0.99 | 14% | 0.71 |
+| 5 | 1.00 | 2% | 0.39 |
+
+</div>
+
+At $\lambda = 1$ both blobs get their fair half. As $\lambda$ grows, the samples fit the class better and better.
+But they leave the blob that could be confused with the other class, although half of the wanted data are
+there. Guidance buys clear examples and pays with variety. At $\lambda = 5$ the samples even crowd more tightly
+than the remaining blob itself.<Sidenote>It is often said that guidance samples from a density proportional to
+$q(\mathbf{x})\,q(c \mid \mathbf{x})^\lambda$. That is true of the arrows at each single noise level, but not of the
+final samples. For $\lambda = 3$, this density would leave 37% in the overlapping blob, not 14%.</Sidenote>
+
+#### What the condition can be
+
+- **Text.** A language model turns the prompt into vectors, and the denoising network reads them with
+  [cross-attention](/blog/transformers-attention/#translating).
+- **A small picture.** Given a low-resolution picture, the model produces a large one that fits it. This is
+  **super-resolution**. There are many correct answers, which is why a generative model suits the task. Such
+  models can be chained, for example from $64 \times 64$ to $256 \times 256$ to $1024 \times 1024$ pixels.
+- **A picture with a hole.** The model fills in the missing part, which is called **inpainting**.
 
 ## Practical considerations
 
@@ -658,21 +1086,18 @@ Transformers", ICCV 2023, [arXiv:2212.09748](https://arxiv.org/abs/2212.09748).<
 network serves every $t$, which is why the time input matters: it tells the network which of
 the curves in the two-point figure to be.
 
-**Conditioning and guidance.** To generate from a prompt $c$, give $c$ to the network as an
-extra input. **Classifier-free guidance** trains one network both with $c$ and with $c$
-dropped (an empty prompt), then samples with an extrapolated noise prediction
-$\tilde{\boldsymbol{\epsilon}} = (1+w)\,\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, c) -
-w\,\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$. Because the noise prediction is a scaled
-score, this sharpens the distribution toward samples that fit $c$, at the cost of
-diversity.<Sidenote>J. Ho and T. Salimans, "Classifier-Free Diffusion Guidance", 2022,
-[arXiv:2207.12598](https://arxiv.org/abs/2207.12598). With $w$ the guidance weight, the
-implied score is that of $q(\mathbf{x}_t \mid c)^{1+w} / q(\mathbf{x}_t)^{w}$.</Sidenote>
-
 **Latent diffusion.** Running diffusion on a 512×512×3 image is costly. Latent diffusion first
 compresses images with an autoencoder (Stable Diffusion v1 maps 512×512 images to 64×64×4
 latents), runs the diffusion model in that latent space and decodes at the
 end.<Sidenote>R. Rombach et al., "High-Resolution Image Synthesis with Latent Diffusion Models",
 CVPR 2022, [arXiv:2112.10752](https://arxiv.org/abs/2112.10752).</Sidenote>
+
+**Data that are not continuous.** Gaussian noise makes no sense for words or types of atoms. There, a
+noising step replaces symbols by random ones or by a mask, and the network learns to restore
+them.<Sidenote>J. Austin et al., "Structured Denoising Diffusion Models in Discrete State-Spaces", NeurIPS
+2021, [arXiv:2107.03006](https://arxiv.org/abs/2107.03006). The
+[post on latent variable models](/blog/latent-variable-models/#where-the-bounds-show-up-in-the-papers)
+looks at LLaDA, a language model of this kind.</Sidenote>
 
 **Memorisation.** The optimal denoiser for a finite training set treats that set as the data
 distribution, so sampling with it would only reproduce training examples. Real networks
@@ -682,24 +1107,252 @@ et al., "Generalization in Diffusion Models Arises from Geometry-Adaptive Harmon
 Representations", ICLR 2024, [arXiv:2310.02557](https://arxiv.org/abs/2310.02557). This
 post's figures avoid the issue by using smooth mixtures, not a finite set of points.</Sidenote>
 
+## Worked example
+
+**Three steps of noise.** Take the single number $x_0 = 2$ and three very large steps, chosen so that the
+square roots are simple: $\beta = (0.19,\ 0.36,\ 0.75)$. Then $\alpha = 1 - \beta = (0.81,\ 0.64,\ 0.25)$ with the
+roots $0.9$, $0.8$ and $0.5$. Suppose the random draws are $\epsilon_1 = 0.5$, $\epsilon_2 = -1$ and
+$\epsilon_3 = 0.8$:
+
+$$
+\begin{aligned}
+x_1 &= 0.9 \cdot 2 + \sqrt{0.19}\cdot 0.5 = 1.8 + 0.2179 = 2.0179 \\
+x_2 &= 0.8 \cdot 2.0179 + 0.6\cdot(-1) = 1.6144 - 0.6 = 1.0144 \\
+x_3 &= 0.5 \cdot 1.0144 + \sqrt{0.75}\cdot 0.8 = 0.5072 + 0.6928 = 1.2000 .
+\end{aligned}
+$$
+
+**In one jump.** The running products of $\alpha$ say how much of the signal is left:
+
+<div style="overflow-x: auto">
+
+| $t$ | $\bar\alpha_t$ | signal $\sqrt{\bar\alpha_t}$ | noise variance $1-\bar\alpha_t$ | $x_t$ |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 1 | 0 | 2 |
+| 1 | 0.81 | 0.9 | 0.19 | 2.0179 |
+| 2 | 0.5184 | 0.72 | 0.4816 | 1.0144 |
+| 3 | 0.1296 | 0.36 | 0.8704 | 1.2000 |
+
+</div>
+
+So $x_3 \sim \mathcal{N}(0.72,\ 0.8704)$. A simulation with a million chains gives the mean $0.719$ and the variance
+$0.869$. In our chain, the three portions of noise arrive at $t = 3$ shrunk by the later steps:
+$0.8\cdot 0.5\cdot 0.2179 - 0.5\cdot 0.6 + 0.6928 = 0.4800$. Divide by $\sqrt{0.8704} = 0.9330$, and the total noise is
+$\epsilon = 0.5145$. Check: $0.36 \cdot 2 + 0.9330\cdot 0.5145 = 0.72 + 0.48 = 1.2$.
+
+**One step back, if $x_0$ is known.** The weights of $x_0$ and $x_3$ in $\tilde\mu_3$ are
+
+$$
+\frac{\sqrt{\bar\alpha_2}\,\beta_3}{1-\bar\alpha_3} = \frac{0.72\cdot 0.75}{0.8704} = 0.6204, \qquad
+\frac{\sqrt{\alpha_3}\,(1-\bar\alpha_2)}{1-\bar\alpha_3} = \frac{0.5\cdot 0.4816}{0.8704} = 0.2767,
+$$
+
+so $\tilde\mu_3 = 0.6204\cdot 2 + 0.2767\cdot 1.2 = 1.5728$, with variance
+$\tilde\beta_3 = \frac{0.4816}{0.8704}\cdot 0.75 = 0.4150$. The noise form gives the same:
+
+$$
+\tilde\mu_3 = \frac{1}{0.5}\Big(1.2 - \frac{0.75}{0.9330}\cdot 0.5145\Big) = 2\,(1.2 - 0.4136) = 1.5728 .
+$$
+
+The true $x_2 = 1.0144$ lies $0.87$ standard deviations below this mean, which is nothing unusual.
+
+**What can a network know?** It sees only $x_3 = 1.2$. Suppose the data are $+2$ or $-2$, equally likely. As in
+[the two-point example](#example-two-points), the best guess for $x_0$ is a hyperbolic tangent:
+
+$$
+\hat x_0 = 2\tanh\!\Big(\frac{2\cdot 0.36\cdot 1.2}{0.8704}\Big) = 2\tanh(0.9926) = 1.517, \qquad
+\hat\epsilon = \frac{1.2 - 0.36\cdot 1.517}{0.9330} = 0.7009 .
+$$
+
+It believes in $+2$ with probability $0.88$, so it guesses a little low, and blames the noise for more than its
+share. Its step back goes to $\mu = 2\,(1.2 - 0.8039\cdot 0.7009) = 1.2731$.
+
+**The loss.** Two ways to compute the same number, with $\sigma_3^2 = \beta_3$:
+
+$$
+\begin{aligned}
+\frac{(\tilde\mu_3 - \mu)^2}{2\beta_3} &= \frac{(1.5728 - 1.2731)^2}{1.5} = 0.0599 && \text{as an error of the mean} \\
+\lambda_3\,(\hat\epsilon - \epsilon)^2 &= 1.7233\cdot(0.7009 - 0.5145)^2 = 0.0599 && \text{as an error of the noise,}
+\end{aligned}
+$$
+
+where $\lambda_3 = \frac{\beta_3}{2\alpha_3(1-\bar\alpha_3)} = \frac{0.75}{2\cdot 0.25\cdot 0.8704} = 1.7233$. The simple loss
+would leave out this factor, and use $0.0347$. This loss is not a mistake of the network. No network can do better
+on average, because nobody can tell from $x_3$ alone what $x_0$ was.
+
+## Exercises
+
+**Exercise 1.** The data have any mean $m_0$ and variance $v_0$ (in one dimension). Show that every noising step
+brings the mean closer to 0 and the variance closer to 1. When does the variance stay the same? Then take the steps
+of the worked example, and data with $m_0 = 2$ and $v_0 = 4$.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (the mean).** Averages are linear and the noise has mean 0, so $m_t = \sqrt{1-\beta_t}\,m_{t-1}$. The factor
+lies between 0 and 1, so the mean shrinks towards 0.
+
+**Step 2 (the variance).** The noise is independent of $x_{t-1}$, so the variances add up, and a factor $a$ multiplies a
+variance by $a^2$:
+
+$$
+\begin{aligned}
+v_t &= (1-\beta_t)\,v_{t-1} + \beta_t && \text{variances add} \\
+v_t - 1 &= (1-\beta_t)\,(v_{t-1} - 1) && \text{subtract 1, factor.}
+\end{aligned}
+$$
+
+So the distance from 1 shrinks by the factor $1-\beta_t$. It stays the same only if it is 0, that is, for $v_{t-1} = 1$.
+If in addition $m_{t-1} = 0$, nothing changes any more: $\mathcal{N}(0, 1)$ stays $\mathcal{N}(0, 1)$.
+
+**Step 3 (numbers).** After three steps, the mean has shrunk by $\sqrt{\bar\alpha_3} = 0.36$ and the distance from 1 by
+$\bar\alpha_3 = 0.1296$. So $m_3 = 0.72$ and $v_3 = 1 + 0.1296\cdot 3 = 1.3888$.
+
+**Step 4 (the limit).** If $\bar\alpha_T \to 0$, every data set ends at mean 0 and variance 1. Together with the closed
+form, $q(\mathbf{x}_T \mid \mathbf{x}_0) \to \mathcal{N}(\mathbf{0}, \mathbf{I})$, whatever $\mathbf{x}_0$ was.
+</details>
+
+**Exercise 2.** One network predicts the noise, $\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$. Another predicts the mean
+of the reverse step, $\boldsymbol{\mu}_\theta(\mathbf{x}_t, t)$. Show that the two tasks are equivalent: each output can be
+computed from the other, and the squared errors differ only by a factor that depends on $t$.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (from noise to mean and back).** Define
+
+$$
+\boldsymbol{\mu}_\theta = \frac{1}{\sqrt{\alpha_t}}\Big(\mathbf{x}_t - \frac{\beta_t}{\sqrt{1-\bar\alpha_t}}\,\boldsymbol{\epsilon}_\theta\Big)
+\quad\Longleftrightarrow\quad
+\boldsymbol{\epsilon}_\theta = \frac{\sqrt{1-\bar\alpha_t}}{\beta_t}\big(\mathbf{x}_t - \sqrt{\alpha_t}\,\boldsymbol{\mu}_\theta\big).
+$$
+
+The second equation is the first one solved for $\boldsymbol{\epsilon}_\theta$, which is possible because
+$\beta_t > 0$. Both networks see $\mathbf{x}_t$ and $t$, so each can do this conversion itself.
+
+**Step 2 (the targets are related in the same way).** The target of the second network is the mean
+$\tilde{\boldsymbol{\mu}}_t$. In the text, inserting $\mathbf{x}_0 = (\mathbf{x}_t -
+\sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon})/\sqrt{\bar\alpha_t}$ gave
+
+$$
+\tilde{\boldsymbol{\mu}}_t = \frac{1}{\sqrt{\alpha_t}}\Big(\mathbf{x}_t - \frac{\beta_t}{\sqrt{1-\bar\alpha_t}}\,\boldsymbol{\epsilon}\Big).
+$$
+
+**Step 3 (subtract).** The terms with $\mathbf{x}_t$ cancel:
+
+$$
+\big\|\tilde{\boldsymbol{\mu}}_t - \boldsymbol{\mu}_\theta\big\|^2 = \frac{\beta_t^2}{\alpha_t(1-\bar\alpha_t)}\,\big\|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta\big\|^2 .
+$$
+
+The factor is positive and does not depend on the network. So for each $t$, the network that is best at one task is,
+after conversion, also best at the other.
+
+**Step 4 (check).** In the worked example, the factor is $0.75^2/(0.25\cdot 0.8704) = 2.585$, and
+$2.585\cdot 0.0347 = 0.0898 = (1.5728 - 1.2731)^2$.
+
+**Step 5 (what does differ).** Over all $t$ together, the two losses weight the steps differently. And a real network
+is not perfect, so it matters which numbers it has to output.
+</details>
+
+**Exercise 3.** In the last step back, the model uses $p_\theta(\mathbf{x}_0 \mid \mathbf{x}_1) =
+\mathcal{N}(\boldsymbol{\mu}_\theta(\mathbf{x}_1, 1),\ \beta_1\mathbf{I})$. Show that the reconstruction term
+$-\log p_\theta(\mathbf{x}_0 \mid \mathbf{x}_1)$ is a noise-prediction error too, with the same factor $\lambda_1$ that the
+general formula gives.
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (the Gaussian).** Up to a constant, the term is $\frac{1}{2\beta_1}\|\mathbf{x}_0 - \boldsymbol{\mu}_\theta(\mathbf{x}_1, 1)\|^2$.
+
+**Step 2 (write both with noise).** For $t = 1$, $\bar\alpha_1 = \alpha_1$ and $1 - \bar\alpha_1 = \beta_1$. So
+
+$$
+\begin{aligned}
+\mathbf{x}_0 &= \frac{1}{\sqrt{\alpha_1}}\big(\mathbf{x}_1 - \sqrt{\beta_1}\,\boldsymbol{\epsilon}\big) && \text{first noising step, solved for } \mathbf{x}_0 \\
+\boldsymbol{\mu}_\theta(\mathbf{x}_1, 1) &= \frac{1}{\sqrt{\alpha_1}}\big(\mathbf{x}_1 - \sqrt{\beta_1}\,\boldsymbol{\epsilon}_\theta\big) && \beta_1/\sqrt{\beta_1} = \sqrt{\beta_1}.
+\end{aligned}
+$$
+
+**Step 3 (subtract).** The difference is $\sqrt{\beta_1/\alpha_1}\,(\boldsymbol{\epsilon}_\theta - \boldsymbol{\epsilon})$. Its
+square divided by $2\beta_1$ is
+
+$$
+\frac{1}{2\alpha_1}\,\big\|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta\big\|^2 .
+$$
+
+**Step 4 (compare).** The general factor is $\lambda_1 = \frac{\beta_1}{2\alpha_1(1-\bar\alpha_1)} = \frac{1}{2\alpha_1}$, since
+$1-\bar\alpha_1 = \beta_1$. It is the same. For $\beta_1 = 10^{-4}$ this is $0.50005$, the first entry of the table in the text.
+</details>
+
+**Exercise 4.** A density has two separate clusters: $p(x) = \pi\,p_A(x) + (1-\pi)\,p_B(x)$, and wherever one of $p_A$, $p_B$ is
+positive, the other is 0. Show that the score does not depend on $\pi$. What does this mean for the figure with the two
+Langevin samplers? And why does noise help?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (inside A).** There $p_B(x) = 0$, so $\log p(x) = \log\pi + \log p_A(x)$. The derivative of $\log\pi$ is 0, so the
+score is $\frac{d}{dx}\log p_A(x)$.
+
+**Step 2 (inside B).** In the same way, $\log(1-\pi)$ drops out. So $\pi$ appears nowhere.
+
+**Step 3 (the figure).** A sampler that only sees the score gets the same arrows for $\pi = 0.2$ and for $\pi = 0.5$. So it
+cannot find the right share. The start decides: we began symmetrically around 0, and got one half on each side.
+(The two bumps in the figure are Gaussians and overlap a tiny bit, so the exact score knows $\pi$, but only in the
+nearly empty region between them.)
+
+**Step 4 (noise).** Smeared out with a large $\sigma$, both clusters reach everywhere. Then the score at $x$ is an average of
+the two clusters' scores, weighted by $\frac{\pi\,q_A(x)}{\pi\,q_A(x) + (1-\pi)\,q_B(x)}$ and the rest. This contains $\pi$, in
+places that are visited often.
+</details>
+
+**Exercise 5.** In one dimension, let $q(x) = \mathcal{N}(0, 2)$ and $q(x \mid c) = \mathcal{N}(1, 1)$, where the second number is the
+variance. Which density belongs to the guided score with $\lambda = 3$? Compare it with $q(x \mid c)$. Which value of $w$ gives
+the same in the notation of Ho and Salimans?
+
+<details>
+<summary>Answer</summary>
+
+**Step 1 (the scores).** A Gaussian $\mathcal{N}(m, v)$ has the score $-(x-m)/v$. So the two scores are $-x/2$ and $1 - x$.
+
+**Step 2 (combine).**
+
+$$
+\begin{aligned}
+s_3(x) &= 3\,(1 - x) + (1 - 3)\cdot\Big(-\frac{x}{2}\Big) && \lambda = 3 \\
+&= 3 - 3x + x = 3 - 2x && \text{multiply out} \\
+&= -\frac{x - 1.5}{0.5} && \text{compare with } -(x-m)/v.
+\end{aligned}
+$$
+
+This is the score of $\mathcal{N}(1.5,\ 0.5)$.
+
+**Step 3 (compare).** The variance has halved, so there is less variety. And the mean has moved from 1 to 1.5, away from the
+mean 0 of all data. Guidance does not only pick the typical examples of $c$. It exaggerates what makes $c$ different.
+
+**Step 4 (notation).** $(1+w)\,s_c - w\,s$ equals $\lambda\,s_c + (1-\lambda)\,s$ for $w = \lambda - 1 = 2$.
+</details>
+
 ## Summary
 
-- The forward process adds Gaussian noise in $T$ small steps, and has a closed form:
-  $\mathbf{x}_t = \sqrt{\bar\alpha_t}\,\mathbf{x}_0 + \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon}$.
-  The schedule $\bar\alpha_t$ decides how fast the signal disappears.
-- For small steps the reverse step is Gaussian too. Conditioned on $\mathbf{x}_0$ it is exact,
-  with a mean that blends $\mathbf{x}_t$ and $\mathbf{x}_0$, and that can be written using the
-  noise alone.
-- The evidence lower bound becomes a sum of Gaussian KL divergences, each a squared error on
-  the noise. Dropping the weights gives $L_{\text{simple}}$: noise a sample, predict the noise.
-- The best network predicts $\mathbb{E}[\boldsymbol{\epsilon} \mid \mathbf{x}_t]$, which is the
-  denoised estimate $\mathbb{E}[\mathbf{x}_0 \mid \mathbf{x}_t]$ and, scaled, the score
-  $\nabla \log q(\mathbf{x}_t)$. Sampling climbs that score while the noise level falls.
-- DDPM samples with fresh noise every step; DDIM reuses the same network with large or
-  deterministic jumps. Around 100 steps loses nothing on the toy data; a handful of steps
-  collapses samples toward the mean.
+- **Forward.** Gaussian noise is added in $T$ small steps. Many steps are the same as one jump:
+  $\mathbf{x}_t = \sqrt{\bar\alpha_t}\,\mathbf{x}_0 + \sqrt{1-\bar\alpha_t}\,\boldsymbol{\epsilon}$. The schedule
+  $\bar\alpha_t$ decides how fast the signal disappears.
+- **Reverse.** A small step back is close to a Gaussian. Its mean needs only one unknown, the noise. The evidence
+  lower bound becomes a weighted sum of squared errors on that noise, and dropping the weights gives the simple loss.
+- **What is learned.** The best network returns the average noise given $\mathbf{x}_t$. Scaled, this is the score
+  $\nabla\log q(\mathbf{x}_t)$, so diffusion models and score matching are the same thing.
+- **Sampling.** DDPM adds fresh noise in every step and solves a stochastic differential equation. DDIM solves
+  an ordinary one with the same densities, and with fewer steps. Too few steps collapse the samples toward the mean.
+- **Guidance** adds a multiple of the difference between the conditional and the unconditional prediction. Samples then
+  fit the condition better, but vary less.
 
 ## References
+
+- C. M. Bishop and H. Bishop, *Deep Learning: Foundations and Concepts*, Springer, 2024, chapter 20. The
+  derivations, examples, figures and exercises here are our own.
+
+Papers:
 
 1. J. Sohl-Dickstein, E. Weiss, N. Maheswaranathan and S. Ganguli, "Deep Unsupervised Learning
    using Nonequilibrium Thermodynamics", ICML 2015,
@@ -728,3 +1381,13 @@ post's figures avoid the issue by using smooth mixtures, not a finite set of poi
 12. Z. Kadkhodaie, F. Guth, E. P. Simoncelli and S. Mallat, "Generalization in Diffusion Models
     Arises from Geometry-Adaptive Harmonic Representations", ICLR 2024,
     [arXiv:2310.02557](https://arxiv.org/abs/2310.02557).
+13. A. Hyvärinen, "Estimation of Non-Normalized Statistical Models by Score Matching", *Journal of Machine
+    Learning Research* 6, 2005.
+14. Y. Song and S. Ermon, "Generative Modeling by Estimating Gradients of the Data Distribution", NeurIPS
+    2019, [arXiv:1907.05600](https://arxiv.org/abs/1907.05600).
+15. B. D. O. Anderson, "Reverse-Time Diffusion Equation Models", *Stochastic Processes and their
+    Applications* 12(3), 1982.
+16. P. Dhariwal and A. Nichol, "Diffusion Models Beat GANs on Image Synthesis", NeurIPS 2021,
+    [arXiv:2105.05233](https://arxiv.org/abs/2105.05233).
+17. J. Austin, D. D. Johnson, J. Ho, D. Tarlow and R. van den Berg, "Structured Denoising Diffusion Models
+    in Discrete State-Spaces", NeurIPS 2021, [arXiv:2107.03006](https://arxiv.org/abs/2107.03006).
