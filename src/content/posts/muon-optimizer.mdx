@@ -1,0 +1,430 @@
+---
+title: "Muon and Other Matrix Optimizers"
+description: "Muon updates each weight matrix by the nearest orthogonal matrix to its momentum, computed with a few matrix multiplications. This post derives that step from a spectral-norm constraint, shows why Newton–Schulz acts on one singular value at a time, and covers scaling, stability, distribution, Shampoo and SOAP, and how to read an optimizer benchmark."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import AlgoSteps from "../../utils/algorithms/AlgoSteps.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import {
+	orthogonalizeFigure,
+	polynomials,
+	scheduleCurves,
+} from "../../utils/optimizers/muonFigures";
+
+## Background
+
+AdamW treats a weight matrix as a long list of unrelated numbers. Each entry keeps its own running average of the gradient and of the squared gradient, and moves by their ratio. Nothing in the rule knows that the numbers form a matrix that multiplies vectors.
+
+A **matrix optimizer** uses that structure. It multiplies the gradient by other matrices, so the update is shaped by how the layer stretches its input. **Muon** is among the simplest of them, and it has reached very large models: Moonshot AI trained the trillion-parameter Kimi K2 with a variant of it. The appeal is a better loss for the same number of tokens, at the price of some extra matrix multiplications and, in some set-ups, extra communication.
+
+The post covers these in order. It derives Muon's update from a constraint on the size of a step, works through the **Newton–Schulz** iteration that computes it, and then turns to the scale of the update, weight decay and stability. It shows how the step is computed when weights are sharded across GPUs, how Shampoo and SOAP relate to Muon, and how to read a benchmark that claims one optimizer is faster. AdamW, warmup and gradient clipping are in [gradient descent](/blog/gradient-descent/), and singular values are in [matrix decompositions](/blog/matrix-decompositions/).
+
+## What a step is measured in
+
+### The best step inside a ball
+
+Gradient methods choose an update $\Delta$ that lowers the loss to first order, $\mathcal{L}(W+\Delta) \approx \mathcal{L}(W) + \langle G, \Delta \rangle$, where $G$ is the gradient and $\langle G, \Delta\rangle = \mathrm{tr}(G^\top \Delta)$ is the sum of the entrywise products. This drops the second-order terms, which are small when $\Delta$ is small. So the step has to be limited in size, and the choice of **norm** that measures the size decides the direction.<Sidenote>This view, that each optimizer is steepest descent under some norm, is developed in Bernstein and Newhouse, [Old Optimizer, New Norm](https://arxiv.org/abs/2409.20325). It shows that Adam and Shampoo, with their moving averages switched off, are steepest descent under particular norms.</Sidenote>
+
+Write $\Delta = -\eta D$ with $\|D\| \le 1$. Then the task is to maximise $\langle G, D\rangle$.
+
+| Norm on $D$ | What it limits | Best $D$ | Optimizer |
+| --- | --- | --- | --- |
+| Frobenius, $\sqrt{\sum D_{ij}^2}$ | total squared size | $G / \|G\|_F$ | gradient descent |
+| Largest entry, $\max \lvert D_{ij}\rvert$ | each number on its own | $\mathrm{sign}(G)$ | Adam without averaging |
+| Spectral, $\max_{x} \|Dx\| / \|x\|$ | how much any input is stretched | $UV^\top$ | Muon |
+
+The third row uses the **singular value decomposition** (SVD) $G = U\Sigma V^\top$, with singular values $\sigma_i \ge 0$. The spectral norm of $D$ is its largest singular value. It is the natural size for a matrix that is used as a map: $\|D\|_2 \le 1$ means that the change in the layer's output, $-\eta D x$, is never longer than $\eta \|x\|$.
+
+### Why the answer is $UV^\top$
+
+Put $Z = U^\top D V$, which has the same spectral norm as $D$ because rotations preserve lengths.
+
+$$
+\begin{aligned}
+\langle G, D\rangle &= \mathrm{tr}(V\Sigma U^\top D) && \text{substitute } G^\top = V\Sigma U^\top \\
+&= \mathrm{tr}(\Sigma\, U^\top D V) && \text{trace is cyclic} \\
+&= \textstyle\sum_i \sigma_i Z_{ii} && \Sigma \text{ is diagonal} \\
+&\le \textstyle\sum_i \sigma_i && |Z_{ii}| = |e_i^\top Z e_i| \le \|Z\|_2 \le 1
+\end{aligned}
+$$
+
+Equality holds when every $Z_{ii} = 1$, which $D = UV^\top$ achieves: then $Z = I$. So the best spectral-norm step keeps the singular vectors of the gradient and sets every singular value to 1. The matrix $UV^\top$ is called the **polar factor** of $G$, or its orthogonalisation.
+
+The effect is to treat all directions equally. A gradient is often dominated by a few large singular values. Gradient descent moves mostly along those directions. Muon moves as far along the rare, weak directions as along the dominant ones.
+
+## The Muon step
+
+**Muon** (Momentum Orthogonalized by Newton–Schulz) was proposed by Keller Jordan and coauthors. For each weight matrix it keeps one momentum buffer $M$, then orthogonalises it:
+
+```python
+M = beta * M + (1 - beta) * G          # momentum, beta = 0.95
+N = beta * M + (1 - beta) * G          # Nesterov look-ahead
+O = newton_schulz(N, steps=5)          # roughly U @ Vt of N
+W = W - lr * (O + weight_decay * W)    # decay is separate from O
+```
+
+The sketch follows [the reference implementation](https://github.com/KellerJordan/Muon/blob/f98f1cacc0263b04290753e32be8d498c1efc806/muon.py), whose decay is written as a multiplication of `W` before the update.
+
+Muon is meant only for two-dimensional hidden weights. The input embedding, the output head, and one-dimensional parameters such as normalisation gains stay on AdamW. So a real training run uses two optimizers side by side. Convolution kernels are flattened to a matrix first.
+
+## Newton–Schulz
+
+An SVD of every weight matrix at every step would cost too much and runs poorly on GPUs. Muon needs only $UV^\top$, and only roughly. **Newton–Schulz iteration** gets it with matrix multiplications:
+
+$$
+X_0 = \frac{N}{\|N\|_F}, \qquad
+X_{k+1} = aX_k + b\,(X_kX_k^\top)X_k + c\,(X_kX_k^\top)^2X_k
+$$
+
+The division by the Frobenius norm puts every singular value in $(0, 1]$, because $\|N\|_F^2 = \sum_i\sigma_i^2 \ge \sigma_{\max}^2$.
+
+### It works on one singular value at a time
+
+Suppose $X = U\Sigma V^\top$. Because $V^\top V = I$ and $U^\top U = I$:
+
+$$
+\begin{aligned}
+XX^\top &= U\Sigma V^\top V \Sigma^\top U^\top = U\,\Sigma\Sigma^\top U^\top \\
+(XX^\top)X &= U\,\Sigma\Sigma^\top U^\top U\Sigma V^\top = U\,\Sigma^3 V^\top \\
+(XX^\top)^2X &= (XX^\top)\,U\Sigma^3V^\top = U\,\Sigma^5 V^\top \\
+aX + b(XX^\top)X + c(XX^\top)^2X &= U\,(a\Sigma + b\Sigma^3 + c\Sigma^5)\,V^\top
+\end{aligned}
+$$
+
+Here $\Sigma^3$ means each singular value cubed. The new matrix has the same $U$ and $V$, and each singular value has gone through the same odd polynomial:
+
+$$
+p(s) = as + bs^3 + cs^5
+$$
+
+By induction $U$ and $V$ never change. So a question about matrices becomes a question about one number: starting from $s \in (0, 1]$, where does repeatedly applying $p$ take it? If it goes to 1, then $X_k \to UV^\top$.
+
+Only odd powers can appear. An even power such as $XX^\top$ has the wrong shape for a rectangular matrix and loses $V$.
+
+### Why the classic polynomials reach 1
+
+The classic degree-5 choice is $p(s) = \tfrac18(15s - 10s^3 + 3s^5)$. Three facts show that $s$ climbs to 1.
+
+$$
+\begin{aligned}
+p'(s) &= \tfrac18(15 - 30s^2 + 15s^4) = \tfrac{15}{8}(1 - s^2)^2 && \text{differentiate and factor} \\
+p(1) &= \tfrac18(15 - 10 + 3) = 1 && \text{1 is a fixed point} \\
+p(s) - s &= \tfrac18(7s - 10s^3 + 3s^5) = \tfrac18 s\,(1 - s^2)(7 - 3s^2) > 0 && \text{for } 0 < s < 1
+\end{aligned}
+$$
+
+The derivative is never negative, so $p$ is increasing and $p(s) \le p(1) = 1$. Each step therefore makes $s$ larger but never larger than 1. An increasing, bounded sequence has a limit, the limit is a fixed point, and the only one in $(0, 1]$ is 1.
+
+Near 1 the convergence is very fast. With $s = 1 - e$:
+
+$$
+\begin{aligned}
+1 - p(1-e) &= \int_{1-e}^{1} \tfrac{15}{8}(1-t)^2(1+t)^2\,dt && p(1) = 1 \text{ and the factored } p' \\
+&\approx \int_{1-e}^{1} \tfrac{15}{2}(1-t)^2\,dt && (1+t)^2 \approx 4 \text{ near } t = 1 \\
+&= \tfrac52 e^3 && \text{integrate}
+\end{aligned}
+$$
+
+The error is cubed at every step. The approximation drops terms of order $e^4$: at $e = 0.01$ the true error is $2.48\times10^{-6}$ against $2.5\times10^{-6}$.
+
+Far from 1 it is slow. For small $s$, $p(s) \approx p'(0)\,s = 1.875\,s$ (the dropped terms are of order $s^3$). A singular value of 0.01 needs about $\log 50 / \log 1.875 \approx 6.2$, so 7 steps, just to pass 0.5.
+
+### Muon's polynomial trades accuracy for speed
+
+Muon uses $(a, b, c) = (3.4445, -4.7750, 2.0315)$. The slope at zero is now 3.44, so small singular values grow much faster and the same 0.01 passes 0.5 in 4 steps. The price is that $p$ no longer settles at 1.
+
+<LineChart
+	x={() => Array.from({ length: 101 }, (_, i) => i / 100)}
+	series={polynomials}
+	title="One step: output singular value p(s) against input s"
+	xLabel="s"
+	yLabel="p(s)"
+/>
+
+The Muon curve overshoots to 1.20 at $s \approx 0.55$ and gives $p(1) = 0.70$. It does cross the line $p(s) = s$, at $s \approx 0.868$, but its slope there is $-1.58$. A slope of magnitude above 1 pushes nearby values away, so the fixed point is unstable and singular values bounce around inside a band instead of converging.<Sidenote>Solve $p(s) = s$ for positive $s$: $2.0315 s^4 - 4.775 s^2 + 2.4445 = 0$, whose smaller root gives $s = 0.868$. The code's comment says the result is like $US'V^\top$ with the diagonal of $S'$ spread between 0.5 and 1.5, which the authors found does not hurt training. Iterating the polynomial on 20,000 values between 0.01 and 1 for five steps, I get a band of 0.68 to 1.13; starting from 0.001 the lower end is 0.47.</Sidenote>
+
+### A worked 2 × 2 example
+
+Take a matrix whose answer is known. Let $U$ be the rotation with rows $(0.6, -0.8)$ and $(0.8, 0.6)$, let $V$ have rows $(0.8, -0.6)$ and $(0.6, 0.8)$, and let $\Sigma = \mathrm{diag}(4, 1)$:
+
+$$
+M = U\Sigma V^\top = \begin{pmatrix} 2.4 & 0.8 \\ 2.2 & 2.4 \end{pmatrix}, \qquad
+UV^\top = \begin{pmatrix} 0.96 & -0.28 \\ 0.28 & 0.96 \end{pmatrix}
+$$
+
+Then $\|M\|_F^2 = 16 + 1 = 17$, and $X_0 = M/\sqrt{17}$ has singular values $4/\sqrt{17} = 0.970$ and $1/\sqrt{17} = 0.243$. Check one entry of the first product by hand:
+
+$$
+(X_0X_0^\top)_{11} = \frac{2.4^2 + 0.8^2}{17} = \frac{6.4}{17} = 0.376
+$$
+
+Step through the five iterations. Each panel shows the matrix, its two singular values, and the ellipse it makes of the unit circle, whose half-axes are the singular values.
+
+<AlgoSteps figure={orthogonalizeFigure()} />
+
+After one step the thin ellipse is already nearly a circle. After five it is a circle of radius about 0.74, turned by the right angle: $X_5 \approx 0.74\,UV^\top$. The directions are correct to within a percent and the overall size is not, which only rescales the learning rate.
+
+### Polar Express and other coefficients
+
+The coefficients do not have to be the same at every step. **[Polar Express](https://arxiv.org/abs/2505.16932)** (Amsel et al.) picks a new polynomial for each step. It assumes the singular values lie in $[\ell, u]$, finds the degree-5 odd polynomial whose worst distance from 1 on that interval is smallest, and takes the image of the interval as the interval for the next step. The paper proves that this greedy choice is optimal over all compositions of that form. With $\ell = 10^{-3}$, set by the precision of bfloat16, the polynomials are computed once and hard-coded.
+
+The figure shows where five steps of each schedule send a starting singular value. The dashed line is 1, an exactly orthogonal result. Read it at the left edge: a value near $10^{-3}$ is a weak direction of the gradient. The ripples are real: five degree-5 steps compose into a polynomial of degree $5^5 = 3125$, and the Muon and Polar Express ones move around 1 instead of settling on it.
+
+<DataPlot
+	x={{
+		min: 0.001,
+		max: 1,
+		log: true,
+		ticks: [0.001, 0.01, 0.1, 1],
+		label: "singular value before (after normalising)",
+		short: "before",
+	}}
+	y={{ min: 0, max: 1.25, ticks: [0, 0.25, 0.5, 0.75, 1, 1.25], label: "after 5 steps" }}
+	series={scheduleCurves(5)}
+	refs={[{ y: 1 }]}
+	hover={false}
+	title="Where five Newton–Schulz steps send each singular value"
+/>
+
+| Five steps | Slope at zero, first step | Output for $s \in [10^{-3}, 1]$ | Output for $s \in [10^{-2}, 1]$ |
+| --- | ---: | ---: | ---: |
+| Classic quintic | 1.88 | 0.02 to 1.00 | 0.23 to 1.00 |
+| Muon | 3.44 | 0.47 to 1.20 | 0.68 to 1.13 |
+| Polar Express | 8.21 | 0.85 to 1.12 | 0.87 to 1.12 |
+
+The Polar Express paper reports lower validation loss than the Muon and You coefficient sets when training GPT-2 models on FineWeb. NVIDIA's [Emerging-Optimizers](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/blob/298c02b5d7c071b729f2398ef8420a99a8028d83/emerging_optimizers/orthogonalized_optimizers/muon_utils.py#L31) library keeps several schedules behind one argument, including these two and a fixed cubic schedule that skips one product per step.
+
+### What it costs
+
+Take a matrix with short side $m$ and long side $n$, transposed if needed so that $X$ is $m \times n$. Counting a multiply and an add as two operations, one quintic step does:
+
+| Product | Shape | FLOPs |
+| --- | --- | ---: |
+| $A = XX^\top$ | $m\times n$ by $n\times m$ | $2m^2n$ |
+| $B = bA + cA^2$ | $m\times m$ by $m\times m$ | $2m^3$ |
+| $X \leftarrow aX + BX$ | $m\times m$ by $m\times n$ | $2m^2n$ |
+
+Five steps come to $20m^2n + 10m^3$. For comparison, the training step that used the matrix did about $6Bmn$ FLOPs in it, for $B$ tokens in the whole batch: one matmul forward and two backward ([the transformer roofline](/blog/transformer-roofline/) counts these). The ratio is
+
+$$
+\frac{20m^2n + 10m^3}{6Bmn} = \frac{20m + 10m^2/n}{6B}
+$$
+
+For $m = n = 4096$ and a batch of $2^{20} \approx 10^6$ tokens this is 2.0%. The overhead falls as the batch grows. At $2^{16}$ tokens the same formula gives 31%, so in small experiments Muon can look far more expensive than it is at scale. These are FLOPs, not measured time; Moonshot reports that the latency of the optimizer step is usually 1% to 3% of the forward and backward pass.
+
+## From update to weights
+
+### The size of the update depends on the shape
+
+The orthogonalised matrix has fixed singular values, so its entries get smaller as the matrix gets bigger. For $O$ of shape $A \times B$ with all singular values 1:
+
+$$
+\begin{aligned}
+\|O\|_F^2 &= \textstyle\sum_i \sigma_i^2 = \min(A,B) && \text{all } \sigma_i = 1 \\
+\mathrm{RMS}(O) &= \sqrt{\frac{\|O\|_F^2}{AB}} = \sqrt{\frac{\min(A,B)}{\min(A,B)\,\max(A,B)}} && AB = \min \times \max \\
+&= \frac{1}{\sqrt{\max(A,B)}}
+\end{aligned}
+$$
+
+So one learning rate moves the entries of a large matrix much less than those of a small one. [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982) (Moonshot AI and UCLA) multiplies each update by $0.2\sqrt{\max(A,B)}$. The square root cancels the shape, and the 0.2 puts the RMS in the range they observe for AdamW, 0.2 to 0.4, so that AdamW's learning rate and weight decay can be reused.
+
+| Matrix | RMS of $O$ | Moonshot multiplier |
+| --- | ---: | ---: |
+| $4096 \times 4096$ | 0.0156 | 12.8 |
+| $4096 \times 10{,}922$ | 0.0096 | 20.9 |
+| $32 \times 4096$ (one head's slice) | 0.0156 | 12.8 |
+
+The reference code uses a different factor, $\max(1, A/B)^{1/2}$. The Moonshot report notes that the two agree up to a global constant when every matrix has the same second dimension. They also warn about treating each head as its own matrix: with a small $\max(A,B)$ the updates become large and training turns unstable.
+
+### Weight decay
+
+Muon as first proposed had no weight decay. Moonshot found that some weights and layer outputs then grew past what bfloat16 represents well, and that on an 800M-parameter model trained for 100B tokens the decayed version ended with a lower loss than both plain Muon and AdamW. The update became $W \leftarrow W - \eta\,(0.2\sqrt{\max(A,B)}\,O + \lambda W)$, the same decoupled form as AdamW.
+
+Decay also fixes where the norm of a weight settles. Let $R = \|W\|_F$ and assume that the update is orthogonal to the weight, $\langle W, O\rangle = 0$. That is an assumption: it holds for the gradient of a scale-invariant layer but only roughly for Muon's $O$.
+
+$$
+\begin{aligned}
+\|W'\|_F^2 &= \|(1-\eta\lambda)W - \eta O\|_F^2 && \text{one step} \\
+&= (1-\eta\lambda)^2R^2 + \eta^2\|O\|_F^2 && \text{cross term is zero by assumption} \\
+R^2 &= (1-\eta\lambda)^2R^2 + \eta^2\|O\|_F^2 && \text{steady state: } \|W'\|_F = R \\
+R^2 &= \frac{\eta\,\|O\|_F^2}{\lambda\,(2 - \eta\lambda)} \approx \frac{\eta\,\|O\|_F^2}{2\lambda} && \text{solve; } \eta\lambda \ll 2
+\end{aligned}
+$$
+
+Here $O$ already includes the multiplier. So the weight norm is set by $\eta/\lambda$, whatever it started at. With Kimi K2's $\eta = 2\times10^{-4}$ and $\lambda = 0.1$ and an update RMS of 0.2, the weight RMS would settle at $0.2\sqrt{\eta/2\lambda} = 0.0063$. Treat that as an order of magnitude, given the assumption.
+
+## Keeping training stable
+
+### MuonClip: bounding attention logits
+
+Kimi K2's report says that plain Muon let the largest attention logit, the biggest value fed to any softmax, grow past 1,000 in a 53B-parameter mixture-of-experts run, with loss spikes and sometimes divergence. Their fix, **QK-Clip**, acts on the weights after the optimizer step. For each attention head $h$ it records during the forward pass
+
+$$
+S^h_{\max} = \frac{1}{\sqrt d}\max_{\text{batch}}\;\max_{i,j}\; Q^h_i \cdot K^h_j
+$$
+
+If $S^h_{\max}$ exceeds a threshold $\tau$, it sets $\gamma = \tau / S^h_{\max}$ and multiplies both $W_q^h$ and $W_k^h$ by $\sqrt\gamma$. Because $Q = XW_q$ and $K = XW_k$ are linear in the weights, every logit $Q_i\cdot K_j$ is then multiplied by $\sqrt\gamma \cdot \sqrt\gamma = \gamma$. On the same inputs the largest logit becomes exactly $\tau$. The current step's gradient is untouched, and heads below the threshold are left alone. With Multi-head Latent Attention, only the per-head parts of $q$ and $k$ are scaled, not the key projection that all heads share.
+
+**MuonClip** is Muon with the shape multiplier, weight decay and QK-Clip. Kimi K2 used $\tau = 100$, and its report says the largest logits sat at the cap early in training and fell back after about 30% of the steps. [The pre-training loop](/blog/pretraining-loop/) covers how to tell such a spike apart from a data problem.
+
+### Controlling norms directly: Hyperball
+
+Decay controls the norm only softly. **[Hyperball](https://arxiv.org/abs/2606.16899)** (Wen et al.) makes it a hard constraint. Each attention and MLP matrix keeps its initial Frobenius norm $R$ forever, and the base optimizer, Muon or Adam, supplies only a direction $u_t$:
+
+$$
+\begin{aligned}
+\hat u_t &= u_t / \|u_t\|_F && \text{direction only} \\
+\tilde W_{t+1} &= W_t - \eta_t R\, \hat u_t && \text{a step of relative size } \eta_t \\
+W_{t+1} &= R\,\tilde W_{t+1} / \|\tilde W_{t+1}\|_F && \text{back onto the sphere of radius } R
+\end{aligned}
+$$
+
+There is no weight decay on these matrices. The authors report that on 1.2B-parameter models Muon with weight decay gains about 10% over AdamW, and Muon with Hyperball 20% to 30%.
+
+## Muon across many GPUs
+
+AdamW is entrywise, so with ZeRO-style sharding each data-parallel rank can update its own slice of a matrix (see [ZeRO and FSDP](/blog/zero-and-fsdp/)). Newton–Schulz needs the whole matrix. There are three ways round this.
+
+**Gather, then discard.** Moonshot's Distributed Muon shards the optimizer state as ZeRO-1 does. Each rank reduce-scatters the gradient, updates its slice of the momentum, gathers the full momentum matrix, runs Newton–Schulz on it, keeps only its own slice of the result, and all-gathers the new weights.
+
+<BoxDiagram
+	title="Distributed Muon, one matrix (click a box)"
+	nodes={[
+		{ id: "rs", label: "Reduce-scatter G", col: 0, row: 0, note: "Each data-parallel rank receives the summed gradient for its own slice. fp32, as for AdamW." },
+		{ id: "m", label: "Momentum on slice", col: 1, row: 0, note: "Entrywise, so each rank updates the slice it owns. Muon keeps one buffer where AdamW keeps two." },
+		{ id: "g", label: "Gather full matrix", col: 2, row: 0, note: "The extra communication. The paper sends it in bf16, half the bytes of fp32." },
+		{ id: "ns", label: "Newton–Schulz", col: 2, row: 1, note: "Needs the whole matrix. Five steps, in bf16." },
+		{ id: "a", label: "Apply own slice", col: 1, row: 1, note: "The rest of the orthogonalised matrix is thrown away." },
+		{ id: "ag", label: "All-gather weights", col: 0, row: 1, note: "As in any ZeRO-1 step, every rank gets the new weights." },
+	]}
+	edges={[
+		{ from: "rs", to: "m" },
+		{ from: "m", to: "g" },
+		{ from: "g", to: "ns" },
+		{ from: "ns", to: "a" },
+		{ from: "a", to: "ag" },
+	]}
+/>
+
+The report counts bytes per parameter relative to AdamW, with 4 bytes for fp32 and 2 for bf16:
+
+$$
+\frac{\text{Muon}}{\text{AdamW}} = \frac{4 + 2 + 4}{4 + 4} = 1.25
+$$
+
+for reduce-scatter, gather and all-gather against reduce-scatter and all-gather. They give 1.25 as an upper bound, because a rank only has to gather the matrices it holds a slice of.
+
+**Never split the matrix.** Megatron's [layer-wise optimizer](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/optimizer/layer_wise_optimizer.py#L257) hands each rank whole parameters instead of slices of every parameter, so Newton–Schulz runs locally and only the updated weights are all-gathered. The problem becomes load balance, since the cost grows as $mn\min(m,n)$ and not with the parameter count. Its bin-packing sorts parameters by that cost and gives each to the least-loaded rank. The reference implementation uses a simpler round-robin over parameters.
+
+**Keep the shards and share the Gram matrix.** With [tensor parallelism](/blog/tensor-parallelism/), a matrix is split across ranks. Suppose the split is along the long side, so $X = [X_1 \; X_2]$ by columns. Then:
+
+$$
+\begin{aligned}
+XX^\top &= X_1X_1^\top + X_2X_2^\top && \text{block multiplication} \\
+\big(aX + BX\big)_r &= aX_r + BX_r && B = bA + cA^2 \text{ uses only } A = XX^\top
+\end{aligned}
+$$
+
+So each rank forms its own $X_rX_r^\top$, the ranks all-reduce the $m\times m$ sum, and each updates its own columns. NVIDIA's [`newton_schulz_step`](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/blob/298c02b5d7c071b729f2398ef8420a99a8028d83/emerging_optimizers/orthogonalized_optimizers/muon_utils.py#L356) does exactly this, all-reducing $A$ in fp32. It saves compute and memory per rank but not always bytes: for $m = 4096$ and $n = 16{,}384$, five all-reduces of $A$ move $5 \times 4096^2 \times 4 = 320$ MiB of contents, while one bf16 copy of $X$ is 128 MiB.
+
+**Dion** ([Ahn et al.](https://arxiv.org/abs/2504.05295)) changes the update instead. It computes only a rank-$r$ orthonormal update, using one step of power iteration per optimizer step, warm-started from the last, and a QR factorisation. What the low-rank part misses stays in the momentum buffer for later steps. It needs no reconstruction of the full matrix, and the authors report lower step time than Muon at large scale, with the rank fraction as a new knob.
+
+## Shampoo and SOAP
+
+**Shampoo** is older than Muon. It keeps two square matrices per weight matrix, $L = \sum GG^\top$ on the output side and $R = \sum G^\top G$ on the input side, and steps along $L^{-1/4} G R^{-1/4}$.
+
+Muon is closely related. Drop the history, so that $L = GG^\top$ and $R = G^\top G$, and take $G$ square and full rank:
+
+$$
+\begin{aligned}
+L &= U\Sigma^2U^\top, \quad R = V\Sigma^2V^\top && \text{from the SVD of } G \\
+L^{-1/4} &= U\Sigma^{-1/2}U^\top, \quad R^{-1/4} = V\Sigma^{-1/2}V^\top && \text{powers act on eigenvalues} \\
+L^{-1/4}GR^{-1/4} &= U\,\Sigma^{-1/2}\,\Sigma\,\Sigma^{-1/2}\,V^\top && U^\top U = V^\top V = I \\
+&= UV^\top
+\end{aligned}
+$$
+
+So Shampoo without any accumulation is the exact Muon direction. Shampoo keeps a long average of $L$ and $R$ and applies inverse roots of them; Muon averages the gradient itself and orthogonalises the average.
+
+**[SOAP](https://arxiv.org/abs/2409.11321)** (Vyas et al.) runs Adam in Shampoo's coordinates. It keeps moving averages of $GG^\top$ and $G^\top G$, and their eigenvectors $Q_L$ and $Q_R$. Each step rotates the gradient to $Q_L^\top G Q_R$, applies the Adam rule there, and rotates back. The eigenvectors are refreshed only every $f$ steps, with one QR-based power step, and between refreshes Adam's second moment keeps adapting. Per step this adds $m^3 + n^3 + 2m^2n + 2mn^2$ of matrix work on top of Adam. The authors report over 40% fewer iterations than tuned AdamW in the large-batch regime on 360M and 660M models.
+
+The other cost is memory. Counting the matrices each rule stores for one $4096 \times 16{,}384$ weight in fp32:
+
+| Optimizer | State stored | Numbers | Memory |
+| --- | --- | ---: | ---: |
+| Muon | momentum | $mn$ | 256 MiB |
+| AdamW | two moments | $2mn$ | 512 MiB |
+| Shampoo, factors only | $L$, $R$ | $m^2 + n^2$ | 1,088 MiB |
+| SOAP | two moments, $L$, $R$, $Q_L$, $Q_R$ | $2mn + 2m^2 + 2n^2$ | 2,688 MiB |
+
+Practical versions shrink this. [Distributed Shampoo](https://arxiv.org/abs/2309.06497) cuts large dimensions into blocks and keeps factors per block, and SOAP can fix the rotation to the identity for huge dimensions such as the embedding.
+
+## Reading an optimizer benchmark
+
+### What "1.4× faster" means
+
+The usual measure is the **token-equivalent speedup**: how many tokens AdamW needs to reach a loss, divided by how many the new optimizer needs. It magnifies small differences when the loss curve is flat. Suppose, as an illustration, that AdamW's loss after $N$ units of tokens follows $L(N) = c + kN^{-\beta}$ and that the new optimizer reaches a loss $L_\text{new}$ at $N = 1$, where AdamW is at $L_A$. Then:
+
+$$
+\begin{aligned}
+L_\text{new} &= c + k\,N_A^{-\beta} && \text{AdamW needs } N_A \text{ to reach } L_\text{new} \\
+N_A &= \left(\frac{k}{L_\text{new} - c}\right)^{1/\beta} && \text{solve for } N_A \\
+s = \frac{N_A}{1} &= \left(\frac{L_A - c}{L_\text{new} - c}\right)^{1/\beta} && k = L_A - c, \text{ from } N = 1
+\end{aligned}
+$$
+
+Take $c = 2.0$ and $L_A = 3.00$, with made-up values:
+
+| $L_\text{new}$ | Speedup, $\beta = 0.3$ | Speedup, $\beta = 0.1$ |
+| ---: | ---: | ---: |
+| 2.99 | 1.03× | 1.11× |
+| 2.97 | 1.11× | 1.36× |
+| 2.95 | 1.19× | 1.67× |
+
+A gain of 0.03 nats is 1.1× or 1.4× depending on how flat the curve is. So a speedup quoted without its fitted curve, loss and scale is hard to compare.
+
+### What the studies find
+
+| Study | Setting | Finding |
+| --- | --- | --- |
+| [Moonshot and UCLA](https://arxiv.org/abs/2502.16982) | scaling-law runs | Muon needs about 52% of AdamW's training FLOPs |
+| [Essential AI](https://arxiv.org/abs/2505.02222) | up to 4B parameters | Muon keeps its data efficiency at batch sizes well past the point where AdamW loses it |
+| [Semenov et al.](https://arxiv.org/abs/2509.01440) | tuned comparison on small Llama-style models | Muon with decoupled decay far beats plain Muon; as token counts grow, AdamW narrows the gap to it and to SOAP |
+| [Wen et al.](https://arxiv.org/abs/2509.02046) | ten optimizers, 0.1B to 1.2B | best matrix optimizers about 1.4× at 0.1B, about 1.1× at 1.2B |
+| [Wen et al., Hyperball](https://arxiv.org/abs/2606.16899) | 1.2B | about 10% for Muon with decay, 20% to 30% with Hyperball |
+
+These do not contradict each other as much as they look: they differ in scale, tuning, data-to-model ratio and baseline. The Wen et al. study gives a useful checklist:
+
+- **Was the baseline tuned as hard as the new method?** They attribute many reported 2× gains to a weak AdamW, and show that the best hyperparameters of one optimizer are not those of another.
+- **Was it compared at the end of training?** With a decaying learning rate, loss curves can cross several times, so an intermediate checkpoint can rank two optimizers the wrong way.
+- **At which model size and how many tokens?** Their gains shrink with model size, and Muon, best near the compute-optimal token count, was overtaken by other matrix optimizers at 8× that count. [Scaling laws](/blog/scaling-laws/) explains the ratio.
+- **Measured in tokens or in time?** A token-equivalent speedup ignores the optimizer's own compute and communication.
+
+## Summary
+
+- Muon steps along $UV^\top$, the orthogonalised momentum, which is the best first-order step when the step's size is measured by how much it can stretch any input.
+- Newton–Schulz applies an odd polynomial to each singular value and leaves the singular vectors alone. Classic coefficients converge to 1; Muon's and Polar Express's trade exactness for faster growth of small singular values.
+- Moonshot's recipe at scale adds decoupled weight decay and a $0.2\sqrt{\max(A,B)}$ multiplier; Kimi K2 added QK-Clip, and Hyperball fixes norms outright.
+- Newton–Schulz needs whole matrices, so distributed versions gather them, assign whole matrices to ranks, or all-reduce the small Gram matrix.
+- Shampoo without history is the Muon direction. Reported speedups depend heavily on tuning, scale and the moment of comparison.
+
+## References
+
+- K. Jordan et al., [Muon](https://github.com/KellerJordan/Muon/tree/f98f1cacc0263b04290753e32be8d498c1efc806), reference implementation.
+- J. Bernstein and L. Newhouse, [Old Optimizer, New Norm: An Anthology](https://arxiv.org/abs/2409.20325), 2024.
+- J. Liu et al., [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982), 2025.
+- N. Amsel, D. Persson, C. Musco and R. M. Gower, [The Polar Express](https://arxiv.org/abs/2505.16932), 2025.
+- Kimi Team, [Kimi K2: Open Agentic Intelligence](https://arxiv.org/abs/2507.20534), 2025.
+- N. Vyas et al., [SOAP: Improving and Stabilizing Shampoo using Adam](https://arxiv.org/abs/2409.11321), 2024.
+- H.-J. M. Shi et al., [A Distributed Data-Parallel PyTorch Implementation of the Distributed Shampoo Optimizer](https://arxiv.org/abs/2309.06497), 2023.
+- K. Ahn et al., [Dion: Distributed Orthonormalized Updates](https://arxiv.org/abs/2504.05295), 2025.
+- Essential AI, [Practical Efficiency of Muon for Pretraining](https://arxiv.org/abs/2505.02222), 2025.
+- A. Semenov, M. Pagliardini and M. Jaggi, [Benchmarking Optimizers for Large Language Model Pretraining](https://arxiv.org/abs/2509.01440), 2025.
+- K. Wen, D. Hall, T. Ma and P. Liang, [Fantastic Pretraining Optimizers and Where to Find Them](https://arxiv.org/abs/2509.02046), 2025.
+- K. Wen et al., [Fantastic Pretraining Optimizers and Where to Find Them II: Hyperball Optimization](https://arxiv.org/abs/2606.16899), 2026.
+- NVIDIA, [Emerging-Optimizers](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/tree/298c02b5d7c071b729f2398ef8420a99a8028d83) and [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/tree/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a).

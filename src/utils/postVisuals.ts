@@ -40,6 +40,7 @@ export type DiagramKind =
 	| "least-squares-line"
 	| "curation-funnel"
 	| "checkpoint-sawtooth"
+	| "ellipse-to-circle"
 	| "decision-boundary"
 	| "deep-layers"
 	| "conv-filter"
@@ -306,6 +307,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"competitive-programming": { mode: "diagram", kind: "tree-algo" },
 	"pretraining-data": { mode: "diagram", kind: "curation-funnel" },
 	"pretraining-loop": { mode: "diagram", kind: "checkpoint-sawtooth" },
+	"muon-optimizer": { mode: "diagram", kind: "ellipse-to-circle" },
 };
 
 export function resolvePostVisual(

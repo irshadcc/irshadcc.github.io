@@ -130,7 +130,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   Causal language modelling and perplexity, sequence packing, from MFU to tokens per day, checkpoint
   interval, divergence against data spikes, planning with small runs.
   - Derive: the best checkpoint interval, $\sqrt{2 \times \text{save time} \times \text{time between failures}}$.
-- [~] **N11. Muon and other matrix optimizers** — slug `muon-optimizer` (L10) (claimed 2027-01-02 14:28 UTC). *Machine learning.* Depends on: E9.
+- [x] **N11. Muon and other matrix optimizers** — slug `muon-optimizer` (done: `/blog/muon-optimizer/`) (L10). *Machine learning.* Depends on: E9.
   Newton–Schulz, Polar Express, Shampoo and SOAP, Muon across ranks, MuonClip and norm control, and how
   to read an optimizer benchmark.
   - Derive: Newton–Schulz acts on each singular value separately and drives it to 1.
