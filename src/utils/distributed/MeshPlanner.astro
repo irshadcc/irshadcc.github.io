@@ -1,0 +1,261 @@
+---
+// Plan a training run: pick a dense Llama-style model, a batch, a cluster and a mesh
+// (TP × CP × PP, the rest is DP), and read the memory of the fullest GPU against its 80 GB and the
+// time of one step, split into compute, recompute, pipeline bubble and each cut's communication.
+// Presets, and a button that searches every mesh for the fastest one that fits. A first-order model
+// (meshPlanner.ts), not a measurement. Drawing in meshPlannerDraw.ts.
+// Usage in .mdx:
+//   <MeshPlanner />
+//   <MeshPlanner model="405b" gpus={8192} tp={8} pp={16} batch={2048} state="zero1" recompute />
+import "../sampling/sampling.css";
+import "./meshPlanner.css";
+import {
+	MODELS,
+	type Plan,
+	RATES,
+	type State,
+	modelById,
+	trainCost,
+} from "./meshPlanner";
+import { drawMemory, drawTime, meshLine, verdict } from "./meshPlannerDraw";
+
+interface Props {
+	/** "8b", "70b" or "405b". */
+	model?: string;
+	/** Powers of two. */
+	gpus?: number;
+	/** GPUs that share NVLink. */
+	server?: number;
+	tp?: number;
+	cp?: number;
+	pp?: number;
+	/** Tokens per sequence, sequences per step, sequences per microbatch. */
+	s?: number;
+	batch?: number;
+	micro?: number;
+	state?: State;
+	recompute?: boolean;
+	title?: string;
+	caption?: string;
+}
+const {
+	model = "70b",
+	gpus = 256,
+	server = 8,
+	tp = 4,
+	cp = 2,
+	pp = 2,
+	s = 8192,
+	batch = 512,
+	micro = 1,
+	state = "zero1",
+	recompute = false,
+	title,
+	caption,
+} = Astro.props;
+const plan: Plan = {
+	model: modelById(model),
+	gpus,
+	server,
+	tp,
+	cp,
+	pp,
+	s,
+	batch,
+	micro,
+	state,
+	recompute,
+};
+const cost = trainCost(plan);
+const v = verdict(cost);
+const num = (x: number) => x.toLocaleString("en-US");
+const sliders = [
+	{
+		group: "job",
+		k: "s",
+		name: "tokens per sequence",
+		min: 11,
+		max: 17,
+		value: s,
+	},
+	{
+		group: "job",
+		k: "batch",
+		name: "sequences per step",
+		min: 0,
+		max: 12,
+		value: batch,
+	},
+	{ group: "job", k: "gpus", name: "GPUs", min: 0, max: 14, value: gpus },
+	{ group: "mesh", k: "tp", name: "TP (width)", min: 0, max: 4, value: tp },
+	{ group: "mesh", k: "cp", name: "CP (sequence)", min: 0, max: 4, value: cp },
+	{ group: "mesh", k: "pp", name: "PP (depth)", min: 0, max: 4, value: pp },
+	{
+		group: "mesh",
+		k: "micro",
+		name: "seq. per microbatch",
+		min: 0,
+		max: 3,
+		value: micro,
+	},
+];
+const STATES: [State, string][] = [
+	["dp", "copied on every DP rank"],
+	["zero1", "optimizer sharded (ZeRO-1)"],
+	["fsdp", "everything sharded (FSDP)"],
+];
+---
+
+<figure class="smp-fig mp mp-train">
+	{title && <div class="smp-title">{title}</div>}
+	<div class="mp-presets">
+		<button type="button" class="smp-btn" data-preset="70b,256,8,4,2,2,8192,512,1,zero1,0">70B on 256 GPUs</button>
+		<button type="button" class="smp-btn" data-preset="405b,8192,8,8,1,16,8192,2048,1,zero1,1">405B on 8,192</button>
+		<button type="button" class="smp-btn" data-preset="8b,8,8,1,1,1,8192,64,1,fsdp,1">8B on one server</button>
+		<button type="button" class="smp-btn" data-best>Fastest that fits</button>
+	</div>
+	<fieldset>
+		<legend>Job and cluster</legend>
+		<label
+			>model
+			<select data-k="model">
+				{MODELS.map((m) => <option value={m.id} selected={m.id === model}>{m.name}</option>)}
+			</select>
+		</label>
+		{
+			sliders
+				.filter((x) => x.group === "job")
+				.map((x) => (
+					<label>
+						{x.name}
+						<input type="range" data-k={x.k} min={x.min} max={x.max} step="1" value={Math.log2(x.value)} />
+						<strong data-out={x.k}>{num(x.value)}</strong>
+					</label>
+				))
+		}
+	</fieldset>
+	<fieldset>
+		<legend>Mesh and memory policy</legend>
+		{
+			sliders
+				.filter((x) => x.group === "mesh")
+				.map((x) => (
+					<label>
+						{x.name}
+						<input type="range" data-k={x.k} min={x.min} max={x.max} step="1" value={Math.log2(x.value)} />
+						<strong data-out={x.k}>{num(x.value)}</strong>
+					</label>
+				))
+		}
+		<label
+			>training state
+			<select data-k="state">
+				{STATES.map(([id, name]) => <option value={id} selected={id === state}>{name}</option>)}
+			</select>
+		</label>
+		<label
+			>activations
+			<select data-k="recompute">
+				<option value="0" selected={!recompute}>kept</option>
+				<option value="1" selected={recompute}>recomputed per layer</option>
+			</select>
+		</label>
+		<label
+			>NVLink reaches
+			<select data-k="server">
+				<option value="8" selected={server === 8}>8 GPUs (one server)</option>
+				<option value="64" selected={server === 64}>64 GPUs (one rack)</option>
+				<option value="1" selected={server === 1}>nothing (network only)</option>
+			</select>
+		</label>
+	</fieldset>
+	<p class:list={["mp-line", { bad: cost.error }]} aria-live="polite">{meshLine(plan, cost)}</p>
+	<div class="mp-halves">
+		<div>
+			<h4>Memory of the fullest GPU</h4>
+			<div data-draw="memory" set:html={drawMemory(cost)} />
+			<p class="mp-key">Line: the {RATES.usable / 1e9} GB a job can use.</p>
+		</div>
+		<div>
+			<h4>One step, if no communication is hidden</h4>
+			<div data-draw="time" set:html={drawTime(cost)} />
+			<p class="mp-key">Line: the step if all communication overlaps with compute.</p>
+		</div>
+	</div>
+	<div class="smp-metrics">
+		<div><span>does it fit?</span><strong data-out="fits" class={v.ok ? "fits" : "over"}>{v.fits}</strong></div>
+		<div><span>time per step</span><strong data-out="step">{v.step}</strong></div>
+		<div><span>MFU</span><strong data-out="mfu">{v.mfu}</strong></div>
+	</div>
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+	import { type Plan, type State, modelById, rankPlans, trainCost } from "./meshPlanner";
+	import { drawMemory, drawTime, meshLine, verdict } from "./meshPlannerDraw";
+
+	const KEYS = ["model", "gpus", "server", "tp", "cp", "pp", "s", "batch", "micro", "state", "recompute"];
+	const PICKS = ["model", "server", "state", "recompute"];
+	for (const fig of document.querySelectorAll<HTMLElement>(".mp-train")) {
+		const knob = (k: string) => fig.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-k=${k}]`);
+		const out = (k: string, text: string) => {
+			const e = fig.querySelector<HTMLElement>(`[data-out=${k}]`);
+			if (e) e.textContent = text;
+			return e;
+		};
+		const size = (k: string) => 2 ** Number(knob(k)?.value ?? 0);
+		const read = (): Plan => ({
+			model: modelById(knob("model")?.value ?? ""),
+			server: Number(knob("server")?.value),
+			state: (knob("state")?.value ?? "dp") as State,
+			recompute: knob("recompute")?.value === "1",
+			gpus: size("gpus"),
+			tp: size("tp"),
+			cp: size("cp"),
+			pp: size("pp"),
+			s: size("s"),
+			batch: size("batch"),
+			micro: size("micro"),
+		});
+		const write = (values: string[]) => {
+			KEYS.forEach((k, i) => {
+				const e = knob(k);
+				if (e) e.value = PICKS.includes(k) ? values[i] : String(Math.log2(Number(values[i])));
+			});
+			draw();
+		};
+		const line = fig.querySelector<HTMLElement>(".mp-line");
+		const draw = () => {
+			const p = read();
+			const c = trainCost(p);
+			for (const k of ["gpus", "tp", "cp", "pp", "s", "batch", "micro"]) out(k, size(k).toLocaleString("en-US"));
+			if (line) {
+				line.textContent = meshLine(p, c);
+				line.classList.toggle("bad", Boolean(c.error));
+			}
+			fig.classList.toggle("impossible", Boolean(c.error));
+			if (c.error) return;
+			for (const [k, html] of [["memory", drawMemory(c)], ["time", drawTime(c)]]) {
+				const e = fig.querySelector(`[data-draw=${k}]`);
+				if (e) e.innerHTML = html;
+			}
+			const v = verdict(c);
+			out("step", v.step);
+			out("mfu", v.mfu);
+			const f = out("fits", v.fits);
+			if (f) f.className = v.ok ? "fits" : "over";
+		};
+		for (const k of KEYS) knob(k)?.addEventListener("input", draw);
+		for (const b of fig.querySelectorAll<HTMLButtonElement>("[data-preset]"))
+			b.addEventListener("click", () => write((b.dataset.preset ?? "").split(",")));
+		fig.querySelector("[data-best]")?.addEventListener("click", () => {
+			const top = rankPlans(read())[0]?.plan;
+			if (top)
+				write([top.model.id, top.gpus, top.server, top.tp, top.cp, top.pp, top.s, top.batch, top.micro, top.state, top.recompute ? 1 : 0].map(String));
+			else if (line) {
+				line.textContent = "No mesh of these sizes fits this job. Add GPUs or shorten the sequences.";
+				line.classList.add("bad");
+			}
+		});
+	}
+</script>

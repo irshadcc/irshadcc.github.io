@@ -91,6 +91,7 @@ export type DiagramKind =
 	| "pipeline-timeline"
 	| "tensor-shard"
 	| "zero-stages"
+	| "parallel-mesh"
 	| "subgraph-hop"
 	| "transformer-block"
 	| "jaxpr-trace"
@@ -263,6 +264,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 		kind: "rollout-policy",
 	},
 	"zero-and-fsdp": { mode: "diagram", kind: "zero-stages" },
+	"choosing-a-parallelism-strategy": { mode: "diagram", kind: "parallel-mesh" },
 
 	// --- DL Frameworks ---
 	"higher-order-operators": { mode: "diagram", kind: "subgraph-hop" },

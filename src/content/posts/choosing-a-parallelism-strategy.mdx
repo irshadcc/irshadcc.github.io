@@ -1,0 +1,501 @@
+---
+title: "Choosing a Parallelism Strategy"
+description: "How to combine DP, FSDP, TP, PP, EP and CP. What each cut buys and costs, how to budget a GPU's memory, how to lay a mesh on a cluster, and recipes for training and serving, with an interactive planner."
+date: 2027-01-03
+tags: [Distributed training, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import CutMap from "../../utils/distributed/CutMap.astro";
+import MeshPlanner from "../../utils/distributed/MeshPlanner.astro";
+import ServingPlanner from "../../utils/distributed/ServingPlanner.astro";
+import LogicalDistributedTopology from "../../component/ProcessGroup/LogicalDistributedTopology.astro";
+
+## Background
+
+The posts on this blog take the parallel dimensions one at a time:
+[data parallelism and ZeRO](/blog/zero-and-fsdp/), [tensor parallelism](/blog/tensor-parallelism/),
+[pipeline parallelism](/blog/pipeline-parallelism/), [expert parallelism](/blog/expert-parallelism/)
+and [context parallelism](/blog/context-parallelism/), with the [collectives](/blog/collective-communication/) they use and the
+[process groups](/blog/distributed-topology/) that hold them. A real job uses several at once. Llama 3 405B
+was trained with four of them on 16,384 GPUs. The hard question is no longer how one cut works, but
+which cuts to use, how large to make each, and which GPUs to put in each group.
+
+That choice matters because a wrong one fails in one of two ways. Either the job does not fit in memory
+and never starts, or it fits and spends a large part of every step waiting for the network. Between those
+two failures there are usually dozens of meshes that work, and their speeds differ by tens of percent.
+
+This post builds the tools to choose. It starts with the six cuts and what each one buys and costs. It
+then derives the memory of one GPU, term by term, and the time of one step. Those two formulas drive an
+interactive planner, which we use to work through a training run of Llama 3 70B on 256 GPUs. After that
+come the placement of each group on the cluster, serving (where the same cuts trade off differently, with
+a worked example on one server), and recipes for both.
+
+## Six cuts
+
+A transformer step has three kinds of data to split: the tokens of the batch, the weights, and the
+training state that goes with the weights. Each form of parallelism cuts one of them along one
+dimension. The figure shows four GPUs under each cut. On the left is who computes which tokens, four
+sequences of four blocks each. On the right is who stores which weights, four layers of eight slices.
+
+<CutMap title="Six ways to cut one step over four GPUs" />
+
+Go through the tabs. Only three cuts split the weights (FSDP, TP and PP), and one more splits the
+experts (EP). DP and CP keep every weight on every GPU. On the token side, DP, FSDP and EP give each
+GPU its own sequences, CP its own blocks of every sequence, and TP and PP make every GPU work on every
+token.
+
+- **Data parallelism** (DP) gives each GPU different sequences and a full copy of the model. The copies
+  add up their gradients once per step with an all-reduce. DP buys throughput and no memory.
+- **Fully sharded data parallelism** (FSDP, ZeRO stage 3) computes like DP but stores each weight, its
+  gradient and its optimizer state in $N$ slices. It gathers each layer just before using it. It buys
+  memory for the training state, paid for with 1.5 times DP's traffic.
+- **Tensor parallelism** (TP) cuts every weight matrix. All GPUs work on every token, each with its
+  slice, and they add up partial results twice per layer in each direction. It buys memory for weights
+  and activations, and in serving it also buys speed.
+- **Pipeline parallelism** (PP) gives each GPU whole layers. It sends only one activation per microbatch
+  to the next stage, but stages sit idle while the pipeline fills and drains. It buys memory over slow
+  links.
+- **Expert parallelism** (EP) is a cut for mixture-of-experts models. It spreads the experts over the
+  GPUs and sends each token to its experts and back with two all-to-alls per layer. It buys memory for
+  parameters that do no extra work per token.
+- **Context parallelism** (CP) cuts each sequence into blocks. The token-wise parts of a layer need no
+  communication, but attention needs the keys and values of earlier blocks, so the GPUs pass them around
+  in every layer. It buys activation memory when sequences are long. The
+  [context-parallelism post](/blog/context-parallelism/) steps through it.<Sidenote>Llama 3's report (§3.3.2)
+  describes a variant that gives each rank two chunks of every
+  sequence to balance the causal mask, and all-gathers the keys and values instead of passing them in a
+  ring.</Sidenote>
+
+| Cut | Splits | Buys | Collective | How often |
+| --- | --- | --- | --- | --- |
+| DP | sequences | throughput | all-reduce of gradients | once per step |
+| FSDP | stored state | memory for state | all-gather, reduce-scatter | every layer, every microbatch |
+| TP | each matrix | memory; speed in serving | all-reduce or reduce-scatter + all-gather | 4 per layer per microbatch |
+| PP | layers | memory over slow links | send and receive | 2 per microbatch |
+| EP | experts | memory for experts | 2 all-to-alls forward, 2 backward | every MoE layer |
+| CP | each sequence | activation memory | pass keys and values | every attention layer |
+
+The last column matters most for placement. The cuts that talk in every layer (TP, EP, CP) must be on
+the fastest links, and those that talk once per step or once per microbatch (DP, PP) can cross the
+network.
+
+## The memory budget
+
+A GPU has to hold three things at once: the weights it computes with, the training state it updates,
+and the activations it saves for the backward pass. We count each for one GPU of a mesh with TP size $t$,
+CP size $c$, PP size $p$ and DP size $d$, with $n = t\,c\,p\,d$ GPUs in all.
+
+### Weights and training state
+
+Mixed-precision Adam stores 16 bytes per parameter: 2 for the bf16 weight, 2 for its gradient and 12 for
+the fp32 master weight and Adam's two moments. [The ZeRO post](/blog/zero-and-fsdp/) derives this. Let
+$\Psi_s$ be the parameters of one pipeline stage. TP splits them $t$ ways. The $d\,c$ GPUs that hold the
+same slice (DP and CP copies see different tokens but store the same weights) can then share the state:
+
+$$
+\begin{aligned}
+M_\text{state} &= \frac{\Psi_s}{t}\,\big(2 + 2 + 12\big) && \text{no sharing: 16 bytes for each of its } \Psi_s/t \text{ parameters} \\
+M_\text{ZeRO-1} &= \frac{\Psi_s}{t}\left(4 + \frac{12}{d\,c}\right) && \text{optimizer state split over the } d\,c \text{ copies} \\
+M_\text{FSDP} &= \frac{\Psi_s}{t}\cdot\frac{16}{d\,c} + 3 \cdot \frac{2\,\Psi_\ell}{t} && \text{all 16 bytes split; 3 full layers held}
+\end{aligned}
+$$
+
+where $\Psi_\ell$ is one layer's parameters. The last term, three full layers in bf16, is what FSDP holds in full while it works: the
+layer it computes, the next one it prefetches, and the gradients of one layer before they are
+reduce-scattered.
+
+For a Llama-style layer of width $h$, key-value width $h_{kv}$ (all key heads together) and SwiGLU
+width $F$, the weights are $W_Q$ and $W_O$ ($h \times h$ each), $W_K$ and $W_V$ ($h \times h_{kv}$
+each), and three $h \times F$ matrices:
+
+$$
+\Psi_\ell = 2h^2 + 2h\,h_{kv} + 3hF
+$$
+
+The first stage also holds the embedding, $hV$ for a vocabulary of $V$, and the last stage the output
+head, another $hV$. For Llama 3 70B ($h = 8192$, $h_{kv} = 1024$, $F = 28{,}672$, $V = 128{,}256$, 80
+layers), $\Psi_\ell = 855.6$ million and $hV = 1.05$ billion, 70.55 billion in all.
+
+### Activations
+
+The backward pass of each layer needs tensors from its forward pass. List them for one token of a
+Llama-style layer with a fused attention kernel, which keeps no $s \times s$ scores:
+
+| Saved for the backward pass of | Tensor | Values per token |
+| --- | --- | ---: |
+| First RMSNorm | its input | $h$ |
+| $W_Q, W_K, W_V$ | the normalized input | $h$ |
+| Attention | $Q$, $K$, $V$ and the output | $2h + 2h_{kv}$ |
+| $W_O$ | the attention output (same tensor as above) | 0 |
+| Second RMSNorm | its input | $h$ |
+| $W_\text{gate}, W_\text{up}$ | the normalized input | $h$ |
+| SiLU and the product | the gate and up outputs, and SiLU of the gate | $3F$ |
+| $W_\text{down}$ | the product | $F$ |
+
+Adding the column, in bf16:
+
+$$
+\begin{aligned}
+a &= h + h + (2h + 2h_{kv}) + h + h + 3F + F && \text{sum of the table} \\
+&= 6h + 2h_{kv} + 4F && \text{collect terms} \\
+\text{bytes per token and layer} &= 2\,(6h + 2h_{kv} + 4F) && \text{2 bytes per value}
+\end{aligned}
+$$
+
+For Llama 3 70B that is $2\,(49{,}152 + 2{,}048 + 114{,}688) = 331{,}776$ bytes, about $40\,h$.<Sidenote>I
+checked the list by running one small layer ($h = 256$, $F = 896$) under PyTorch 2.16's
+`saved_tensors_hooks` and counting distinct storages. It found exactly these tensors, plus fp32 copies of
+the RMSNorm inputs that PyTorch's unfused `rms_norm` keeps. A fused SwiGLU kernel that recomputes
+SiLU and the product would save $2F$ instead of $4F$.</Sidenote> This is the Llama version of
+Korthikanti et al.'s $34\,sbh$ for GPT, which adds dropout masks and a $4h$ MLP.
+
+Now divide by the cuts. TP and sequence parallelism split every one of these tensors $t$ ways, and CP
+splits the tokens $c$ ways, so a GPU keeps $b\,s/(t\,c)$ tokens' worth for a microbatch of $b$ sequences
+of $s$ tokens. A pipeline stage holds $L/p$ layers, and under 1F1B the first stage keeps up to $p$
+microbatches in flight, or $m$ if there are fewer microbatches than that:
+
+$$
+M_\text{act} = \min(p, m)\cdot\frac{L}{p}\cdot\frac{b\,s}{t\,c}\cdot 2\,(6h + 2h_{kv} + 4F)
+$$
+
+Two things stand out. The stage count cancels: $p$ stages with $p$ microbatches in flight keep $L$ layers
+of activations, whatever $p$ is. So PP does not shrink the first stage's activations, only its weights.
+And nothing in the formula depends on $d$: data parallelism never helps activations.
+
+**Recomputation** changes the formula. Keep only each layer's input ($2h$ bytes per token) and run the
+layer's forward pass again just before its backward pass. The saved memory drops by about $20\times$, one
+layer's full set is alive at a time, and the step does a third more compute (one more forward pass on top
+of forward and backward).
+
+### The sum, for Llama 3 70B
+
+Take TP 4, CP 2, PP 2 and DP 16 on 256 GPUs, sequences of 8,192 tokens, one sequence per microbatch and
+512 sequences per step, so $m = 512/16 = 32$ microbatches per pipeline. The first stage holds 40 layers
+and the embedding:
+
+$$
+\begin{aligned}
+\Psi_s/t &= (40 \cdot 855.6\text{M} + 1.05\text{B})/4 = 8.82\text{B} && \text{parameters on one GPU} \\
+M_\text{ZeRO-1} &= 8.82\text{B} \cdot (4 + 12/32) = 35.3 + 3.3 = 38.6\ \text{GB} && d\,c = 16 \cdot 2 = 32 \\
+M_\text{act} &= 2 \cdot 40 \cdot 1024 \cdot 331{,}776\ \text{B} = 27.2\ \text{GB} && \min(2, 32) = 2;\ 8192/(4 \cdot 2) = 1024 \text{ tokens} \\
+M &= 38.6 + 27.2 = 65.8\ \text{GB}
+\end{aligned}
+$$
+
+That is within the 72 GB I allow a job on an 80 GB H100, after the memory CUDA, NCCL and the allocator
+keep for themselves.
+
+## The time of one step
+
+**Compute.** Training costs 6 FLOPs per token for every weight that multiplies it, plus attention. With
+causal attention each token looks at $s/2$ earlier tokens on average, and the scores and the weighted sum
+cost $2h$ multiply-adds per pair in the forward pass; the backward pass costs twice the forward, so the
+factor is $3 \cdot 2$ FLOPs per multiply-add:
+
+$$
+\begin{aligned}
+C_\text{token} &= 6\,(L\,\Psi_\ell + hV) + 3 \cdot 2 \cdot 2h \cdot \frac{s}{2} \cdot L && \text{weights, then attention (embedding: a lookup)} \\
+&= 6\,(L\,\Psi_\ell + hV) + 6\,s\,h\,L
+\end{aligned}
+$$
+
+For Llama 3 70B at $s = 8192$ that is $417.0 + 32.2 = 449.2$ GFLOP per token. I assume each H100 sustains
+600 TFLOP/s, 61% of its 989 TFLOP/s peak, so 4.19 million tokens on 256 GPUs take
+$4.19\text{M} \times 449.2\ \text{GFLOP} / (256 \times 600\ \text{TFLOP/s}) = 12.27$ s.
+
+**Bubble.** The [pipeline post](/blog/pipeline-parallelism/) derives 1F1B's idle time as $(p-1)/m$ of the
+useful time: here $1/32 \times 12.27 = 0.38$ s.
+
+**Communication.** Each cut's collective, with the ring costs from [the collectives
+post](/blog/collective-communication/), $\alpha = 10\ \mu\text{s}$, NVLink at 450 GB/s and the network at
+50 GB/s per GPU. One GPU runs $m\,L/p = 32 \cdot 40 = 1280$ layer passes per step:
+
+| Cut | Message | Per step | Time |
+| --- | --- | --- | ---: |
+| TP | $2 \cdot h \cdot b\,s/c$ = 67.1 MB | 4 all-reduces × 1,280 on 4 GPUs of NVLink | 1.45 s |
+| CP | K and V of one block: $4\,h_{kv} b s/(c\,t)$ = 4.2 MB | 1 exchange × 2 passes × 1,280 | 0.05 s |
+| PP | $2h\,b\,s/(t\,c)$ = 16.8 MB | 2 sends × 32 microbatches, network | 0.02 s |
+| DP | 17.6 GB of gradients per GPU | reduce-scatter and all-gather over 32 copies | 0.37 s |
+
+Check the TP row. A ring all-reduce over 4 GPUs takes $2\,[3\alpha + \tfrac34 \cdot 67.1\ \text{MB} / 450\ \text{GB/s}] = 2\,(30 + 111.8)\ \mu\text{s} = 284\ \mu\text{s}$,
+and $4 \times 1280 \times 284\ \mu\text{s} = 1.45$ s. The DP row uses the two-level reduction of the
+collectives post: the 2 CP ranks among the 32 copies share a server, so each GPU first reduce-scatters
+with its CP partner over NVLink, then reduces its half with the matching GPUs of 15 other servers.
+
+**The step** lies between two bounds. If nothing overlaps, it is the sum, $12.27 + 0.38 + 1.45 + 0.05 + 0.02 + 0.37 = 14.54$ s.
+If everything overlaps, it is the bubble plus the largest of the compute, the NVLink traffic and the
+network traffic: $0.38 + \max(12.27, 1.50, 0.39) = 12.65$ s. The model FLOPs utilization (MFU) is then
+between 51% and 59%. Real jobs land between the bounds: DP's gradient traffic hides well behind the
+backward pass, TP's much less, since each layer waits for its own all-reduce.
+
+## A planner
+
+The planner below puts the two formulas together. Pick a model and a job, then the mesh (DP takes
+whatever GPUs are left), and read the fullest GPU's memory against 72 GB and the step against its two
+bounds. "Fastest that fits" searches all 3,000 combinations of TP, CP and PP sizes up to 16, microbatch,
+state policy and recomputation, and keeps the one with the shortest step when nothing overlaps.
+
+<MeshPlanner title="Memory and time of one training step" caption="A first-order model, not a measurement. Dense Llama 3 shapes on H100s; assumptions listed below." />
+
+Its assumptions, so you know what it leaves out:
+
+- **Hardware.** H100s at 600 TFLOP/s sustained, 80 GB with 72 GB usable, NVLink 450 GB/s inside
+  groups of 8 GPUs (or 64, or none), 50 GB/s per GPU across servers, 10 µs per message.
+- **Model.** Dense Llama 3 shapes. No MoE layers, so no EP. bf16 weights and activations,
+  mixed-precision Adam, unfused SwiGLU activations, fused attention.
+- **Collectives.** Rings, two-level when a group spans servers. TP counted as all-reduces (sequence
+  parallelism sends the same bytes), CP as one exchange of keys and values per block per pass, PP with
+  1F1B and no interleaving.
+- **Left out.** Kernels that run slower on small slices, load imbalance between stages or CP ranks,
+  stragglers, the optimizer step, data loading, and activation memory outside the layers (the logits are
+  counted when $p = 1$).
+
+## Worked example: Llama 3 70B on 256 GPUs
+
+Take the job above: 512 sequences of 8,192 tokens per step, 4.2 million tokens, on 32 servers of 8 H100s.
+Start with the simplest mesh and add cuts only when the numbers say so. Each row is one setting of the
+planner; press its first preset to start from the last row.
+
+| Mesh | State | Activations | Fits? | Step, overlapped to not | MFU |
+| --- | ---: | ---: | --- | ---: | ---: |
+| DP 256 | 1,129 GB | 222 GB | no | 12.3 to 13.5 s | 55 to 61% |
+| FSDP 256 | 9.5 GB | 222 GB | no | 12.3 to 16.2 s | 46 to 61% |
+| FSDP 256, recompute | 9.5 GB | 17.7 GB | yes | 16.4 to 20.2 s | 37 to 46% |
+| TP 8 × DP 32, ZeRO-1 | 38.6 GB | 27.7 GB | yes | 12.3 to 16.3 s | 46 to 61% |
+| TP 4 × CP 2 × PP 2 × DP 16, ZeRO-1 | 38.6 GB | 27.2 GB | yes | 12.7 to 14.5 s | 51 to 59% |
+
+Read it from the top.
+
+1. **DP alone** needs 16 bytes for each of 70.55 billion parameters, 1,129 GB. It cannot run.
+2. **FSDP** divides the state by 256, to 9.5 GB including the gathered layers. But the activations do not
+   shrink: one whole 8,192-token sequence is $80 \cdot 8192 \cdot 331{,}776\ \text{B} = 217$ GB, plus its logits.
+   More FSDP ranks will never fix that.
+3. **Recomputation** brings the activations to 17.7 GB, and the job runs. It pays a third more compute,
+   and FSDP's gathers for 80 layers, twice per sequence, cross the network: 843 GB per GPU per step.
+   This is the slowest mesh that fits.
+4. **TP 8** inside each server splits the weights and the activations 8 ways and keeps everything but the
+   gradient sync on NVLink. It fits without recomputation. But a TP 8 all-reduce carries the full
+   sequence, so TP sends 1.2 TB per GPU per step; if that does not overlap, MFU drops to 46%.
+5. **TP 4 × CP 2** splits the same activations 8 ways too, but CP's messages are keys and values, and
+   with grouped-query attention those are 8 times narrower than the hidden state. Per GPU, TP now sends
+   515 GB and CP 11 GB. CP leaves the weights whole, though, so the state doubles to 74 GB, and **PP 2**
+   halves it again. The pipeline costs a bubble of $1/32$ of the step.
+
+The last row is the planner's first preset. Its "Fastest that fits" button goes further, to TP 1 × CP 8 ×
+PP 8, at 12.9 to 13.5 s. That relies on CP's exchange hiding behind attention, which this model takes
+for granted, and on CP ranks staying balanced. Treat the planner's ranking as a short list to measure,
+not as the answer.<Sidenote>Megatron-LM's guide recommends TP 4, PP 4, CP 2 for Llama 3 70B on 64
+GPUs at 8K tokens ([parallelism guide](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/docs/user-guide/parallelism-guide.md)).
+On 64 GPUs with 512 sequences, the planner ranks that mesh second.</Sidenote>
+
+**A cross-check.** Llama 3 405B was trained with TP 8, PP 16 and DP 64 on 8,192 GPUs, and reports
+430 TFLOP/s per GPU, 43% MFU (Table 4). The planner puts this mesh at 37 to 41% without interleaving; the
+report's interleaved schedule divides the bubble by the number of chunks per GPU, and with 2 the planner
+gives 43 to 49%. On memory the planner disagrees: it counts 82 GB of activations and asks for
+recomputation, while Meta trained "without activation checkpointing" after freeing pipeline buffers
+early. Saving $2F$ instead of $4F$ for SwiGLU would bring the planner's activations to about 50 GB and
+the total to about 65 GB, which fits. The
+report does not say which tensors it keeps, so I could not settle this.
+
+## Mapping the mesh to the cluster
+
+A mesh says how many GPUs each group has. The **rank order** says which GPUs they are. Megatron-LM numbers
+ranks with TP varying fastest, then CP, DP and PP (the [topology post](/blog/distributed-topology/) reads
+the code), and launchers give consecutive ranks to the same server. So the first dimensions in the order
+land on NVLink.
+
+That order should follow how much each cut sends. In the worked example, one GPU sends per step:
+
+| Cut | Sent per GPU per step | Messages in the way of the next layer? |
+| --- | ---: | --- |
+| TP | 515 GB | yes, every layer |
+| CP | 11 GB | yes, every attention layer |
+| DP | 34 GB | no, gradients can be late |
+| PP | 1.1 GB | yes, but once per microbatch |
+
+TP sends 15 times more than anything else and blocks every layer, so it goes first. CP also blocks
+attention, so it goes next, still inside the server. DP sends more than PP but can wait until the
+backward pass ends, which makes it the best user of the network. Here is the same mesh scaled down to 32
+GPUs, TP 4 × CP 2 × DP 2 × PP 2:
+
+<LogicalDistributedTopology
+	parallel={{ tp: 4, cp: 2, dp: 2, pp: 2 }}
+	network={{ gpusPerServer: 8, serversPerPod: 2, spinesPerPod: 2 }}
+	selected={0}
+	title="TP 4 × CP 2 × DP 2 × PP 2 on 8-GPU servers"
+/>
+
+Click rank 0. Its TP group (ranks 0 to 3) and its CP partner (rank 4) share its server; its DP partner
+(rank 8) and its next stage (rank 16) do not. Now set "NVLink reaches" in the planner to "nothing": the
+same mesh with every group on the network takes 24.2 s instead of 14.5 s without overlap, almost all of
+the difference from TP.
+
+Three rules follow:
+
+- **TP, CP and EP inside the NVLink domain.** On 8-GPU servers that caps $t\,c$ (or the EP size) at 8.
+  Larger NVLink domains, such as 72-GPU racks, lift the cap.
+- **PP across servers when the state still does not fit**, and DP over the rest. Use as few stages as
+  fit, because each adds bubble (the pipeline post shows the bubble grows with $p$ at a fixed batch).
+- **DP in two levels.** When a DP group spans servers, reduce inside the server first. HSDP does this for
+  FSDP ([ZeRO post](/blog/zero-and-fsdp/#hsdp-keep-the-gathers-off-the-network)).
+
+**Mixture of experts.** EP sends each token's hidden state to its $k$ experts and back, twice in the
+forward pass and twice in the backward. For DeepSeek-V3 (hidden size 7,168, 8 experts per token, 58 MoE
+layers) in bf16 that is $58 \cdot 4 \cdot 8 \cdot 7168 \cdot 2\ \text{B} = 26.6$ MB per token, against
+about $6 \times 37\text{B} = 222$ GFLOP of compute. At 50 GB/s and 600 TFLOP/s those take 530 µs and
+370 µs: the network time is of the same order as the compute. This is why DeepSeek limits each token to
+experts on 4 nodes and overlaps the all-to-alls with DualPipe, and why 64-way EP spans only 8 nodes
+there.<Sidenote>DeepSeek-V3 trains with PP 16, EP 64 over 8 nodes and ZeRO-1 DP on 2,048 H800s (§3.2).
+Its experts hold 654 billion of the 671 billion parameters
+($58 \cdot 256 \cdot 3 \cdot 7168 \cdot 2048$), so EP, not TP, is what splits the state.</Sidenote>
+The [expert-parallelism post](/blog/expert-parallelism/) covers the transports, and Megatron Core's
+Parallel Folding, which gives attention and experts separate meshes.
+
+## Serving
+
+Serving has no gradients and no optimizer state, so the memory is weights plus **KV cache**, the keys
+and values of every token each sequence has seen. And the unit of work is no longer a step but one token
+per sequence, produced one after another, so the time per output token is a latency that users feel.
+
+### Memory: weights and cache
+
+One token's keys and values take $2 \cdot h_{kv} \cdot 2$ bytes per layer in bf16, or
+$2 \cdot 1024 \cdot 2 \cdot 80 = 327{,}680$ bytes (320 KiB) across Llama 3 70B's 80 layers. TP splits
+both the weights and the cache $t$ ways. With $W$ weights of $B$ bytes each and $S$ cached tokens per
+sequence, the sequences that fit in one replica are
+
+$$
+n_\text{max} = \left\lfloor \frac{72\ \text{GB} - B\,W/t}{S \cdot 327{,}680\ \text{B}/t} \right\rfloor
+$$
+
+### Time per token
+
+A decode step must read every weight and every sequence's cache from HBM. It also does two FLOPs per
+weight per sequence, and two all-reduces of one hidden state per sequence per layer. With $n$ sequences,
+HBM at 3.35 TB/s and the rest as before:
+
+$$
+\begin{aligned}
+T_\text{weights} &= \frac{B\,W}{t \cdot 3.35\ \text{TB/s}} && \text{each GPU reads its slice} \\
+T_\text{cache} &= \frac{n\,S \cdot 327{,}680\ \text{B}}{t \cdot 3.35\ \text{TB/s}} && \text{each sequence's own keys and values} \\
+T_\text{reduce} &= 2L \cdot \min\!\big(\alpha + (t-1)\,M\beta,\ 2[\alpha + \tfrac{t-1}{t} M\beta]\big) && M = 2hn \text{ bytes; one-shot or two-shot} \\
+T &= \max\!\big(T_\text{weights},\ T_\text{compute}\big) + T_\text{cache} + T_\text{reduce}
+\end{aligned}
+$$
+
+The one-shot and two-shot all-reduces are the ones serving engines use for small messages, as the
+[tensor-parallelism post](/blog/tensor-parallelism/#how-many-gpus-in-a-tp-group) explains. I do not let the
+cache reads overlap with the weight reads, since both use the same HBM bandwidth; the compute does
+overlap. A pipeline of $p$ stages adds a hop per stage and needs $p$ batches in flight, as the [pipeline
+post](/blog/pipeline-parallelism/#pipelines-in-inference) derives.
+
+### Worked example: Llama 3 70B on one server
+
+An 8-GPU server can run the model as four TP 2 replicas, two TP 4 replicas or one TP 8 replica. Which
+gives the most tokens per second, if every sequence holds 8,192 cached tokens and each must get a token
+every 50 ms? The table lists the largest batch each layout can take, then its output per GPU:
+
+<ServingPlanner model="70b" bytes={2} context={8192} target={50} title="Decode on 8-GPU servers: most sequences per replica within memory and the time target" caption="Lower bounds on time from HBM bandwidth, compute and NVLink latency; prefill, scheduling and kernel overheads left out. The KV cache is bf16 in both weight precisions." />
+
+Check TP 4 by hand. Its weights are $2 \times 70.55\text{B} / 4 = 35.3$ GB per GPU, which leaves 36.7 GB.
+A sequence's cache is $8192 \times 327{,}680 / 4 = 671$ MB per GPU, so 54 sequences fit. Then:
+
+$$
+\begin{aligned}
+T_\text{weights} &= 2 \times 69.5\text{B} / (4 \times 3.35\ \text{TB/s}) = 10.4\ \text{ms} && \text{all but the embedding} \\
+T_\text{cache} &= 54 \times 8192 \times 327{,}680\ \text{B} / (4 \times 3.35\ \text{TB/s}) = 10.8\ \text{ms} \\
+T_\text{reduce} &= 160 \times (10\ \mu\text{s} + 3 \times 885\ \text{KB} / 450\ \text{GB/s}) = 2.5\ \text{ms} && \text{one-shot, } M = 2 \cdot 8192 \cdot 54 \\
+T &= 10.4 + 10.8 + 2.5 = 23.7\ \text{ms}
+\end{aligned}
+$$
+
+so each GPU produces $54 / 0.0237 / 4 = 569$ tokens per second. The batch is limited by memory, not by the
+50 ms target. TP 8 fits 162 sequences and gives 771 tokens per second per GPU, and two servers as TP 8 ×
+PP 2 give 799. In bf16 the largest group wins, because TP 2 leaves almost no room for the cache: one
+sequence.
+
+Now switch the weights to FP8. The weights halve, and TP 4 fits 81 sequences at 829 tokens per second
+per GPU, ahead of TP 8's 800. Keep FP8 and shorten the context to 1,024 tokens, and TP 2 wins. The best layout moves
+with the workload, in a predictable direction: **memory for the cache pushes toward larger groups, and
+the cost of each group's all-reduces and repeated weight reads pushes toward smaller ones.** A larger
+group reads the weights faster, but every replica reads all of them, so adding replicas costs bandwidth
+that adding a TP rank does not.
+
+Lower the target to 25 ms with FP8 weights and 8,192 tokens. TP 8's batch is now capped by the target
+before its memory fills, and TP 4 wins by more: 829 against 782 tokens per second per GPU.
+
+## Recipes
+
+### Training
+
+1. **Fit first.** Count state at 16 bytes per parameter and activations at $2\,(6h + 2h_{kv} + 4F)$
+   bytes per token per layer. If the state alone does not fit, shard it (ZeRO-1, then FSDP or TP). If the
+   activations do not fit, add TP or CP, and recompute only when they still do not.
+2. **Keep the hottest cuts local.** TP, CP and EP inside the NVLink domain, with the smallest TP that
+   fits. Use PP only for state that is still too large, and as few stages as possible.
+3. **Give the rest to DP**, in two levels when it spans servers, and keep about $F\beta$ tokens per GPU
+   per step (8,000 at 400 TFLOP/s and 50 GB/s) so its traffic can hide ([ZeRO post](/blog/zero-and-fsdp/#prefetching-how-fsdp-overlaps)).
+4. **Fill the pipeline.** Keep the bubble $(p-1)/m$ small with enough microbatches or interleaving, and
+   balance the output head against the layers.
+5. **Measure.** The planner gives bounds. A profile tells you where the real step sits between them.
+
+### Serving
+
+1. **Fit the weights and the cache** for the context you must support. Quantized weights free memory for
+   the cache.
+2. **Use the smallest TP that holds enough cache**, then add replicas. vLLM's guide gives the same order:
+   one GPU if the model fits, TP inside a server if not, and TP × PP across servers, with TP the GPUs per
+   server and PP the number of servers
+   ([vLLM docs](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/docs/serving/parallelism_scaling.md)).
+3. **Keep every per-layer collective off the network** on the decode path. Cross-server TP or EP makes
+   every token wait for the network, twice per layer.
+4. **Treat prefill separately.** Prefill moves many tokens at once and tolerates larger groups and
+   chunked pipelines; decode wants small groups. Disaggregated serving gives each its own layout.
+
+### When the numbers disagree
+
+| Symptom | Likely cause | What to change |
+| --- | --- | --- |
+| Out of memory with many FSDP ranks | activations, not state | TP, CP or recomputation |
+| MFU falls as TP grows | more bytes per FLOP, smaller matrices | smaller TP, more DP |
+| Idle stages at both ends of the step | pipeline bubble | more microbatches, interleaving, fewer stages |
+| A short wait after every microbatch | unequal stages | rebalance layers and the head |
+| Time per token grows with TP in decode | latency of small all-reduces | one-shot all-reduce, smaller TP, more replicas |
+| EP all-to-alls dominate | routing crosses the network | EP inside the node, node-limited routing |
+
+## Summary
+
+- **Each cut splits one thing.** DP splits sequences, FSDP stored state, TP matrices, PP layers, EP
+  experts, CP sequences into blocks. Only DP buys throughput without memory; every other cut buys memory
+  and pays in communication.
+- **Memory is state plus activations.** State is $16\,\Psi_s/t$ bytes per GPU before sharding across the
+  $d\,c$ copies. Activations are $2\,(6h + 2h_{kv} + 4F)$ bytes per token per layer, divided only by TP
+  and CP, and PP leaves the first stage's total unchanged.
+- **Communication decides placement.** TP, CP and EP talk in every layer and stay on NVLink. DP talks
+  once per step and can be late, so it is the best user of the network.
+- **Serving reverses part of the trade.** Without optimizer state the budget is weights plus KV cache,
+  and the best TP size moves with the context length, the precision and the latency target.
+- **Plan, then measure.** A first-order model narrows dozens of meshes to a few. The profile picks
+  between them.
+
+## References
+
+- Shoeybi et al., [Megatron-LM: Training Multi-Billion Parameter Language Models Using Model
+  Parallelism](https://arxiv.org/abs/1909.08053), 2019.
+- Rajbhandari et al., [ZeRO: Memory Optimizations Toward Training Trillion Parameter
+  Models](https://arxiv.org/abs/1910.02054), 2019.
+- Narayanan et al., [Efficient Large-Scale Language Model Training on GPU Clusters Using
+  Megatron-LM](https://arxiv.org/abs/2104.04473), 2021. Section 3 gives the takeaways on combining TP,
+  PP and DP.
+- Korthikanti et al., [Reducing Activation Recomputation in Large Transformer
+  Models](https://arxiv.org/abs/2205.05198), 2022.
+- Llama Team, [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783), 2024. Section 3.3.2 and
+  Table 4 give the 4D parallelism.
+- DeepSeek-AI, [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437), 2024.
+- NVIDIA, [Scalable Training of Mixture-of-Experts Models with Megatron
+  Core](https://arxiv.org/abs/2603.07685), 2026.
+- NVIDIA, [Megatron Core parallelism
+  guide](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/docs/user-guide/parallelism-guide.md).
+- vLLM, [Parallelism and
+  scaling](https://github.com/vllm-project/vllm/blob/1833ee21ebe50955bcbb7429901e5992d9b9405e/docs/serving/parallelism_scaling.md).

@@ -156,7 +156,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 - [x] **N6. Context parallelism: ring attention and Ulysses** — slug `context-parallelism` (done: `/blog/context-parallelism/`) (L5, L6, L7). *Distributed training.* Depends on: E7.
   Rotating keys and values, trading sequence shards for head shards, balancing a causal mask, and a
   sharded KV cache in decode.
-- [~] **N5. Choosing a parallelism strategy** (claimed 2027-01-02 16:56 UTC) — slug `choosing-a-parallelism-strategy` (L5). *Distributed training.* Depends on: E4–E6.
+- [x] **N5. Choosing a parallelism strategy** (done: `/blog/choosing-a-parallelism-strategy/`) — slug `choosing-a-parallelism-strategy` (L5). *Distributed training.* Depends on: E4–E6.
   One page that joins the existing posts: what each cut buys and costs, memory budgeting, mapping the
   mesh to the cluster, and recipes for training and for serving.
 - [ ] **N7. SonicMoE: kernels for fine-grained experts** — slug `sonic-moe` (L6). *CUDA.* Depends on: E3.
