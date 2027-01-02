@@ -83,6 +83,7 @@ export type DiagramKind =
 	| "gpu-sm"
 	| "gpu-allocator"
 	| "ring-allreduce"
+	| "ring-attention"
 	| "fat-tree"
 	| "expert-mesh"
 	| "pathways-hub"
@@ -253,6 +254,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"expert-parallelism": { mode: "diagram", kind: "expert-mesh" },
 	"google-pathways": { mode: "diagram", kind: "pathways-hub" },
 	"pipeline-parallelism": { mode: "diagram", kind: "pipeline-timeline" },
+	"context-parallelism": { mode: "diagram", kind: "ring-attention" },
 	"tensor-parallelism": { mode: "diagram", kind: "tensor-shard" },
 	"train-rollout-mismatch-rl-kernel": {
 		mode: "diagram",

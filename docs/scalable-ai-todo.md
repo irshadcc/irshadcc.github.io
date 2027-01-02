@@ -153,7 +153,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   the transports compared in L7 (DeepEP v1, HybridEP, DeepEP v2). Compare the DeepGEMM megakernel
   already covered with Mixture of Kittens. The post is already about 15,000 words, so consider
   moving "The MoE megakernel" into its own post first.
-- [~] **N6. Context parallelism: ring attention and Ulysses** (claimed 2027-01-02 16:56 UTC) — slug `context-parallelism` (L5, L6, L7). *Distributed training.* Depends on: E7.
+- [x] **N6. Context parallelism: ring attention and Ulysses** — slug `context-parallelism` (done: `/blog/context-parallelism/`) (L5, L6, L7). *Distributed training.* Depends on: E7.
   Rotating keys and values, trading sequence shards for head shards, balancing a causal mask, and a
   sharded KV cache in decode.
 - [~] **N5. Choosing a parallelism strategy** (claimed 2027-01-02 16:56 UTC) — slug `choosing-a-parallelism-strategy` (L5). *Distributed training.* Depends on: E4–E6.

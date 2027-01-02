@@ -1,0 +1,542 @@
+---
+title: "Context Parallelism: Ring Attention and Ulysses"
+description: "When one sequence is too long for a GPU, split its tokens over several. This post steps through ring attention and Ulysses, counts the bytes each sends, balances a causal mask across ranks, and shards the KV cache for decoding, with every variant checked against dense attention."
+date: 2027-01-03
+tags: [Distributed training, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import DataPlot from "../../utils/charts/DataPlot.astro";
+import LayoutPanels from "../../utils/cute/LayoutPanels.astro";
+import {
+	decodeEdges,
+	decodeNodes,
+	decodePlot,
+	overlapPlot,
+	ulyssesPanels,
+	volumePlot,
+} from "../../utils/distributed/contextParallelFigures";
+import RingAttentionSteps from "../../utils/distributed/RingAttentionSteps.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+
+## Background
+
+Suppose you want to train on sequences of a million tokens. With Llama 3 8B, one activation of 4,096
+numbers per token takes 8.6 GB in bf16, a 2-byte format. Training keeps several of those per layer, for 32 layers. Reducing the
+batch does not help: it is already a single sequence.
+
+The way out is to cut the sequence itself. **Context parallelism** (CP) gives each GPU, or **rank**, some
+of the tokens, for the whole forward and backward pass. Most of a transformer does not notice. Layer norms, the MLP and the
+projections to queries, keys and values treat every token on its own. Attention does notice, because a
+token has to look at the keys and values of tokens that live on other ranks.
+
+So context parallelism comes down to one question: how do you compute attention when the sequence is
+spread out? The post covers two answers, **ring attention** and **Ulysses**, and how many bytes
+each sends. Then it looks at how a causal mask leaves ranks waiting for each other, and how to fix it. It ends with decoding,
+where the KV cache is what gets split.<Sidenote>Megatron-LM's *sequence parallelism* is something else. It splits only the activations between
+tensor-parallel layers, and gathers the full sequence before each of them. See [Tensor
+Parallelism](/blog/tensor-parallelism/#sequence-parallelism). DeepSpeed-Ulysses calls itself sequence
+parallelism too, but it is context parallelism in the sense used here.</Sidenote>
+
+## Ring attention
+
+### Merging partial results
+
+Take one query $q$ and write $s_j$ for its score against key $j$, and $v_j$ for the value. Its output is
+$o = \sum_j e^{s_j} v_j / \sum_j e^{s_j}$. The keys are spread over $p$ ranks: the **block** of tokens on rank $r$ is $B_r$.
+
+Each block can be processed alone if it returns two things: its own softmax average, and the log of its
+own denominator:
+
+$$
+\ell_r = \log \sum_{j \in B_r} e^{s_j}, \qquad
+o_r = \frac{\sum_{j \in B_r} e^{s_j} v_j}{e^{\ell_r}}.
+$$
+
+These are enough to recover the full answer:
+
+$$
+\begin{aligned}
+o &= \frac{\sum_r \sum_{j \in B_r} e^{s_j} v_j}{\sum_r \sum_{j \in B_r} e^{s_j}}
+  && \text{group the keys by block} \\
+&= \frac{\sum_r e^{\ell_r}\, o_r}{\sum_r e^{\ell_r}}
+  && \text{definitions of } o_r \text{ and } \ell_r
+\end{aligned}
+$$
+
+The result is a weighted average of the partial outputs, and it does not depend on the order in which the blocks arrive.
+[FlashAttention](/blog/flash-attention/#online-softmax) uses the same trick to work through tiles on
+one GPU. Here the tiles sit on different GPUs.
+
+### Rotating the keys and values
+
+A rank could first collect all keys and values with an
+[all-gather](/blog/collective-communication/#all-gather) and then run ordinary attention. That is simple, but every rank
+then holds the full sequence's keys and values: 4.3 GB per layer for our million tokens.
+
+**Ring attention** (Liu et al., 2023) keeps the queries where they are and passes the key/value blocks
+around. Every rank does the following $p$ times:
+
+1. Start sending the current block to the next rank and receiving one from the previous rank.
+2. Meanwhile, compute attention between the local queries and the current block, and merge the result.
+3. Switch to the block that arrived.
+
+After $p - 1$ moves, every query block has met every key/value block. A rank only ever holds two blocks: the one
+in use and the one arriving. Step through it with 4 ranks and 16 tokens. The colour of a block is the
+rank it started on, so follow the colours as they move right.
+
+<RingAttentionSteps
+	placement="contiguous"
+	causal={false}
+	title="Ring attention without a mask"
+	caption="Rows are a rank's queries, columns are the keys it holds this round. The large square is the whole attention matrix filling in. Without a mask every rank is busy in every round."
+/>
+
+### In code
+
+This is the whole algorithm in PyTorch. `positions[r]` lists the tokens that rank `r` owns, and the mask
+is built from those positions.
+
+```python
+import torch
+import torch.distributed as dist
+
+def partial_attention(q, k, v, mask):
+    """Attention over one block, and the log of its softmax denominator."""
+    s = q @ k.transpose(-1, -2) / q.shape[-1] ** 0.5
+    s = s.masked_fill(~mask, -torch.inf)
+    lse = s.logsumexp(-1, keepdim=True)
+    return (s - lse).exp().nan_to_num() @ v, lse    # fully masked row: 0, -inf
+
+def merge(out, lse, o, l):
+    new = torch.logaddexp(lse, l)
+    return out * (lse - new).exp() + o * (l - new).exp(), new
+
+def ring_attention(q, kv, positions):
+    """q: [heads, c, d]. kv: [2, kv_heads, c, d], this rank's keys and values."""
+    rank, p = dist.get_rank(), dist.get_world_size()
+    out, lse = torch.zeros_like(q), torch.full_like(q[..., :1], -torch.inf)
+    for i in range(p):
+        reqs = []
+        if i < p - 1:
+            incoming = torch.empty_like(kv)
+            reqs = [dist.isend(kv, (rank + 1) % p),
+                    dist.irecv(incoming, (rank - 1) % p)]
+        source = (rank - i) % p            # where the current block started
+        mask = positions[rank][:, None] >= positions[source][None, :]
+        k, v = kv.repeat_interleave(q.shape[0] // kv.shape[1], dim=1)
+        out, lse = merge(out, lse, *partial_attention(q, k, v, mask))
+        for r in reqs:
+            r.wait()
+        if reqs:
+            kv = incoming
+    return out
+```
+
+I ran it on 2, 4 and 8 CPU processes, with random inputs, a causal mask, rotary positions and fewer key/value heads
+than query heads. The largest difference from PyTorch's dense attention was $1.3 \times 10^{-15}$ in
+double precision, which is rounding error.
+
+One bug is easy to make. A rank holds tokens 32 to 47, and labels them 0 to 15. Position embeddings and the mask must
+use the **global** positions. With local positions in the rotary embedding, the same test was off by up to 2.0, with no error message.
+
+## Ulysses
+
+### Trading tokens for heads
+
+Ring attention moves keys and values to the queries. **DeepSpeed-Ulysses** (Jacobs et al., 2023) uses a
+different fact: attention heads do not interact. One head needs all tokens, but it does not need the other
+heads.
+
+So before attention, the ranks exchange data. Each rank starts with all heads of its own tokens and ends with all tokens of
+its own heads. This is an [all-to-all](/blog/collective-communication/#all-to-all): every rank sends a
+different piece to every other rank. Queries, keys and values all take this trip.
+
+<LayoutPanels panels={ulyssesPanels} label="Layout before and after the exchange" />
+
+Switch between the tabs. Horizontal bands turn into vertical ones. Each rank then runs ordinary attention, with
+any kernel it likes, over the full sequence. A second all-to-all turns the output back into bands of tokens for the
+MLP.
+
+```python
+def exchange(x, split, join):
+    send = [t.contiguous() for t in x.chunk(dist.get_world_size(), dim=split)]
+    recv = [torch.empty_like(t) for t in send]
+    dist.all_to_all(recv, send)
+    return torch.cat(recv, dim=join)
+
+def ulysses_attention(q, k, v):
+    """q: [heads, c, d]. k, v: [kv_heads, c, d]. Ranks own contiguous tokens."""
+    q, k, v = (exchange(x, split=0, join=1) for x in (q, k, v))
+    k, v = (x.repeat_interleave(q.shape[0] // k.shape[0], dim=0) for x in (k, v))
+    L = q.shape[1]                     # q is now [heads / p, L, d]
+    out, _ = partial_attention(q, k, v, torch.ones(L, L, dtype=torch.bool).tril())
+    return exchange(out, split=1, join=0)    # back to [heads, c, d]
+```
+
+The same test gives the same agreement with dense attention, $1.3 \times 10^{-15}$.
+
+### The limit: key/value heads
+
+Ulysses splits heads, so there must be enough of them. With [grouped-query
+attention](/blog/grouped-query-and-multi-head-latent-attention/), several query heads share one key/value head, and the scarce
+ones are the key/value heads. Llama 3 8B has 32 query heads but only 8 key/value heads, so 8 ranks is the natural limit. Beyond that, a
+key/value head has to be copied to several ranks. DeepSpeed refuses instead: it
+[asserts](https://github.com/deepspeedai/DeepSpeed/blob/e08f4040cc6e661222b671b4c935559d579d0d31/deepspeed/sequence/layer.py#L33-L36)
+that there are at least as many key/value heads as ranks.
+
+## How many bytes each one sends
+
+Let the sequence have $L$ tokens, so a rank holds $c = L/p$. One token's queries take $D$ numbers over all heads.
+Its keys take $D_{kv}$, and its values another $D_{kv}$. A number takes $b$ bytes. Count what one rank sends for one layer, forward.
+
+**Ring.** One message is the keys and values of $c$ tokens, and there are $p - 1$ of them:
+
+$$
+\begin{aligned}
+V_\text{ring} &= (p - 1) \cdot 2c D_{kv}\, b
+  && \text{messages} \times \text{size} \\
+&= 2L D_{kv}\, b \left(1 - \frac{1}{p}\right)
+  && \text{substitute } c = L/p
+\end{aligned}
+$$
+
+**Ulysses.** A rank starts with $c$ tokens of queries, keys and values: $c(D + 2D_{kv})$ numbers. It keeps the
+$1/p$ that belongs to its own heads and sends the rest. The output has the size of the queries and makes the
+return trip the same way:
+
+$$
+\begin{aligned}
+V_\text{uly} &= \frac{p-1}{p}\, c\,(D + 2D_{kv})\, b + \frac{p-1}{p}\, c\, D\, b
+  && \text{there, and back} \\
+&= \frac{p-1}{p}\, c \cdot 2(D + D_{kv})\, b
+  && \text{collect terms} \\
+&= \frac{2L(D + D_{kv})\, b}{p}\left(1 - \frac{1}{p}\right)
+  && \text{substitute } c = L/p
+\end{aligned}
+$$
+
+Write $g = D / D_{kv}$ for the number of query heads per key/value head, and divide:
+
+$$
+\begin{aligned}
+\frac{V_\text{ring}}{V_\text{uly}} &= \frac{2L D_{kv}\, b}{2L(D + D_{kv})\, b / p}
+  && \text{the factor } 1 - 1/p \text{ cancels} \\
+&= \frac{p}{g + 1}
+  && \text{divide top and bottom by } 2L D_{kv}\, b
+\end{aligned}
+$$
+
+More ranks shrink each rank's share of the Ulysses traffic. They do not shrink the ring's, because every rank still
+has to see every key and value. But Ulysses also moves the queries and the outputs, which are $g$ times as large as the keys. So for a small group
+the ring sends less. Llama 3 8B has $g = 4$, and the two are equal at $p = 5$.
+
+<DataPlot
+	{...volumePlot}
+	title="Bytes sent by each rank for one layer of Llama 3 8B"
+	caption="From the formulas above, bf16, forward pass only. Past 8 ranks the Ulysses line includes the copies of key/value heads."
+/>
+
+The test script also counted the numbers each rank sent. They match both formulas exactly for all three group
+sizes. With 8 ranks, 32 query heads and 8 key/value heads, the ring sends 1.6 times as much, which is $8/5$.<Sidenote>The
+Ulysses paper gives $4Nh/P$ per layer, with $N$ tokens and width $h$. That is our formula with $D_{kv} = D$, before grouped-query
+attention, and without the factor $1 - 1/p$.</Sidenote>
+
+**Training sends more.** In the backward pass, Ulysses runs the same exchanges in reverse, which doubles its bytes. The
+ring has to bring the gradients of the keys and values home, and the keys and values themselves are needed
+again. NVIDIA's Transformer Engine, which runs attention for Megatron-LM, [sends both
+together](https://github.com/NVIDIA/TransformerEngine/blob/e50b4f7448c693ae035034ca144f4168144d2f9b/transformer_engine/pytorch/attention/dot_product_attention/context_parallel.py#L2627-L2631), so its backward
+messages are twice as large as its forward ones.
+
+## Hiding the communication
+
+Bytes are only half the story. The ring sends one block while it computes on another, so its
+communication can cost no time at all. In Ulysses, attention cannot start before the exchange is done, and the exchange back cannot start
+before there is output.
+
+When does the ring hide its transfers? Each round must compute for at least as long as it sends. Let the GPU do $F$ FLOP/s and
+the link carry $W$ bytes/s. Comparing one query with one key costs $4D$ FLOPs over all heads: $2D$ for the score and
+$2D$ to add the value. With a balanced causal mask, which the next section sets up, a round has $c^2/2$ such pairs.
+
+$$
+\begin{aligned}
+\frac{4D \cdot c^2/2}{F} &\ge \frac{2c D_{kv}\, b}{W}
+  && \text{compute time} \ge \text{transfer time} \\
+\frac{Dc}{F} &\ge \frac{D_{kv}\, b}{W}
+  && \text{divide both sides by } 2c \\
+c &\ge \frac{b}{g} \cdot \frac{F}{W}
+  && \text{solve for } c \text{, with } g = D/D_{kv}
+\end{aligned}
+$$
+
+The transfer grows with $c$ and the work with $c^2$, so **long blocks hide their communication and
+short ones don't**. This leaves out the fixed delay of a message.<Sidenote>Liu et al. get $c \ge F/B$, where $B$ is their bandwidth. They
+count the full square of pairs and one key/value head per query head in a 2-byte format. Put $g = 1$, $b = 2$ and twice the work
+into the formula above and you get theirs.</Sidenote>
+
+An H100 reaches at most $F = 989$ TFLOP/s in bf16. Over a 400 Gb/s network link, $W = 50$ GB/s, a block needs
+9,890 tokens. Over NVLink at 450 GB/s it needs 1,099. Using the peak rate is the strict case: a slower GPU gives the transfer more time.
+
+### Worked example: 131,072 tokens on 8 GPUs
+
+Take one layer of Llama 3 8B, with $c = 16{,}384$, all 8 GPUs on different servers, and 10 µs of delay per message.
+
+| | Ring | Ulysses |
+| --- | ---: | ---: |
+| Sent per rank | 7 × 67.1 = 469.8 MB | 293.6 MB |
+| Attention arithmetic | 8 × 2.22 = 17.8 ms | 17.8 ms |
+| Transfer time | 7 × 1.35 = 9.5 ms | 6.0 ms |
+| Transfer time that shows | 0 | 6.0 ms |
+| **Layer time** | **17.8 ms** | **23.8 ms** |
+
+Check one entry: a ring message is $2 \times 16{,}384 \times 1{,}024 \times 2 = 67.1$ MB, and at 50 GB/s it takes 1.34 ms plus the
+delay. That is less than the 2.22 ms of work in a round, so it stays hidden. The ring sends 60% more and is still faster.
+
+The same comparison at other lengths:
+
+<DataPlot
+	{...overlapPlot}
+	title="Time of one causal attention layer on 8 servers, relative to its arithmetic"
+	caption="A model with peak rates, 50 GB/s and 10 µs per message, not a measurement. At 1 the communication is free. The contiguous ring is explained in the next section."
+/>
+
+At 16,384 tokens a round has too little work to hide anything, and the smaller Ulysses traffic wins. From about
+32,000 tokens the ring is ahead, and from about 80,000 it is free. Inside one server, NVLink is nine times as fast, and the choice matters much less: at
+131,072 tokens, Ulysses' exchanges would take 0.8 ms.
+
+### Using both
+
+With more ranks the blocks get short. At 131,072 tokens on 32 GPUs, $c$ is 4,096, and a ring over the network takes 10.9 ms
+per layer for 4.4 ms of arithmetic.
+
+Now suppose the 32 GPUs are 4 servers of 8. Run Ulysses inside each server, over NVLink, and a ring of length 4 across
+servers. Each GPU then holds 8 times as many tokens of 1/8 as many heads:
+
+- The **message** keeps its size: $2 \cdot 8c \cdot \frac{D_{kv}}{8}\, b = 2c D_{kv}\, b$, which is 16.8 MB.
+- The **work** per round is 8 times as large: $4 \cdot \frac{D}{8} \cdot \frac{(8c)^2}{2} = 8 \cdot \left(4D \cdot \frac{c^2}{2}\right)$.
+
+A round now computes for 1.11 ms and sends for 0.35 ms, so the network is hidden. The two exchanges inside the server add
+0.3 ms, for 4.8 ms in total. Megatron-LM calls this
+[`a2a+p2p`](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/transformer/transformer_config.py#L1441-L1454).
+Its other settings are `p2p` (the ring), `a2a` (Ulysses) and `all_gather`.
+
+## Balancing a causal mask
+
+Language models use a **causal mask**: a token may only look at itself and earlier tokens. That removes about half of the
+query–key pairs. It does not make ring attention twice as fast, and this figure shows why. It starts at round 1.
+
+<RingAttentionSteps
+	placement="contiguous"
+	round={1}
+	title="Ring attention with a causal mask"
+	caption="Grey pairs are masked. Hatching is time spent waiting for the slowest rank. Switch to Paired chunks to see the waiting disappear."
+/>
+
+Rank 0 holds the first tokens of the sequence. In round 1 it receives the last ones, which it may not look at. In the same round
+rank 3 has a full block. The blocks move together, so everyone waits for rank 3.
+
+Count the pairs. In round 0 each rank meets its own block, a triangle with $c(c+1)/2$ pairs. In every later round some rank has a full block
+of $c^2$:
+
+$$
+T_\text{contiguous} = \frac{c(c+1)}{2} + (p-1)\,c^2
+$$
+
+With $c = 4$ and $p = 4$ that is $10 + 3 \times 16 = 58$ pairs. The total work is $16 \times 17 / 2 = 136$ pairs, so 34 per rank would be enough.
+
+### Pairing early and late chunks
+
+Megatron-LM cuts the sequence into $2p$ chunks of $h = c/2$ tokens and gives rank $r$ chunks $r$ and
+$2p - 1 - r$: [one early, one
+late](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/megatron/core/utils.py#L2819-L2874).
+Press **Paired chunks** in the figure. Every rank now has 10 pairs in round 0 and 8 in every other round.
+
+This balance is exact for any size. Let rank $r$ hold a block from another rank $s$. There are four combinations of chunks:
+
+| Queries | Keys | Allowed? |
+| --- | --- | --- |
+| early, chunk $r$ | late, chunk ${2p-1-s}$ | never: early chunks are $0$ to $p-1$, late ones $p$ to $2p-1$ |
+| late, chunk ${2p-1-r}$ | early, chunk $s$ | always, for the same reason |
+| early, chunk $r$ | early, chunk $s$ | only if $s < r$ |
+| late, chunk ${2p-1-r}$ | late, chunk ${2p-1-s}$ | only if $s > r$ |
+
+Since $s \ne r$, exactly one of the last two rows holds. So two of the four combinations are fully allowed and two are fully
+masked, for every rank and every round:
+
+$$
+\begin{aligned}
+\text{pairs per later round} &= 2h^2 = \frac{c^2}{2}
+  && h = c/2 \\
+T_\text{paired} &= \frac{c(c+1)}{2} + (p-1)\frac{c^2}{2}
+  && \text{round 0 is a triangle, as before} \\
+&= \frac{pc^2 + c}{2}
+  && \text{collect terms}
+\end{aligned}
+$$
+
+For our example this is $(64 + 4)/2 = 34$, the minimum. Now compare the two:
+
+$$
+\begin{aligned}
+\frac{T_\text{contiguous}}{T_\text{paired}}
+&= \frac{c^2 + c + 2(p-1)c^2}{pc^2 + c}
+  && \text{multiply both by } 2 \\
+&\approx \frac{2p - 1}{p} = 2 - \frac{1}{p}
+  && \text{drop } c \text{ against } c^2 \text{, safe for blocks of thousands}
+\end{aligned}
+$$
+
+On 8 ranks, contiguous blocks take 1.875 times as long. That is the flat line in the earlier plot.
+
+The table has a second use. If $s < r$, all queries look at the early half of the keys. If $s > r$, only the late half
+of the queries looks at all the keys. Both are plain rectangles, so the kernel needs **no mask at all** after round 0. Transformer Engine
+[does exactly this](https://github.com/NVIDIA/TransformerEngine/blob/e50b4f7448c693ae035034ca144f4168144d2f9b/transformer_engine/pytorch/attention/dot_product_attention/context_parallel.py#L2018-L2034).
+
+### Striping
+
+**Striped attention** (Brandon et al., 2023) deals tokens out like cards: rank $r$ gets tokens $r, r + p, r + 2p$ and so on. Every block
+is then a triangle, with or without its diagonal. That is nearly balanced: 40 pairs in our example, and the gap to 34 vanishes for
+long blocks. But a GPU kernel skips work in whole tiles, and a triangle has many half-masked tiles on its edge. The authors measured up to 1.45× higher training throughput
+than contiguous blocks on 8 A100s, and 1.65× on 16 TPUv4 chips.
+
+Ulysses needs none of this. Each rank has the full triangle for its heads, so all ranks do the same work.
+
+## Decoding with a sharded KV cache
+
+[Decoding](/blog/kv-cache-and-paged-attention/) produces one token at a time, and each new token looks at the keys and values of all
+earlier ones. For Llama 3 8B the cache takes 128 KiB per token. A million tokens (2<sup>20</sup>) need 137 GB, more than an 80 GB H100
+has. And each step has to read all of it.
+
+Rotating the cache would be absurd: gigabytes would travel to meet one query. So turn the ring around. **The cache stays, and the query goes to
+it.** Every rank runs attention on its own part of the cache, then the ranks merge the partial results with
+the formula from the start of this post.
+
+<BoxDiagram nodes={decodeNodes} edges={decodeEdges} selected="m" grid={{ cellW: 122, cellH: 52, gapX: 8, gapY: 40 }} title="One query, six cached tokens on three ranks" />
+
+Here the values are $(4, 2)$, $(1, 3)$ and $(5, 0)$. Rank 1 has the highest scores, $2$ and $1$, so its $\ell = \log(e^2 + e^1) = 2.313$ is the largest and its output gets
+weight $10.107 / 15.193 = 0.665$. Averaging the three outputs without weights would give 2.885 instead of 2.199.
+
+The size of the merge does not depend on the length of the cache. A rank sends one output row and one $\ell$ per head, about 16.5 kB per layer in
+FP32. Messages that small cost almost only the delay $\alpha$. With [recursive
+doubling](/blog/collective-communication/#comparing-all-reduce-algorithms), which takes $\log_2 p$ steps, and $S$ cached tokens of $\kappa$ bytes each, a step takes about
+
+$$
+t \approx \underbrace{\frac{S\kappa}{p\,\beta}}_{\text{read the cache}}
++ \underbrace{\frac{M_\text{weights}}{\beta}}_{\text{read the weights}}
++ \underbrace{n_\text{layers}\, \alpha \log_2 p}_{\text{merge}}
+$$
+
+where $\beta = 3.35$ TB/s is the memory bandwidth, $M_\text{weights}$ is 15 GB and $\alpha$ is again 10 µs. This drops the arithmetic and the transfer time of the merge, which are small here.
+
+<DataPlot
+	{...decodePlot}
+	title="One token of Llama 3 8B with a million cached tokens"
+	caption="A best-case model, not a measurement. Splitting the sequence divides the time to read the cache. It does not touch the weights, and every doubling adds a merge step per layer."
+/>
+
+On 8 GPUs, reading the cache takes 5.1 ms, and a step 10.6 ms. Going to 64 GPUs saves only another 3.5 ms. Context
+parallelism copies the weights to every rank, so each one still reads all 15 GB. Helix Parallelism (Bhatia et al., 2025) deals with this by switching layouts
+inside every layer: it splits the cache during attention and the weights, tensor-parallel, during the MLP. Its published speed-ups come from a simulator.
+
+**Measured results are mixed.** Yang et al. (2024) served Llama 3 405B on H100 servers with 8 GPUs each, with a prompt of 128K tokens and a batch of one. Their
+decode passes the query around a ring and then returns the partial outputs with an all-to-all.
+
+| Servers | Time to first token | Time per later token |
+| ---: | ---: | ---: |
+| 1 | 42.0 s | 46.3 ms |
+| 2 | 21.0 s | 60.2 ms |
+| 4 | 11.0 s | 71.3 ms |
+
+Reading the prompt (**prefill**) is long blocks and heavy arithmetic, and it scales almost perfectly. Decoding got *slower*: at 128K tokens the cache fits on one server, and the extra
+messages, plus padding the one query to fill every rank, cost more than the faster reads saved. The authors suggest separate layouts for prefill and decode. So split the cache when it does not fit, or when reading it dominates the step, and not before.
+
+**New tokens need a home too.** If they all went to the last rank, its memory would fill up first. Helix appends to one rank for a fixed number
+of steps, such as 16, and then moves on to the next.
+
+## Which one to use
+
+| | Ring | Ulysses | All-gather |
+| --- | --- | --- | --- |
+| What moves | Keys, values | Queries, keys, values, outputs | Keys, values |
+| Sent per rank | $2LD_{kv}b\,(1 - 1/p)$ | $2L(D + D_{kv})b\,(1 - 1/p)/p$ | as the ring |
+| Overlaps with compute | Yes | No | No |
+| Extra memory | One more block | None, same size after the exchange | Keys and values of all $L$ tokens |
+| Limit | Blocks long enough to hide the transfer | Ranks ≤ key/value heads | Memory |
+| Causal mask | Needs paired or striped tokens | Balanced already | Needs paired or striped tokens |
+
+In training, CP copies the weights to every rank, so their gradients have to be summed over the CP group as well as over the data-parallel
+group. [Distributed Topology](/blog/distributed-topology/) shows the process group Megatron-LM builds for that.
+
+## Exercises
+
+**1. (Compute it.)** A model has 64 query heads and 64 key/value heads. You run CP on 8 ranks. Which method sends fewer bytes, and by what factor?
+
+<details>
+<summary>Answer</summary>
+
+$g = 1$, so $V_\text{ring} / V_\text{uly} = 8 / 2 = 4$. Ulysses sends a quarter of the ring's bytes. With full multi-head attention
+Ulysses sends less for any $p > 2$.
+
+</details>
+
+**2. (Prove it.)** Show that with contiguous blocks, rank $r$ computes $rc^2 + c(c+1)/2$ pairs in total, and check that the ranks together do all $L(L+1)/2$.
+
+<details>
+<summary>Answer</summary>
+
+Rank $r$ sees $r$ earlier blocks in full, $c^2$ each, its own triangle, and nothing of the later blocks. Sum over the ranks:
+
+$$
+\begin{aligned}
+\sum_{r=0}^{p-1} \left(rc^2 + \tfrac{c(c+1)}{2}\right)
+&= \frac{p(p-1)}{2} c^2 + \frac{pc(c+1)}{2}
+  && \textstyle\sum_r r = p(p-1)/2 \\
+&= \frac{pc\,(pc - c + c + 1)}{2}
+  && \text{factor out } pc/2 \\
+&= \frac{L(L+1)}{2}
+  && pc = L
+\end{aligned}
+$$
+
+For the example: $10 + 26 + 42 + 58 = 136$.
+
+</details>
+
+**3. (Explain it.)** A ring hides its transfers on 8 ranks. You move the same sequence to 16 ranks, and it no longer does. Why, when every message is now half as large?
+
+<details>
+<summary>Answer</summary>
+
+The block $c$ is half as long, so a message takes half the time, but the work in a round falls to a quarter. The
+ratio of work to transfer is proportional to $c$ and halves. Either use Ulysses inside the servers to make the ring shorter, or accept fewer ranks.
+
+</details>
+
+**4. (Compute it.)** How many GPUs does Llama 3 8B need to hold the cache of one request with four million ($2^{22}$) tokens, if each has 60 GB to spare after the weights?
+
+<details>
+<summary>Answer</summary>
+
+$2^{22} \times 131{,}072$ bytes is 549.8 GB. Divided by 60 GB that is 9.2, so 10 GPUs.
+
+</details>
+
+## Summary
+
+- **Context parallelism splits the tokens of one sequence over ranks.** Only attention has to communicate. Partial results merge exactly if each
+  comes with the log of its softmax denominator.
+- **Ring attention rotates keys and values.** Each rank sends nearly all of them, $2LD_{kv}b$ bytes, however many ranks there are. The transfer is free once blocks
+  are longer than $\frac{b}{g} \cdot \frac{F}{W}$ tokens.
+- **Ulysses swaps tokens for heads and back.** Its bytes per rank shrink with $p$, but they cannot hide behind the computation, and the number of key/value heads limits $p$.
+- **A causal mask makes contiguous blocks up to $2 - 1/p$ times slower.** Pairing an early chunk with a late one balances every round exactly.
+- **In decode, leave the cache in place and merge small summaries.** This buys memory and bandwidth, and pays one round of messages per layer and token.
+
+## References
+
+- H. Liu, M. Zaharia, P. Abbeel, [Ring Attention with Blockwise Transformers for Near-Infinite Context](https://arxiv.org/abs/2310.01889), 2023
+- S. A. Jacobs et al., [DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models](https://arxiv.org/abs/2309.14509), 2023
+- W. Brandon et al., [Striped Attention: Faster Ring Attention for Causal Transformers](https://arxiv.org/abs/2311.09431), 2023
+- A. Yang et al., [Context Parallelism for Scalable Million-Token Inference](https://arxiv.org/abs/2411.01783), 2024
+- N. Bhatia et al., [Helix Parallelism: Rethinking Sharding Strategies for Interactive Multi-Million-Token LLM Decoding](https://arxiv.org/abs/2507.07120), 2025
+- NVIDIA, [Megatron Core: Context Parallel Overview](https://github.com/NVIDIA/Megatron-LM/blob/ff7fe98d1575d9a9b7a676e6919e83e8aa011e3a/docs/user-guide/features/context_parallel.md), commit `ff7fe98`
+- Berkeley, [Scalable AI](https://scalable-ai.eecs.berkeley.edu/F2026/), Fall 2026, lectures 5 and 6, which decided what this post covers
