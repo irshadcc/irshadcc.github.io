@@ -78,7 +78,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 
 ## 1. Foundations the rest links to
 
-- [ ] **N2. A transformer on the roofline** — slug `transformer-roofline` (L2, L3). *Systems.* Depends on: none.
+- [~] **N2. A transformer on the roofline** (claimed 2027-01-02 00:33 UTC) — slug `transformer-roofline` (L2, L3). *Systems.* Depends on: none.
   Counting FLOPs and bytes, arithmetic intensity, the roofline, each transformer operation placed on
   it, MFU, and the cost of a token in training and in serving.
   - Derive: training FLOPs ≈ 6 × parameters × tokens, and the intensity of $Y = XW$.
