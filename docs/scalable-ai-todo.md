@@ -95,7 +95,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   - Figure: `GlSurface` of loss over parameters and tokens with the budget line.
 - [x] **E9. `gradient-descent`** (done: `/blog/gradient-descent/`) (L10). Add AdamW and decoupled weight decay, warmup, gradient-norm
   clipping, and batch size against step size. Link N11.
-- [ ] **E8. `floating-point-and-quantization`** (L8, L18). Add a mixed-precision training recipe
+- [~] **E8. `floating-point-and-quantization`** (claimed 2027-01-02 05:28 UTC) (L8, L18). Add a mixed-precision training recipe
   (which tensors stay in FP32, FP8 with per-tensor scaling). Leave post-training quantization to N22.
 
 ## 2. Edits to strong posts
