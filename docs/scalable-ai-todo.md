@@ -93,7 +93,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   - Derive: the compute-optimal split between parameters and tokens from the fitted loss.
   - Worked example: best model size for a fixed budget of 8 H100s for three weeks.
   - Figure: `GlSurface` of loss over parameters and tokens with the budget line.
-- [ ] **E9. `gradient-descent`** (L10). Add AdamW and decoupled weight decay, warmup, gradient-norm
+- [~] **E9. `gradient-descent`** (claimed 2027-01-02 04:27 UTC) (L10). Add AdamW and decoupled weight decay, warmup, gradient-norm
   clipping, and batch size against step size. Link N11.
 - [ ] **E8. `floating-point-and-quantization`** (L8, L18). Add a mixed-precision training recipe
   (which tensors stay in FP32, FP8 with per-tensor scaling). Leave post-training quantization to N22.
