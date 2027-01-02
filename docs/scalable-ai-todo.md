@@ -87,7 +87,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
 - [x] **E1. `nsight-compute-guide`** (done: `/blog/nsight-compute-guide/`) (L3). Add Nsight Systems and when to use which tool, occupancy
   and its two failure modes, the Nsight Compute roofline view, and going from a profile to a
   bottleneck hypothesis. Link N2.
-- [~] **N1. Scaling laws and the modern AI stack** — slug `scaling-laws` (claimed 2027-01-02 02:27 UTC) (L1, L8, L9). *Machine learning.*
+- [x] **N1. Scaling laws and the modern AI stack** — slug `scaling-laws` (done: `/blog/scaling-laws/`) (L1, L8, L9). *Machine learning.*
   The lifecycle and the stack, the Bitter Lesson and the Hardware Lottery, Kaplan against
   Chinchilla, and why small models are trained past the Chinchilla point.
   - Derive: the compute-optimal split between parameters and tokens from the fitted loss.

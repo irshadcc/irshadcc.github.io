@@ -11,6 +11,7 @@ export type SurfaceKind =
 
 export type DiagramKind =
 	| "roofline-plot"
+	| "budget-valley"
 	| "modular-clock"
 	| "s-z-plane"
 	| "taylor-curve"
@@ -139,6 +140,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"importance-sampling": { mode: "diagram", kind: "two-curves" },
 
 	// --- Machine Learning ---
+	"scaling-laws": { mode: "diagram", kind: "budget-valley" },
 	"gradient-descent": { mode: "surface", kind: "loss-bowl" },
 	"mu-transfer": { mode: "surface", kind: "loss-bowl" },
 	"bayesian-statistics-and-optimisation": { mode: "surface", kind: "bimodal" },

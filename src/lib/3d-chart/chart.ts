@@ -101,6 +101,11 @@ export interface SurfaceChartOptions {
 	walkerColor?: string;
 	/** Trail colour (default red #e0201b), drawn as a solid line. */
 	trailColor?: string;
+	/** A line drawn on the surface through these (x, y) points, e.g. a constraint. */
+	path?: [number, number][];
+	pathColor?: string;
+	/** Balls fixed to the surface at these (x, y) points. */
+	marks?: { x: number; y: number; color?: string }[];
 	/** Walking speed, world units per second. */
 	walkSpeed?: number;
 	/** Camera target follows the walker. */
@@ -138,6 +143,7 @@ const WALKER_RADIUS = 0.04;
 // as one solid line of even width.
 const TRAIL_RADIUS = 0.008;
 const TRAIL_SPACING = 0.003;
+const PATH_RADIUS = 0.011;
 const MAX_TRAIL = 12000;
 
 export class SurfaceChart {
@@ -683,8 +689,57 @@ export class SurfaceChart {
 			gl.drawArrays(gl.LINES, 0, 24);
 		}
 
+		this.drawOverlay(h);
 		this.drawPoints(h);
 		gl.bindVertexArray(null);
+	}
+
+	/** The fixed path and marks, laid on the surface. */
+	private drawOverlay(heightPx: number): void {
+		const { path = [], marks = [], pathColor = "#ffffff" } = this.opts;
+		const dots: number[] = [];
+		const put = (x: number, y: number, lift: number) => {
+			const p = this.map.toWorld(x, y, this.hf.sample(x, y));
+			dots.push(p[0], p[1] + lift, p[2], 1);
+		};
+		for (let i = 1; i < path.length; i++) {
+			const [x0, y0] = path[i - 1];
+			const [x1, y1] = path[i];
+			const a = this.map.toWorld(x0, y0, this.hf.sample(x0, y0));
+			const b = this.map.toWorld(x1, y1, this.hf.sample(x1, y1));
+			const d = length([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+			const steps = Math.max(1, Math.ceil(d / TRAIL_SPACING));
+			for (let k = 0; k <= steps; k++) {
+				const f = k / steps;
+				put(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, PATH_RADIUS * 0.6);
+			}
+		}
+		const n = dots.length / 4;
+		for (const m of marks) put(m.x, m.y, WALKER_RADIUS * 0.85);
+		if (!dots.length) return;
+		const gl = this.gl;
+		const pp = this.pointsProg;
+		gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.points);
+		gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dots), gl.DYNAMIC_DRAW);
+		gl.useProgram(pp.program);
+		gl.uniformMatrix4fv(pp.u.uViewProj, false, this.viewProj);
+		gl.uniform1f(
+			pp.u.uPixelsPerUnit,
+			heightPx / (2 * Math.tan(this.camera.fov / 2)),
+		);
+		gl.bindVertexArray(this.pointsVao);
+		if (n) {
+			gl.uniform1f(pp.u.uRadius, PATH_RADIUS);
+			gl.uniform3fv(pp.u.uColor, rgb01(pathColor));
+			gl.uniform1f(pp.u.uShade, 0);
+			gl.drawArrays(gl.POINTS, 0, n);
+		}
+		gl.uniform1f(pp.u.uRadius, WALKER_RADIUS);
+		gl.uniform1f(pp.u.uShade, 1);
+		marks.forEach((m, i) => {
+			gl.uniform3fv(pp.u.uColor, rgb01(m.color ?? pathColor));
+			gl.drawArrays(gl.POINTS, n + i, 1);
+		});
 	}
 
 	private drawPoints(heightPx: number): void {
