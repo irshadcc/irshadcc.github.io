@@ -109,7 +109,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   reduce-scatter, TP group size in training against serving, and 2D TP as a sidenote.
 - [x] **E6. `pipeline-parallelism`** (done: `/blog/pipeline-parallelism/`) (L5). Add uneven stages and their bubble, composing PP with TP and
   DP, and PP in inference (helps throughput, risks latency).
-- [ ] **E7. `flash-attention`** (L6). Work through the backward pass (recompute instead of save) and
+- [~] **E7. `flash-attention`** (claimed 2027-01-02 09:50 UTC) (L6). Work through the backward pass (recompute instead of save) and
   expand "Newer GPUs" with what FlashAttention-2 and -3 changed.
 - [ ] **E11. `kv-cache-and-paged-attention`** (L18). Add time to first token and inter-token latency,
   static against continuous batching, and chunked prefill, linking the engine posts for detail.
