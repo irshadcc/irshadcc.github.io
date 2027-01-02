@@ -10,7 +10,8 @@
 // The simulator starts each operation as soon as its device is free and its inputs have
 // arrived: F needs the previous stage's F of the same microbatch, B the next stage's B (or, on the
 // last stage, its own F), W its own B. Communication is free, so every gap in the result is a
-// pipeline bubble.
+// pipeline bubble. Stages take equal time unless `cost` says otherwise, as when the layers do not
+// divide evenly or the last stage also computes the loss.
 //
 //   gpipe        all forwards, then all backwards
 //   1f1b         p - d - 1 warm-up forwards on device d, then alternate F and B
@@ -18,7 +19,12 @@
 //   zb-h1        1F1B with B and W split; W's fill the gaps, at most d of them deferred
 //   dualpipe     DeepSeek's bidirectional schedule, following the eight phases of dualpipe.py
 
-export type ScheduleKind = "gpipe" | "1f1b" | "interleaved" | "zb-h1" | "dualpipe";
+export type ScheduleKind =
+	| "gpipe"
+	| "1f1b"
+	| "interleaved"
+	| "zb-h1"
+	| "dualpipe";
 
 export const SCHEDULE_NAMES: Record<ScheduleKind, string> = {
 	gpipe: "GPipe",
@@ -68,6 +74,8 @@ export interface Config {
 	/** Model chunks per device for interleaved 1F1B. */
 	v?: number;
 	t?: Durations;
+	/** Relative duration of each device's share of the layers; all 1 when left out. */
+	cost?: number[];
 }
 
 export interface Result {
@@ -99,6 +107,10 @@ export function validate(c: Config): string | undefined {
 	const { kind, p, m, v = 2 } = c;
 	if (p < 2) return "A pipeline needs at least two devices.";
 	if (m < 1) return "Use at least one microbatch.";
+	if (c.cost && c.cost.length !== p)
+		return `Give one cost per device (${c.cost.length} for p = ${p}).`;
+	if (c.cost?.some((x) => !(x > 0)))
+		return "Every stage needs a positive cost.";
 	if (kind === "interleaved" && m % p !== 0)
 		return `Interleaved 1F1B needs the microbatches to be a multiple of p (m = ${m}, p = ${p}).`;
 	if (kind === "interleaved" && v < 2) return "Interleaving needs v ≥ 2.";
@@ -276,8 +288,9 @@ export function simulate(config: Config): Result {
 		v: 2,
 		t: { F: 1, B: 1, W: 1 },
 		...config,
+		cost: config.cost ?? new Array(config.p).fill(1),
 	};
-	const { kind, p, m, t } = c;
+	const { kind, p, m, t, cost } = c;
 	const v = kind === "interleaved" ? c.v : 1;
 	const stages = p * v;
 	const orders =
@@ -294,20 +307,28 @@ export function simulate(config: Config): Result {
 	const key = (k: OpKind, part: Part, stage = part.stage) =>
 		`${k}:${part.dir}:${part.mb}:${stage}`;
 	const dur = (part: Part) =>
-		(part.kind === "F"
+		((part.kind === "F"
 			? t.F
 			: part.kind === "W"
 				? t.W
 				: part.full
 					? t.B + t.W
-					: t.B) / v;
+					: t.B) *
+			cost[part.stage % p]) /
+		v;
 	const deps = (part: Part) =>
 		part.kind === "F"
 			? part.stage > 0
 				? [key("F", part, part.stage - 1)]
 				: []
 			: part.kind === "B"
-				? [key(part.stage < stages - 1 ? "B" : "F", part, part.stage < stages - 1 ? part.stage + 1 : part.stage)]
+				? [
+						key(
+							part.stage < stages - 1 ? "B" : "F",
+							part,
+							part.stage < stages - 1 ? part.stage + 1 : part.stage,
+						),
+					]
 				: [key("B", part)];
 
 	// Event-driven: at each moment some operation ends, every idle device starts its next
@@ -324,15 +345,16 @@ export function simulate(config: Config): Result {
 		ops.push({ device: d, parts, start, end });
 		free[d] = end;
 	};
-	const left = (d: number) => cursor[d] < orders[d].length || pendingW[d].length > 0;
+	const left = (d: number) =>
+		cursor[d] < orders[d].length || pendingW[d].length > 0;
 	let now = 0;
 	while ([...Array(p).keys()].some(left)) {
 		for (let d = 0; d < p; d++) {
 			if (free[d] > now || !left(d)) continue;
 			const parts = orders[d][cursor[d]];
-			const ready =
-				parts !== undefined &&
-				parts.flatMap(deps).every((k) => (done.get(k) ?? Number.POSITIVE_INFINITY) <= now);
+			const ready = parts
+				?.flatMap(deps)
+				.every((k) => (done.get(k) ?? Number.POSITIVE_INFINITY) <= now);
 			// ZB-H1 lets device d defer at most d W's. With the p - d microbatches 1F1B keeps in
 			// flight there, no device holds more than p microbatches' activations.
 			if (flexW && pendingW[d].length > d) {
@@ -449,37 +471,60 @@ export function drawSchedule(r: Result, opts: DrawOptions = {}): string {
 		const h = ROW / o.parts.length;
 		const keys = o.parts.map((q) => `${q.dir}:${q.mb}`).join(" ");
 		const tip = `${o.parts.map(describe).join("\n")}${o.parts.length > 1 ? "\n(overlapped)" : ""}\nt = ${+o.start.toFixed(2)} – ${+o.end.toFixed(2)}`;
-		out.push(`<g class="op${o.parts.length > 1 ? " pair" : ""}" data-mb="${keys}"><title>${esc(tip)}</title>`);
+		out.push(
+			`<g class="op${o.parts.length > 1 ? " pair" : ""}" data-mb="${keys}"><title>${esc(tip)}</title>`,
+		);
 		o.parts.forEach((q, i) => {
 			const cls = `${q.kind}${q.full ? " full" : ""} v${variantOf(q, p)}`;
-			out.push(`<rect class="${cls}" x="${x}" y="${y + i * h}" width="${w}" height="${h}"/>`);
+			out.push(
+				`<rect class="${cls}" x="${x}" y="${y + i * h}" width="${w}" height="${h}"/>`,
+			);
 			if (w >= 9)
 				out.push(
 					`<text x="${x + w / 2}" y="${y + i * h + h / 2 + (o.parts.length > 1 ? 3 : 3.5)}"${o.parts.length > 1 ? ' class="small"' : ""}>${mbLabel(q, m)}</text>`,
 				);
 		});
 		if (o.parts.length > 1)
-			out.push(`<rect class="pair-outline" x="${x}" y="${y}" width="${w}" height="${ROW}"/>`);
+			out.push(
+				`<rect class="pair-outline" x="${x}" y="${y}" width="${w}" height="${ROW}"/>`,
+			);
 		out.push("</g>");
 	}
 
 	// Time axis: a tick every F's worth of time.
 	const axisY = rowY(p - 1) + ROW + 4;
-	const step = r.makespan > 60 ? 10 : 5;
-	out.push(`<line class="axis" x1="${LEFT}" y1="${axisY}" x2="${LEFT + r.makespan * unit}" y2="${axisY}"/>`);
+	const step = r.makespan > 200 ? 20 : r.makespan > 60 ? 10 : 5;
+	out.push(
+		`<line class="axis" x1="${LEFT}" y1="${axisY}" x2="${LEFT + r.makespan * unit}" y2="${axisY}"/>`,
+	);
 	for (let s = 0; s <= r.makespan + 1e-9; s += step)
 		out.push(
 			`<line class="axis" x1="${LEFT + s * unit}" y1="${axisY}" x2="${LEFT + s * unit}" y2="${axisY + 4}"/>`,
 			`<text class="tick" x="${LEFT + s * unit}" y="${axisY + 14}">${s}</text>`,
 		);
-	out.push(`<text class="tick end" x="${LEFT - 8}" y="${axisY + 14}">time</text>`);
+	out.push(
+		`<text class="tick end" x="${LEFT - 8}" y="${axisY + 14}">time</text>`,
+	);
 	out.push("</svg>");
 	return out.join("");
 }
 
+/** The bubble that is left with endless microbatches: every device waits for the slowest stage. */
+export const bubbleFloor = (cost: number[]) =>
+	1 - cost.reduce((a, b) => a + b, 0) / (cost.length * Math.max(...cost));
+
 /** One-line summary of a simulated schedule. */
 export function summarize(r: Result): { label: string; value: string }[] {
 	const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
+	// With a cost per stage, time is counted in the cost's own unit, and the floor matters more
+	// than the parameter count.
+	if (r.config.cost.some((x) => x !== 1))
+		return [
+			{ label: "Step time", value: `${+r.makespan.toFixed(1)}` },
+			{ label: "Bubble", value: pct(r.bubble) },
+			{ label: "Bubble as m → ∞", value: pct(bubbleFloor(r.config.cost)) },
+			{ label: "Peak activations", value: `${r.peakActivations} µb` },
+		];
 	return [
 		{ label: "Step time", value: `${+r.makespan.toFixed(2)} F` },
 		{ label: "Bubble", value: pct(r.bubble) },
