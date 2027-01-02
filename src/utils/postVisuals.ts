@@ -39,6 +39,7 @@ export type DiagramKind =
 	| "pca-ellipse"
 	| "least-squares-line"
 	| "curation-funnel"
+	| "checkpoint-sawtooth"
 	| "decision-boundary"
 	| "deep-layers"
 	| "conv-filter"
@@ -304,6 +305,7 @@ const POST_VISUAL_MAP: Record<string, PostVisualSpec> = {
 	"cpython-internals": { mode: "diagram", kind: "python-loop" },
 	"competitive-programming": { mode: "diagram", kind: "tree-algo" },
 	"pretraining-data": { mode: "diagram", kind: "curation-funnel" },
+	"pretraining-loop": { mode: "diagram", kind: "checkpoint-sawtooth" },
 };
 
 export function resolvePostVisual(

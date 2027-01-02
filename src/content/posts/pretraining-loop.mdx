@@ -1,0 +1,201 @@
+---
+title: "The Pre-Training Loop: Throughput, Failures and Loss Spikes"
+description: "A pre-training run is one loop repeated for weeks, and much of what goes wrong happens outside the loss. This post derives perplexity and the tokens-per-day budget from MFU and goodput, derives the checkpoint interval that balances writing against lost work, sorts loss spikes into data spikes and divergences, and shows how small runs plan the large one."
+date: 2027-01-02
+tags: [Machine learning, Draft]
+---
+
+import Sidenote from "../../components/Sidenote.astro";
+import LineChart from "../../utils/charts/LineChart.astro";
+import BoxDiagram from "../../utils/payments/BoxDiagram.astro";
+import LayoutPanels from "../../utils/cute/LayoutPanels.astro";
+import {
+	packingExample,
+	packingPanels,
+	triageEdges,
+	triageNodes,
+} from "../../utils/training/pretrainingLoop";
+
+## Background
+
+A pre-training run is one loop repeated for weeks or months. Draw a batch of tokens, run the forward and backward passes, take an optimizer step, and every so often save a checkpoint and measure the loss on held-out text. Each step is simple. The run is hard because the loop has to keep going: at 16,384 GPUs something fails every few hours, and a loss that drifts upward for a day can waste a week of the cluster.
+
+Why does this matter? Llama 3 405B was trained on 15.6 trillion tokens on 16,384 H100 GPUs. Its report counts 419 unexpected interruptions in a 54-day window, about one every three hours. A week lost on that cluster is $16{,}384 \times 168 \approx 2.8$ million GPU-hours. Every choice in the loop decides how much of that time turns into tokens: what the loss is measured in, how sequences are packed, how often the run is checkpointed, and how fast a spike is told apart from a bug.
+
+The post covers these in order. It starts with the loss and perplexity of one step, then sequence packing. It turns MFU and goodput into tokens per day, and derives the checkpoint interval that balances writing against lost work. Then it sorts loss spikes into data spikes and divergences, and ends with how small runs plan a large one. The token budget itself is in [the scaling-laws post](/blog/scaling-laws/), the utilisation arithmetic builds on [the transformer roofline](/blog/transformer-roofline/), and the optimiser that runs each step is in [gradient descent](/blog/gradient-descent/).
+
+## One step of the loop
+
+### Loss and perplexity
+
+The model predicts each token from the ones before it, so its loss is the average negative log-likelihood per token. With natural logarithms the unit is the **nat**:
+
+$$
+\mathcal{L} = -\frac{1}{T}\sum_{t=1}^{T}\log p_\theta(x_t \mid x_1,\dots,x_{t-1})
+$$
+
+The **perplexity** is the exponential of the loss, $\mathrm{PPL} = e^{\mathcal{L}}$. It reads as a count: a perplexity of $k$ means the model is, on average, as unsure as if it chose uniformly among $k$ tokens. Check this on a model that gives every token probability $1/k$:
+
+$$
+\begin{aligned}
+\mathcal{L} &= -\frac{1}{T}\sum_{t=1}^{T}\log\frac{1}{k} && \text{every token has probability } 1/k \\
+&= \log k && \text{each of the } T \text{ terms is } \log k, \text{ so their average is } \log k \\
+\mathrm{PPL} &= e^{\log k} = k && \text{undo the exponential}
+\end{aligned}
+$$
+
+A loss of 2.0 nats is a perplexity of $e^{2} \approx 7.39$, and 2.5 nats is $e^{2.5} \approx 12.18$. A change of 0.1 nats multiplies the perplexity by $e^{0.1} \approx 1.105$.<Sidenote>The loss is per token, so a change of tokenizer moves the number even when the model predicts the same text equally well. Compare losses only between runs with the same tokenizer, or convert them to bits per byte.</Sidenote>
+
+### Packing
+
+Documents have different lengths, and the model takes rows of fixed length. The simplest way to fill a row is one document per row, padded to the row length. Each padding slot is computed and then ignored. **Packing** concatenates documents, separates them with an end-of-document token, and cuts the stream into rows, so that almost every slot holds a real token.
+
+Here is a worked example. Four documents have 3, 5, 2 and 4 tokens, and each ends with a separator (`|`), so they are 4, 6, 3 and 5 tokens long. The row length is 6 and the total is 18 tokens. Switch between the two layouts to see where the padding goes:
+
+<LayoutPanels panels={packingPanels(packingExample, 6)} label="One row per sequence" />
+
+With one document per row, the rows are 4, 6, 3 and 5 tokens long. The padding is $2 + 0 + 3 + 1 = 6$ slots out of $4 \times 6 = 24$, which is 25%. Packing fills three rows of 6 with the same 18 tokens and has no padding. Document C, for example, starts at the end of row 2 and finishes in row 3.
+
+The price of packing is that tokens can see across document boundaries. In row 2, the tokens of C attend to those of B unless something stops them. Llama 3 uses an attention mask that blocks attention between documents in one sequence. It reports that the mask "had limited impact" in standard pre-training and mattered for continued pre-training on very long sequences (Llama 3, §3.2). With long documents the padding share is small either way. It grows as documents get shorter.
+
+## From MFU to tokens per day
+
+A dense transformer with $N$ parameters costs about $6N$ FLOPs per training token: $2N$ for the forward pass and $4N$ for the backward pass. If a GPU sustains $F$ FLOP/s of model computation, it processes $F / (6N)$ tokens per second. **MFU** (model FLOPs utilisation) is $F$ divided by the peak $C_\text{peak}$, so one GPU processes $\text{MFU} \cdot C_\text{peak} / (6N)$ tokens per second. Multiply by $G$ GPUs, by the **goodput** (the fraction of wall-clock time spent training), and by 86,400 seconds in a day:
+
+$$
+\text{tokens/day} = G \cdot \text{goodput} \cdot \frac{\text{MFU} \cdot C_\text{peak}}{6N} \cdot 86\,400
+$$
+
+This is the budget a pre-training team tracks every day. The table applies it to Llama 3 405B. The throughput and MFU come from its Table 4 for the 16K-GPU configuration, and the peak is the H100 SXM dense BF16 rate of 989 TFLOP/s, which I assumed:
+
+| Quantity | Value |
+| --- | ---: |
+| GPUs, $G$ | 16,384 |
+| Model FLOP/s per GPU | 400 TFLOP/s |
+| MFU, $400 / 989$ | 40.4% |
+| Tokens per second | $2.70 \times 10^{6}$ |
+| Tokens per day, goodput 1 | $2.33 \times 10^{11}$ |
+| Days for 15.6T tokens, goodput 1 | 67.0 |
+| Days for 15.6T tokens, goodput 0.9 | 74.4 |
+
+The paper reports 41% MFU, a little above $400/989 = 40.4\%$. I could not find its basis for the peak, so the table uses the computed value. The 67-day figure assumes every hour is training. Llama 3 reports more than 90% effective training time, and at that goodput the same 15.6T tokens take about 74 days. As a cross-check, 67 days on 16,384 GPUs is $16{,}384 \times 67 \times 24 \approx 26.3$ million GPU-hours.
+
+The same formula is the first tool for a drop in tokens per day. Because it is a product, a 10% fall in tokens per day has one of three causes: lower throughput (a kernel or a communication change), lower goodput (more failures or slower checkpoints), or fewer GPUs. Find which factor moved before looking at the code.
+
+## Failures and the checkpoint interval
+
+### How often the job stops
+
+Llama 3 counts 419 unexpected interruptions in 54 days, so the mean time between them is $\tau = 54 \times 24 / 419 \approx 3.09$ hours, or 186 minutes. The largest causes in its Table 5 are faulty GPUs (148), GPU HBM3 memory (72), software bugs (54), network switches or cables (35) and unplanned host maintenance (32). The report says automation handled all but three of them without significant manual intervention (§3.3.4).
+
+Losing a failure's work is the cost of not checkpointing often enough. Saving is also a cost: the job stops while the state is written. Llama 3 notes that each GPU's model state ranges from 1 MB to 4 GB and that it aims to "minimize GPU pause time during checkpointing" and "increase checkpoint frequency to reduce the amount of lost work" (§3.3.1). Both costs are in the model below.
+
+### The best interval
+
+Three quantities define the model:
+
+- $\Delta$: minutes of training between checkpoints;
+- $\delta$: minutes the job is paused for each checkpoint;
+- $\tau$: mean minutes between failures.
+
+The fraction of time lost has two terms:
+
+$$
+\begin{aligned}
+f(\Delta) &= \underbrace{\frac{\delta}{\Delta}}_{\text{writing}} + \underbrace{\frac{\Delta}{2\tau}}_{\text{lost work}} && \text{fraction of time not spent on new training} \\
+\frac{\partial f}{\partial \Delta} &= -\frac{\delta}{\Delta^{2}} + \frac{1}{2\tau} && \text{differentiate each term} \\
+0 &= -\frac{\delta}{\Delta^{2}} + \frac{1}{2\tau} && \text{set the slope to zero} \\
+\Delta^{\star\,2} &= 2\delta\tau && \text{multiply by } 2\tau\Delta^{2} \text{ and rearrange} \\
+\Delta^{\star} &= \sqrt{2\,\delta\,\tau}
+\end{aligned}
+$$
+
+The writing term comes from one pause of $\delta$ every $\Delta$ minutes of training, which is $\delta/\Delta$ of the time. The exact value is $\delta/(\Delta + \delta)$, and the two agree when $\delta \ll \Delta$. The lost-work term comes from failures: one lands every $\tau$ minutes on average, and a failure lands at a random point in the interval, so it redoes $\Delta/2$ minutes of work on average. That is $(\Delta/2)/\tau = \Delta/(2\tau)$ of the time. Restart time is left out.
+
+The second derivative is $2\delta/\Delta^{3} > 0$, so $\Delta^\star$ is a minimum. At that point both terms are equal, and the overhead is
+
+$$
+f(\Delta^{\star}) = \sqrt{\frac{\delta}{2\tau}} + \sqrt{\frac{\delta}{2\tau}} = \sqrt{\frac{2\delta}{\tau}}.
+$$
+
+This is the classic first-order model of checkpoint intervals.<Sidenote>This is the first-order model of Young (1974). Daly (2006) gives a higher-order estimate. I could not open either paper here because the DOI host is blocked, so the result comes from the model above. I checked it numerically: a grid search over $\Delta$ agrees with $\sqrt{2\delta\tau}$ for five pairs of $(\delta, \tau)$, and a symbolic check gives the same critical point.</Sidenote>
+
+For $\tau = 3$ hours $= 180$ minutes and $\delta = 1$ minute, $\Delta^\star = \sqrt{360} \approx 19.0$ minutes, and the overhead is $\sqrt{2/180} \approx 10.5\%$. Check one point: at $\Delta = 19$, $1/19 + 19/360 \approx 0.053 + 0.053 = 0.105$.
+
+<LineChart
+	x={() => Array.from({ length: 120 }, (_, i) => 1 + i * 0.5)}
+	series={[
+		{ name: "writing δ/Δ", fn: (x) => 1 / x },
+		{ name: "lost work Δ/2τ", fn: (x) => x / 360 },
+		{ name: "total", fn: (x) => 1 / x + x / 360 },
+	]}
+	title="Fraction of time lost for τ = 180 min and δ = 1 min"
+	xLabel="checkpoint interval Δ (min)"
+	yLabel="fraction of time"
+	height={300}
+/>
+
+The total is a shallow valley. Between 15 and 25 minutes the overhead is 10.8% and 10.9%, within half a point of the 10.5% minimum, but at 60 minutes it is 18.3%. Checkpointing every 10 minutes costs 12.8%.
+
+Take Llama 3's measured interruption rate, $\tau \approx 186$ minutes, and assume a 1-minute pause per checkpoint (my assumption, not a figure from the report). The optimum is then $\Delta^\star \approx 19.3$ minutes with 10.4% overhead. If a checkpoint paused training for only 10 seconds, a scenario the report does not give, the optimum would be $\Delta^\star \approx 7.9$ minutes with 4.2% overhead. The overhead at the optimum is $\sqrt{2\delta/\tau}$, so cutting the pause by six times cuts the overhead by $\sqrt{6} \approx 2.45$, and doubling the failure rate raises it by $\sqrt{2} \approx 1.41$. Shortening the pause helps as much as a better interval does.
+
+## Loss spikes: data or divergence
+
+A loss spike is a sudden jump in training loss. OLMo 2 makes spikes measurable with a **spike score**: the percentage of values in a series that are at least seven standard deviations from the rolling mean of the last 1,000 values (OLMo 2, §3.2). It applies the score to the loss and to the gradient norm, and it finds that gradient-norm spikes are more frequent than loss spikes and often come first (its Fig. 2).
+
+Spikes come in two kinds, and the first question is which one you have:
+
+| | Data spike | Divergence |
+| --- | --- | --- |
+| Loss | isolated, returns to its old curve | keeps rising, does not recover |
+| Gradient norm | returns to its baseline | stays high or grows |
+| Usual cause | particular batches or sources | learning rate, numerics, or a code change |
+| Fix | inspect the batch, filter it, or skip it | roll back, undo the change, change the recipe |
+
+These categories are my summary of how OLMo 2 and Nemotron 3 Ultra describe their runs, not a formal test. The diagram gives the order in which to check.
+
+<BoxDiagram
+	nodes={triageNodes}
+	edges={triageEdges}
+	selected="spike"
+	title="Triage of a spike, click a box for what to check"
+	grid={{ cellW: 170, cellH: 70, gapX: 34, gapY: 36 }}
+/>
+
+### Two cases
+
+**OLMo 2** traced spikes to data. Batches at gradient-norm spikes contained long repeated sequences, such as runs of one token id. Its fix removes documents with 32 or more repeated n-grams, where an n-gram is 1 to 13 tokens. The paper reports that removing such sequences "decreases the frequency of spikes, on average", but it does not remove them all, and it had no effect on the slow growth of the gradient norm (§3.1). Its architecture changes target the recipe: QK-norm normalises queries and keys before the dot product, z-loss penalises large output logits, and a new initialisation cut the gradient-norm spike score from 0.40 to 0.03 (§3.2 to §3.3).
+
+**Nemotron 3 Ultra** had two divergences. The first, near 8T tokens, traces to a change made for speed. The local gradient accumulation for the output layer moved from FP32 to BF16, so the data-parallel reduction could go over the wire in BF16. The output layer is shared with two multi-token-prediction (MTP) blocks, whose loss is scaled by 0.05 each (0.1 in total). BF16 has 7 explicit mantissa bits, so the MTP blocks' gradient contribution to the shared layer was essentially lost. The MTP-2 loss started to spike before the main loss. Rolling back to an earlier checkpoint and restoring the FP32 reduction stabilised the run (the divergence section and Figs. 5–7). The second divergence, near 16T tokens, had no cause found in ablations. Starting learning-rate decay right after a rollback to the 15T checkpoint avoided it, and the token horizon was cut to 20T.
+
+The first case has a lesson for the checklist. A precision change that saves communication is a recipe change and needs the same tests as any other. The MTP loss warned first because the smallest gradient contribution is the first to vanish, so per-head losses are worth logging.
+
+## Planning with small runs
+
+The final run is the most expensive place to learn, so most decisions are made on a **ladder**: models of increasing size trained with the same recipe. Llama 3 fitted its scaling laws on models between 40M and 16B parameters (§3.2.1). Most of that compute is not the final run. Morrison et al. report that 82% of the 8.34 million GPU-hours behind Olmo 3 went to development, such as hyperparameter searches, ablations and failed runs, so reporting only the final run understates the cost by about five times (arXiv:2605.01158, Fig. 1).
+
+| Decision | How small runs settle it |
+| --- | --- |
+| Learning rate and initialisation | Tune on small models. µP makes the optimum carry across widths ([µTransfer](/blog/mu-transfer/)). |
+| Model size and tokens | Fit a scaling law to the ladder ([scaling laws](/blog/scaling-laws/)). |
+| Data mixture | Ablations, and short anneals at the end of training. OLMo 2 ran micro-anneals on its mid-training data (§4). |
+| Stability | Run the planned learning rate and batch size on the ladder. OLMo 2 first reproduced its spikes in a baseline run, then compared initialisations against it (§3.2). |
+| Expected final loss | Extrapolate from the ladder, then compare against it during the run. |
+
+The token counts show how far the budget can stretch. Llama 3's 405B model trains on 15.6T tokens, about 38.5 per parameter, and its own scaling-law fit gives 402B parameters and 16.55T tokens, about 41 per parameter. The report calls the flagship "approximately compute-optimal" for its budget, and it trains its smaller models far past that point to make inference cheaper (§3.2). The 20-per-parameter rule of thumb from [scaling laws](/blog/scaling-laws/) is a starting point for the ladder, not the final answer.
+
+## Summary
+
+- **Loss and perplexity.** The loss is the average nats per token, and perplexity is its exponential: the number of equally likely tokens the model is choosing between.
+- **Packing.** One document per row wastes 25% of the slots in the four-document example, and packing wastes none. A packed row needs a document mask to keep documents apart.
+- **Tokens per day.** $G \cdot \text{goodput} \cdot \text{MFU} \cdot C_\text{peak} / (6N) \cdot 86\,400$. For Llama 3 405B that is 67 days at full goodput and 74 days at 90%.
+- **Checkpoints.** The best interval is $\Delta^\star = \sqrt{2\delta\tau}$, and the overhead there is $\sqrt{2\delta/\tau}$. At $\tau = 3$ hours and $\delta = 1$ minute, that is 19 minutes and 10.5%.
+- **Spikes.** Ask first whether the loss returns to trend. A data spike needs the batch inspected and filtered. A divergence needs the change that caused it found, a rollback, and a recipe fix.
+
+## References
+
+- Llama Team, Meta (2024). *The Llama 3 Herd of Models*. arXiv:2407.21783. §3.2 (architecture, document mask, scaling laws), §3.3.1 (storage and checkpoints), §3.3.4 and Tables 4–5 (MFU and interruptions).
+- OLMo Team, Ai2 (2025). *2 OLMo 2 Furious*. arXiv:2501.00656. §3.1 (repeated n-grams), §3.2 (initialisation and spike score), §3.3 (QK-norm and z-loss), §4 (micro-annealing), Figs. 2–3.
+- NVIDIA (2026). *Nemotron 3 Ultra*. arXiv:2606.15007. The divergence section and Figs. 5–7.
+- Morrison, Smith and Strubell (2026). *The Hidden Cost of Thinking: Energy Use and Environmental Impact of LMs Beyond Pretraining*. arXiv:2605.01158. Fig. 1.
+- Young (1974), "A first order approximation to the optimum checkpoint interval", *Communications of the ACM*; Daly (2006), "A higher order estimate of the optimum checkpoint interval for restart dumps", *Future Generation Computer Systems*. Not read here: the DOI host is blocked from this environment.

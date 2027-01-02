@@ -126,7 +126,7 @@ cannot be finished, set it to `[!]` with the reason, or back to `[ ]`, and do no
   mixtures, and a balanced curation pipeline.
   - Derive: MinHash collision probability equals Jaccard similarity, then the LSH threshold curve.
   - Figure: step-through MinHash on four short documents.
-- [~] **N9. The pre-training loop: throughput, failures and loss spikes** — slug `pretraining-loop` (L8). *Machine learning.* Depends on: N2, E8, E9. (claimed 2027-01-02 13:27 UTC)
+- [x] **N9. The pre-training loop: throughput, failures and loss spikes** — slug `pretraining-loop` (done: `/blog/pretraining-loop/`) (L8). *Machine learning.* Depends on: N2, E8, E9.
   Causal language modelling and perplexity, sequence packing, from MFU to tokens per day, checkpoint
   interval, divergence against data spikes, planning with small runs.
   - Derive: the best checkpoint interval, $\sqrt{2 \times \text{save time} \times \text{time between failures}}$.
